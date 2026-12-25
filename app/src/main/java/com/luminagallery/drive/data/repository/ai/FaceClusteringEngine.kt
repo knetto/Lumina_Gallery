@@ -3820,9 +3820,15 @@ object FaceClusteringEngine {
         // / boat on a lake where every detected person is small, frontal, clustered, and salient —
         // zero competing foreground hero or anonymous crowd).
         val maxPreScenePersonCount = faces.maxOf { it.scenePersonCount }
-        val compactSoleSalientCount = faces.count {
-            it.aiSubjectSaliency >= 0.55f &&
+        val compactSoleStrongCoreCount = faces.count {
+            it.aiSubjectSaliency >= 0.58f &&
                 it.absEulerY <= 28f &&
+                it.yoloPersonScore >= 0.35f &&
+                it.box.width >= 0.012f
+        }
+        val compactSoleSalientCount = faces.count {
+            it.aiSubjectSaliency >= 0.50f &&
+                it.absEulerY <= 36f &&
                 it.yoloPersonScore >= 0.35f &&
                 it.box.width >= 0.012f
         }
@@ -3850,6 +3856,7 @@ object FaceClusteringEngine {
                     it.isStagePerformerSceneCue ||
                     it.hasLargerNonFaceForegroundPerson
             } &&
+            compactSoleStrongCoreCount >= 2 &&
             compactSoleSalientCount >= 3 &&
             compactSoleSalientCount.toFloat() / faces.size.toFloat() >= 0.60f &&
             compactSoleClustered >= 3 &&
@@ -4699,11 +4706,19 @@ object FaceClusteringEngine {
             // co-subjects standing in the closest 3D plane even when U2-Net-P dips near frame edges,
             // while never rescuing bottom/edge turned-away silhouettes walking past the camera!
             val isSalientCompactSoleMember = isSalientCompactSoleSubjectGroup &&
-                f.aiSubjectSaliency >= 0.55f &&
-                f.absEulerY <= 28f &&
+                f.aiSubjectSaliency >= 0.45f &&
+                f.absEulerY <= 40f &&
                 f.yoloPersonScore >= 0.35f &&
                 relW >= 0.012f &&
-                relW >= maxRelWidth * 0.55f
+                relW >= maxRelWidth * 0.55f &&
+                faces.any { other ->
+                    other.index != f.index &&
+                        other.aiSubjectSaliency >= 0.55f &&
+                        hypot(
+                            (other.box.centerX - f.box.centerX).toDouble(),
+                            (other.box.centerY - f.box.centerY).toDouble()
+                        ).toFloat() <= 0.20f
+                }
             val microscopicBleedOnly = !isSalientCompactSoleMember &&
                 relW < 0.034f && maxRelAxis < 0.040f && f.matchedPersonHeight < 0.24f
             val depthConfirmedForeground = !distantBystander &&

@@ -849,4 +849,178 @@ class SubjectAndGroupAccuracyV2Test {
             )
         )
     }
+
+    @Test
+    fun canoeSideFiveRidersIncludingSunglassesThreeQuarterBoyStayPrimaryAt1600And2560() {
+        fun face(
+            idx: Int,
+            cx: Float,
+            cy: Float,
+            w: Float,
+            h: Float,
+            sharp: Float,
+            edge: Float,
+            sal: Float,
+            dep: Float,
+            yolo: Float,
+            pH: Float,
+            norm: Float,
+            yaw: Float
+        ) = FaceSalienceInput(
+            index = idx,
+            box = PersonMemoryEngine.FaceBox(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f),
+            sharpnessScore = sharp,
+            edgeAcuityScore = edge,
+            absEulerY = yaw,
+            aiSubjectSaliency = sal,
+            aiDepthScore = dep,
+            matchedPersonHeight = pH,
+            yoloPersonScore = yolo,
+            rawFeatureNorm = norm,
+            scenePersonCount = 6
+        )
+
+        val canoe1600 = listOf(
+            face(0, 0.1015f, 0.5667f, 0.0183f, 0.0290f, 35.2f, 50.8f, 0.718f, 0.535f, 0.602f, 0.104f, 23.9f, 20.5f),
+            face(1, 0.1540f, 0.5736f, 0.0192f, 0.0320f, 31.2f, 57.6f, 0.610f, 0.430f, 0.734f, 0.122f, 21.6f, 19.2f),
+            face(2, 0.3478f, 0.5798f, 0.0167f, 0.0256f, 48.8f, 91.8f, 0.814f, 0.427f, 0.836f, 0.098f, 22.5f, 8.9f),
+            face(3, 0.4154f, 0.5822f, 0.0162f, 0.0272f, 34.8f, 45.9f, 0.809f, 0.532f, 0.734f, 0.122f, 23.1f, 3.4f),
+            face(4, 0.2406f, 0.5932f, 0.0167f, 0.0241f, 34.7f, 60.9f, 0.530f, 0.202f, 0.734f, 0.098f, 21.3f, 27.2f)
+        )
+        val dec1600 = FaceClusteringEngine.classifyFaceSalienceDetailed(canoe1600)
+        for (idx in 0..4) {
+            assertEquals(
+                "canoe_side 1600x1200 rider $idx must stay PRIMARY_SUBJECT",
+                FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                dec1600[idx]?.tier
+            )
+        }
+
+        val canoe2560 = listOf(
+            face(0, 0.1014f, 0.5665f, 0.0183f, 0.0289f, 15.8f, 41.9f, 0.656f, 0.510f, 0.551f, 0.110f, 23.9f, 25.1f),
+            face(1, 0.1540f, 0.5736f, 0.0193f, 0.0317f, 14.4f, 44.8f, 0.599f, 0.400f, 0.734f, 0.122f, 21.2f, 30.6f),
+            face(2, 0.3478f, 0.5795f, 0.0166f, 0.0260f, 22.0f, 69.3f, 0.809f, 0.486f, 0.805f, 0.098f, 22.6f, 9.8f),
+            face(3, 0.4155f, 0.5823f, 0.0162f, 0.0270f, 16.0f, 38.8f, 0.817f, 0.506f, 0.770f, 0.133f, 23.3f, 5.9f),
+            face(4, 0.2405f, 0.5930f, 0.0167f, 0.0242f, 15.3f, 47.0f, 0.572f, 0.205f, 0.734f, 0.098f, 21.4f, 34.4f)
+        )
+        val dec2560 = FaceClusteringEngine.classifyFaceSalienceDetailed(canoe2560)
+        for (idx in 0..4) {
+            assertEquals(
+                "canoe_side 2560x1920 rider $idx must stay PRIMARY_SUBJECT",
+                FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                dec2560[idx]?.tier
+            )
+        }
+
+        // Negative controls: unclustered distant person, low-saliency bystander, and extreme profile stay BACKGROUND_PASSERBY
+        val withUnclustered = canoe1600 + face(5, 0.85f, 0.57f, 0.016f, 0.026f, 30f, 50f, 0.52f, 0.20f, 0.70f, 0.10f, 20f, 18f)
+        assertEquals(
+            "Unclustered far-away person must remain BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            FaceClusteringEngine.classifyFaceSalienceDetailed(withUnclustered)[5]?.tier
+        )
+        val withLowSal = canoe1600 + face(5, 0.29f, 0.58f, 0.016f, 0.026f, 30f, 50f, 0.30f, 0.20f, 0.70f, 0.10f, 20f, 18f)
+        assertEquals(
+            "Low-saliency bystander must remain BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            FaceClusteringEngine.classifyFaceSalienceDetailed(withLowSal)[5]?.tier
+        )
+        val withExtremeProfile = canoe1600 + face(5, 0.29f, 0.58f, 0.016f, 0.026f, 30f, 50f, 0.52f, 0.20f, 0.70f, 0.10f, 20f, 52f)
+        assertEquals(
+            "Extreme profile (>40 deg) must remain BACKGROUND_PASSERBY",
+            FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+            FaceClusteringEngine.classifyFaceSalienceDetailed(withExtremeProfile)[5]?.tier
+        )
+    }
+
+    @Test
+    fun singleDetectorSeatedGroupSunglassesRiderCorroboratedAgainstNonFacePareidolia() {
+        // Real canoe_side.jpg [recognition] idx=4 (ml=false, scrfd=0.86, lm=4, yolo=0.69, pH=0.10, real=0.85, top=0.06, tight=0.095, clear=0.49, domOcc=0.29)
+        assertTrue(
+            "High-certainty single-detector seated canoe sunglasses rider must pass Branch 3",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.86f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.69f,
+                matchedPersonHeight = 0.10f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.85f,
+                topNonHumanProb = 0.06f,
+                clearFaceOccProb = 0.49f,
+                dominantOccProb = 0.29f,
+                tightRealHumanScore = 0.095f,
+                dualDetectorCorroborated = false
+            )
+        )
+        // Negative controls with dualDetectorCorroborated=false
+        assertFalse(
+            "Low SCRFD (0.79) single-detector candidate must stay rejected",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.79f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.69f,
+                matchedPersonHeight = 0.10f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.85f,
+                topNonHumanProb = 0.06f,
+                clearFaceOccProb = 0.49f,
+                dominantOccProb = 0.29f,
+                tightRealHumanScore = 0.095f,
+                dualDetectorCorroborated = false
+            )
+        )
+        assertFalse(
+            "Weak YOLO body (0.50) single-detector candidate must stay rejected",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.86f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.50f,
+                matchedPersonHeight = 0.10f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.85f,
+                topNonHumanProb = 0.06f,
+                clearFaceOccProb = 0.49f,
+                dominantOccProb = 0.29f,
+                tightRealHumanScore = 0.095f,
+                dualDetectorCorroborated = false
+            )
+        )
+        assertFalse(
+            "Higher non-human prob (0.12) single-detector candidate must stay rejected",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.86f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.69f,
+                matchedPersonHeight = 0.10f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.85f,
+                topNonHumanProb = 0.12f,
+                clearFaceOccProb = 0.49f,
+                dominantOccProb = 0.29f,
+                tightRealHumanScore = 0.095f,
+                dualDetectorCorroborated = false
+            )
+        )
+        assertFalse(
+            "Too occluded (domOcc=0.35) single-detector candidate must stay rejected",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.86f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.69f,
+                matchedPersonHeight = 0.10f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.85f,
+                topNonHumanProb = 0.06f,
+                clearFaceOccProb = 0.49f,
+                dominantOccProb = 0.35f,
+                tightRealHumanScore = 0.095f,
+                dualDetectorCorroborated = false
+            )
+        )
+    }
 }

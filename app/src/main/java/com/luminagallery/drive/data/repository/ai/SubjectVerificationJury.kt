@@ -349,7 +349,15 @@ internal object SubjectVerificationJury {
                     topNonHumanProb <= 0.14f &&
                     clearFaceOccProb >= 0.44f &&
                     dominantOccProb <= 0.36f &&
-                    clearFaceOccProb >= dominantOccProb * 1.25f))
+                    clearFaceOccProb >= dominantOccProb * 1.25f) ||
+                (scrfdConfidence >= 0.82f &&
+                    yoloPersonScore >= 0.60f &&
+                    realHumanProb >= 0.80f &&
+                    topNonHumanProb <= 0.08f &&
+                    tightRealHumanScore >= 0.090f &&
+                    clearFaceOccProb >= 0.46f &&
+                    dominantOccProb <= 0.32f &&
+                    clearFaceOccProb >= dominantOccProb * 1.50f))
         if (seatedGroupBodyClearFace) return true
         // Branch 4: clear full back-row faces in a confirmed large posed group photo whose bodies
         // are completely occluded behind front rows (yoloPersonScore == 0.00).

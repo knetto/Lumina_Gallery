@@ -15,10 +15,12 @@ import com.luminagallery.drive.domain.model.DriveFolder
 import com.luminagallery.drive.domain.model.MediaType
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
 import com.luminagallery.drive.ui.components.CollageMorphMath
+import com.luminagallery.drive.ui.components.HyperOsAlbumMorphMath
 import com.luminagallery.drive.ui.components.LuminaStaggerMath
 import com.luminagallery.drive.ui.components.shouldBlockInvisibleOpenMorphClicks
 import com.luminagallery.drive.ui.components.shouldBypassMorphContentHitTest
 import com.luminagallery.drive.ui.navigation.isNavigationSourceRouteActive
+import com.luminagallery.drive.ui.screens.folder.SidebarNavigationMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -408,8 +410,9 @@ class FolderExpandMorphTest {
                 closeAnimDone = true, closeAnimFlight = 1f, morphProgress = 1f, predictiveReleaseProgress = -1f
             )
         )
-        // Non-morph PostExit bypasses immediately
-        assertTrue(
+        // Non-morph PostExit (e.g. parent screen behind a newly pushed child route) stays placed
+        // so it never blacks out behind the blooming child screen.
+        assertFalse(
             shouldBypassMorphContentHitTest(
                 isPostExit = true, morphEnabled = false, isPredictiveClose = false,
                 backGestureActive = false, canAttemptPerTileCollage = false,
@@ -534,5 +537,63 @@ class FolderExpandMorphTest {
         assertTrue(isNavigationSourceRouteActive(currentBackStackEntryId = "entry_2", sourceEntryId = "entry_2"))
         assertFalse(isNavigationSourceRouteActive(currentBackStackEntryId = "home_1", sourceEntryId = "entry_2"))
         assertFalse(isNavigationSourceRouteActive(currentBackStackEntryId = null, sourceEntryId = "entry_2"))
+    }
+
+    @Test
+    fun hyperOsAlbumMorphMath_cornerSafeRectAndComplementaryFades() {
+        val full = Rect(0f, 0f, 720f, 1600f)
+        val corners = listOf(
+            Rect(24f, 140f, 224f, 340f),     // top-left
+            Rect(496f, 140f, 696f, 340f),    // top-right
+            Rect(24f, 1220f, 224f, 1420f),   // bottom-left
+            Rect(496f, 1220f, 696f, 1420f)   // bottom-right
+        )
+        for (target in corners) {
+            assertEquals(full, HyperOsAlbumMorphMath.containerRect(full, target, 0f))
+            assertEquals(target, HyperOsAlbumMorphMath.containerRect(full, target, 1f))
+            val mid = HyperOsAlbumMorphMath.containerRect(full, target, 0.5f)
+            assertTrue("mid left must stay inside screen", mid.left >= full.left)
+            assertTrue("mid right must stay inside screen", mid.right <= full.right)
+            assertTrue("mid top must stay inside screen", mid.top >= full.top)
+            assertTrue("mid bottom must stay inside screen", mid.bottom <= full.bottom)
+            assertTrue("mid width must stay wider than linear lerp for balanced aspect", mid.width > (full.width + target.width) * 0.5f)
+        }
+        // Complementary fades: zero double-exposure at both endpoints
+        assertEquals(1f, HyperOsAlbumMorphMath.coverAlpha(flight = 1f, closing = false), 0.001f)
+        assertEquals(0f, HyperOsAlbumMorphMath.contentAlpha(flight = 1f, closing = false), 0.001f)
+        assertEquals(0f, HyperOsAlbumMorphMath.coverAlpha(flight = 0f, closing = false), 0.001f)
+        assertEquals(1f, HyperOsAlbumMorphMath.contentAlpha(flight = 0f, closing = false), 0.001f)
+        assertEquals(0f, HyperOsAlbumMorphMath.coverAlpha(flight = 0f, closing = true), 0.001f)
+        assertEquals(1f, HyperOsAlbumMorphMath.contentAlpha(flight = 0f, closing = true), 0.001f)
+        assertEquals(1f, HyperOsAlbumMorphMath.coverAlpha(flight = 1f, closing = true), 0.001f)
+        assertEquals(0f, HyperOsAlbumMorphMath.contentAlpha(flight = 1f, closing = true), 0.001f)
+    }
+
+    @Test
+    fun sidebarNavigationMath_initialScrollIndexForActiveAlbum() {
+        val nodes = (0 until 8).map { i ->
+            com.luminagallery.drive.domain.model.SidebarAlbumNode(
+                gridItem = AlbumGridItem.AlbumEntry(
+                    folder = DriveFolder(
+                        id = "f$i",
+                        name = "Folder $i",
+                        parentId = null,
+                        mediaCount = 10,
+                        subfolderCount = 0,
+                        coverThumbnailLink = null,
+                        coverItemId = null,
+                        modifiedTimeEpochMs = 0L,
+                        isLocal = true
+                    ),
+                    sortOrder = i
+                ),
+                children = emptyList()
+            )
+        }
+        val level = SidebarNavigationMath.resolveLevel(nodes, emptyList(), activeFolderId = "f0")
+        assertEquals(0, SidebarNavigationMath.initialScrollIndexForActiveAlbum(level, "f0"))
+        assertEquals(0, SidebarNavigationMath.initialScrollIndexForActiveAlbum(level, "f1"))
+        assertEquals(4, SidebarNavigationMath.initialScrollIndexForActiveAlbum(level, "f5"))
+        assertEquals(0, SidebarNavigationMath.initialScrollIndexForActiveAlbum(level, "missing"))
     }
 }

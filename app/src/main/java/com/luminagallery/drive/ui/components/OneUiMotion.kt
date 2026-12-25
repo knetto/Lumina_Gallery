@@ -158,10 +158,10 @@ object OneUiMotion {
 
     /** Photo / album / person card bloom-out (thumbnail -> full screen): Apple iOS / HyperOS fluid curve. */
     val MorphOpenEasing = CubicBezierEasing(0.32f, 0.72f, 0.0f, 1.0f)
-    const val MORPH_OPEN_MS = 380
+    const val MORPH_OPEN_MS = 320
 
     /** NavHost transition hold budget on open so parent stays rendered through compose stall + full bloom. */
-    const val MORPH_OPEN_HOLD_MS = 680
+    const val MORPH_OPEN_HOLD_MS = 355
 
     /**
      * Photo / album / person card fly-home (full screen -> thumbnail). Smooth, visible momentum
@@ -172,16 +172,16 @@ object OneUiMotion {
     /**
      * Button-back / swipe-down close animation duration (first-frame-anchored local clock).
      */
-    const val MORPH_CLOSE_MS = 340
+    const val MORPH_CLOSE_MS = 290
 
     /** NavHost exit hold budget on button-back close so screen survives parent re-compose + full fly-home. */
-    const val MORPH_CLOSE_HOLD_MS = 640
+    const val MORPH_CLOSE_HOLD_MS = 335
 
     /**
      * Predictive-back close budget. Slightly taller than [MORPH_CLOSE_MS] so releasing a back swipe
      * at 40%–70% progress still leaves a full, silky HyperOS fly-home arc instead of a teleport snap.
      */
-    const val PREDICTIVE_MORPH_CLOSE_MS = 500
+    const val PREDICTIVE_MORPH_CLOSE_MS = 420
 
     /** Rubber-band resistance applied to live predictive-back gesture progress (fast start, soft limit). */
     fun gestureResistance(progress: Float): Float {
@@ -1367,6 +1367,51 @@ private fun scaleAboutCenter(rect: Rect, scale: Float): Rect {
  *  - All geometry runs strictly in the GPU `graphicsLayer` draw phase at 120Hz with zero
  *    per-frame recomposition of the screen content.
  */
+/**
+ * Pure-Kotlin Apple iOS / HyperOS corner-safe single-cover album container morph curves.
+ * Keeps the album cover centered and cleanly scaled while the outer container widens faster
+ * on open (and narrows gracefully on close) so corner-tapped albums never stretch skinny or
+ * double-expose squished miniature sidebars.
+ */
+internal object HyperOsAlbumMorphMath {
+    fun containerRect(fullFrame: Rect, targetRect: Rect, flight: Float): Rect {
+        val f = flight.coerceIn(0f, 1f)
+        if (f <= 0.0005f) return fullFrame
+        if (f >= 0.9995f) return targetRect
+        val wT = f.pow(1.22f)
+        val hT = f.pow(1.08f)
+        val curW = (fullFrame.width + (targetRect.width - fullFrame.width) * wT)
+            .coerceIn(min(fullFrame.width, targetRect.width), max(fullFrame.width, targetRect.width))
+        val curH = (fullFrame.height + (targetRect.height - fullFrame.height) * hT)
+            .coerceIn(min(fullFrame.height, targetRect.height), max(fullFrame.height, targetRect.height))
+        val cx = fullFrame.center.x + (targetRect.center.x - fullFrame.center.x) * f
+        val cy = fullFrame.center.y + (targetRect.center.y - fullFrame.center.y) * f
+        val left = (cx - curW * 0.5f).coerceIn(fullFrame.left, (fullFrame.right - curW).coerceAtLeast(fullFrame.left))
+        val top = (cy - curH * 0.5f).coerceIn(fullFrame.top, (fullFrame.bottom - curH).coerceAtLeast(fullFrame.top))
+        return Rect(left, top, left + curW, top + curH)
+    }
+
+    fun coverAlpha(flight: Float, closing: Boolean): Float {
+        val f = flight.coerceIn(0f, 1f)
+        return if (!closing) {
+            val openProgress = 1f - f
+            (1f - ((openProgress - 0.14f) / 0.34f)).coerceIn(0f, 1f)
+        } else {
+            ((f - 0.14f) / 0.36f).coerceIn(0f, 1f)
+        }
+    }
+
+    fun contentAlpha(flight: Float, closing: Boolean): Float {
+        val f = flight.coerceIn(0f, 1f)
+        return if (!closing) {
+            val openProgress = 1f - f
+            ((openProgress - 0.22f) / 0.38f).coerceIn(0f, 1f)
+        } else {
+            (1f - (f / 0.32f)).coerceIn(0f, 1f)
+        }
+    }
+}
+
 internal fun shouldBypassMorphContentHitTest(
     isPostExit: Boolean,
     morphEnabled: Boolean,
@@ -1379,7 +1424,9 @@ internal fun shouldBypassMorphContentHitTest(
     predictiveReleaseProgress: Float
 ): Boolean {
     if (!isPostExit) return false
-    if (!morphEnabled) return true
+    // When morph is disabled for an exiting parent route (e.g. a child route was pushed over it),
+    // keep the parent placed & visible so it never blacks out behind the blooming child!
+    if (!morphEnabled) return false
     if (isPredictiveClose) {
         if (backGestureActive || predictiveReleaseProgress < 0f) return false
         if (morphProgress < predictiveReleaseProgress - 0.0005f) return false
@@ -1491,6 +1538,10 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         collageCover.previews.size in 2..4 &&
         collageChildIds.size == collageCover.previews.size &&
         collageChildIdSet.size == collageChildIds.size
+    val isDecoupledAlbumCardMorph = useAlbumCoverCrossfade &&
+        !canAttemptPerTileCollage &&
+        !circularTarget &&
+        albumCoverInfo is AlbumCoverMorphInfo.Single
 
     fun hasValidTargetRect(w: Float, h: Float): Boolean {
         if (w <= 1f || h <= 1f) return false
@@ -1566,7 +1617,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 val hasTarget = hasValidTargetRect(sw, sh)
                 val childrenReady = !canAttemptPerTileCollage || areAllChildRectsValid(sw, sh)
                 val elapsedNs = nanos - firstFrameNanos
-                if ((sw > 1f && sh > 1f && hasTarget && childrenReady) || elapsedNs >= 120_000_000L) {
+                if ((sw > 1f && sh > 1f && hasTarget && childrenReady) || elapsedNs >= 48_000_000L) {
                     ready = true
                 }
             }
@@ -1686,7 +1737,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         }
     }
 
-    val bypassContentHitTest by remember(entryId, animTransition, canAttemptPerTileCollage) {
+    val bypassContentHitTest by remember(entryId, animTransition, canAttemptPerTileCollage, isDecoupledAlbumCardMorph) {
         derivedStateOf {
             val predictive = originTracker.backGestureActive ||
                 originTracker.isPredictivePopEntry(entryId) ||
@@ -1696,7 +1747,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 morphEnabled = originTracker.isMorphEnabled(entryId),
                 isPredictiveClose = predictive,
                 backGestureActive = originTracker.backGestureActive,
-                canAttemptPerTileCollage = canAttemptPerTileCollage,
+                canAttemptPerTileCollage = canAttemptPerTileCollage || isDecoupledAlbumCardMorph,
                 closeAnimDone = closeAnimDone,
                 closeAnimFlight = closeAnim.value.coerceIn(0f, 1f),
                 morphProgress = morphProgressState.value.coerceIn(0f, 1f),
@@ -1705,13 +1756,13 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         }
     }
 
-    val blockInvisibleOpenClicks by remember(entryId, animTransition, canAttemptPerTileCollage) {
+    val blockInvisibleOpenClicks by remember(entryId, animTransition, canAttemptPerTileCollage, isDecoupledAlbumCardMorph) {
         derivedStateOf {
             shouldBlockInvisibleOpenMorphClicks(
                 isEnteringToVisible = animTransition.targetState == EnterExitState.Visible,
                 morphEnabled = originTracker.isMorphEnabled(entryId),
                 openAnimDone = openAnimDone,
-                canAttemptPerTileCollage = canAttemptPerTileCollage,
+                canAttemptPerTileCollage = canAttemptPerTileCollage || isDecoupledAlbumCardMorph,
                 openAnimFlight = openAnim.value.coerceIn(0f, 1f)
             )
         }
@@ -1820,8 +1871,13 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         // Graceful Apple Photos / HyperOS fallback when target is off-screen or deleted:
         // gentle scale down to 84% with subtle downward drift & soft dissolve.
         val dst = target ?: scaleAboutCenter(start, 0.84f).translate(0f, fallbackDriftPx)
+        val currentRect = if (isDecoupledAlbumCardMorph && target != null && pose.previewStart <= 0f) {
+            HyperOsAlbumMorphMath.containerRect(start, dst, pose.flight)
+        } else {
+            lerp(start, dst, pose.flight)
+        }
         return MorphGeometry(
-            current = lerp(start, dst, pose.flight),
+            current = currentRect,
             contentFrame = contentFrame,
             flight = pose.flight,
             hasTarget = target != null,
@@ -1896,6 +1952,8 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
 
     val surfaceBg = MaterialTheme.colorScheme.background
     val subtleLiftPx = with(density) { 10.dp.toPx() }
+    val albumLiftPx = with(density) { 8.dp.toPx() }
+    val albumMaxShadowPx = min(maxShadowPx, with(density) { 8.dp.toPx() })
 
     Box(
         modifier = Modifier
@@ -2006,6 +2064,30 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                         alpha = 1f
                         return@graphicsLayer
                     }
+                    // Decoupled Apple / HyperOS corner-safe single-cover album container morph:
+                    // Clips the expanding/collapsing card cleanly without ever squishing FolderScreen
+                    // or flying its left sidebar sideways from a right-corner album tap.
+                    if (isDecoupledAlbumCardMorph && g.hasTarget && pose.previewStart <= 0f) {
+                        val cardCornerPx = (startCornerPx + (endCornerPx - startCornerPx) * e)
+                            .coerceIn(0f, maxVisualCorner)
+                        scaleX = 1f
+                        scaleY = 1f
+                        translationX = 0f
+                        translationY = 0f
+                        shadowElevation = albumMaxShadowPx * bell
+                        ambientShadowColor = Color.Black.copy(alpha = 0.18f)
+                        spotShadowColor = Color.Black.copy(alpha = 0.24f)
+                        clip = true
+                        shape = MorphRoundRectShape(
+                            left = cur.left,
+                            top = cur.top,
+                            right = cur.right,
+                            bottom = cur.bottom,
+                            radius = cardCornerPx
+                        )
+                        alpha = 1f
+                        return@graphicsLayer
+                    }
 
                     val cropBias = if (g.sourceProvided) 0.5f else verticalCropBias.coerceIn(0f, 1f)
                     // Uniform aspect-preserving scale so the photo / album fills cur with zero stretch
@@ -2048,14 +2130,18 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     }
                 }
         ) {
-            if (canAttemptPerTileCollage) {
-                // Opaque surface backing during predictive-back card preview (normal open/close uses
-                // the full-screen backdrop drawBehind crossover for zero sliced-text edges).
+            if (canAttemptPerTileCollage || isDecoupledAlbumCardMorph) {
+                // Opaque surface backing during decoupled album card morph (and collage predictive
+                // preview) so crossfading content never flashes dark holes mid-flight.
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .drawBehind {
-                            if (morphActiveFor() && resolvePose().previewStart > 0f) {
+                            if (!morphActiveFor()) return@drawBehind
+                            val p = resolvePose()
+                            val showBacking = (canAttemptPerTileCollage && p.previewStart > 0f) ||
+                                (isDecoupledAlbumCardMorph && p.previewStart <= 0f && !p.isRest)
+                            if (showBacking) {
                                 drawRect(surfaceBg)
                             }
                         }
@@ -2089,7 +2175,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     )
                     .onGloballyPositioned { screenCoordsRef.coords = it }
                     .graphicsLayer {
-                        if (!canAttemptPerTileCollage || !morphActiveFor()) return@graphicsLayer
+                        if ((!canAttemptPerTileCollage && !isDecoupledAlbumCardMorph) || !morphActiveFor()) return@graphicsLayer
                         val pose = resolvePose()
                         if (pose.isRest) {
                             scaleX = 1f
@@ -2109,6 +2195,21 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                             translationX = 0f
                             translationY = 0f
                             alpha = 1f
+                            return@graphicsLayer
+                        }
+                        if (isDecoupledAlbumCardMorph && pose.previewStart <= 0f) {
+                            // Keep FolderScreen 1:1 unscaled & horizontally stationary so its left
+                            // album sidebar never flies sideways during a corner album bloom.
+                            scaleX = 1f
+                            scaleY = 1f
+                            translationX = 0f
+                            translationY = if (!pose.closing) {
+                                val openProgress = (1f - pose.flight).coerceIn(0f, 1f)
+                                (1f - openProgress).pow(1.4f) * albumLiftPx
+                            } else {
+                                0f
+                            }
+                            alpha = HyperOsAlbumMorphMath.contentAlpha(pose.flight, pose.closing)
                             return@graphicsLayer
                         }
                         if (!pose.closing) {
@@ -2154,7 +2255,11 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                     is AlbumCoverMorphInfo.Single -> AlbumCoverMorphOverlay(
                         coverInfo = albumCoverInfo,
                         geometry = overlayGeometry,
-                        modifier = Modifier.align(Alignment.TopCenter)
+                        isDecoupledContainer = isDecoupledAlbumCardMorph,
+                        isClosingProvider = { animTransition.targetState == EnterExitState.PostExit },
+                        modifier = Modifier.align(
+                            if (isDecoupledAlbumCardMorph) AbsoluteAlignment.TopLeft else Alignment.TopCenter
+                        )
                     )
                     is AlbumCoverMorphInfo.Person -> PersonAvatarMorphOverlay(
                         coverInfo = albumCoverInfo,
@@ -2203,7 +2308,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             }
         }
 
-        if (isMorphing && canAttemptPerTileCollage && collageCover != null) {
+        if (isMorphing && canAttemptPerTileCollage) {
             CollagePerTileMorphOverlay(
                 coverInfo = collageCover,
                 originTracker = originTracker,
@@ -2549,6 +2654,8 @@ private fun PersonAvatarMorphOverlay(
 private fun AlbumCoverMorphOverlay(
     coverInfo: AlbumCoverMorphInfo.Single,
     geometry: () -> MorphGeometry?,
+    isDecoupledContainer: Boolean = false,
+    isClosingProvider: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -2591,14 +2698,33 @@ private fun AlbumCoverMorphOverlay(
         }
     } ?: return
 
-    Box(
-        modifier = modifier
+    val sizeMod = if (isDecoupledContainer) {
+        Modifier.size(156.dp)
+    } else {
+        Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
+    }
+    Box(
+        modifier = modifier
+            .then(sizeMod)
             .graphicsLayer {
                 val g = geometry()
                 if (g == null) {
                     alpha = 0f
+                    return@graphicsLayer
+                }
+                if (isDecoupledContainer) {
+                    val coverAlpha = HyperOsAlbumMorphMath.coverAlpha(g.flight, isClosingProvider())
+                    alpha = coverAlpha
+                    if (coverAlpha <= 0.002f || size.width <= 1f || size.height <= 1f) return@graphicsLayer
+                    val baseFrame = Rect(0f, 0f, size.width, size.height)
+                    val uScale = morphScale(baseFrame, g.current)
+                    transformOrigin = TransformOrigin(0.5f, 0.5f)
+                    scaleX = uScale
+                    scaleY = uScale
+                    translationX = g.current.center.x - size.width * 0.5f
+                    translationY = g.current.center.y - size.height * 0.5f
                     return@graphicsLayer
                 }
                 // 100% opaque right at the card (flight >= 0.80), dissolving cleanly into the album grid

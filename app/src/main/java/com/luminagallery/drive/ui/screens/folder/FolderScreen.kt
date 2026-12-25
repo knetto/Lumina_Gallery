@@ -485,15 +485,23 @@ fun FolderScreen(
         Animatable(if (effectiveShowSidebar) 1f else 0f)
     }
     var sidebarAutoOpenedByDrag by remember { mutableStateOf(false) }
+    var previousShowSidebarPref by remember { mutableStateOf(uiState.showSidebar) }
 
-    LaunchedEffect(effectiveShowSidebar) {
-        sidebarFraction.animateTo(
-            targetValue = if (effectiveShowSidebar) 1f else 0f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioNoBouncy,
-                stiffness = 430f
+    LaunchedEffect(effectiveShowSidebar, uiState.showSidebar) {
+        val target = if (effectiveShowSidebar) 1f else 0f
+        if (uiState.showSidebar == previousShowSidebarPref) {
+            // Initial load / container state settlement — snap cleanly so the sidebar never slides in on open!
+            sidebarFraction.snapTo(target)
+        } else {
+            previousShowSidebarPref = uiState.showSidebar
+            sidebarFraction.animateTo(
+                targetValue = target,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = 430f
+                )
             )
-        )
+        }
     }
 
     // Spring-loaded folder drill-in / step-up when hovering dragged photo(s) over a sidebar folder or Back pill
@@ -2420,6 +2428,23 @@ internal object SidebarNavigationMath {
         )
     }
 
+    internal fun initialScrollIndexForActiveAlbum(
+        levelData: ResolvedSidebarLevel,
+        activeFolderId: String
+    ): Int {
+        val selfOffset = if (levelData.parentSelfAlbum != null) 1 else 0
+        val targetIdx = when {
+            levelData.parentSelfAlbum?.folder?.id == activeFolderId -> 0
+            else -> {
+                val childIdx = levelData.items.indexOfFirst {
+                    nodeContainsAlbum(it, activeFolderId)
+                }
+                if (childIdx >= 0) childIdx + selfOffset else -1
+            }
+        }
+        return if (targetIdx > 1) (targetIdx - 1).coerceAtLeast(0) else 0
+    }
+
     /**
      * Drills into [tappedGroupId], cleanly auto-unwrapping pure single-child wrapper chains
      * (e.g. `XT5 -> fotos xt5 -> [Day 1, Day 2]`) so 1 tap lands directly on meaningful folders.
@@ -2564,6 +2589,8 @@ private fun SamsungAlbumSidebarRail(
     val pathKey = remember(resolvedLevel.pathNodes) {
         resolvedLevel.pathNodes.map { it.gridItem.itemId }
     }
+    val initialPathKey = remember { pathKey }
+    val railHeaderStagger = rememberLuminaStaggerState("sidebar_header_$initialPathKey")
 
     Row(
         modifier = Modifier
@@ -2595,6 +2622,18 @@ private fun SamsungAlbumSidebarRail(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .luminaStaggeredReveal(
+                                key = "sidebar_header_albums",
+                                index = 0,
+                                state = railHeaderStagger,
+                                initialDelayMs = 65L,
+                                stepMs = 20L,
+                                maxSteps = 2,
+                                maxAnimatedIndex = 2,
+                                slideY = 8.dp,
+                                startScale = 0.94f,
+                                durationMs = 200
+                            )
                             .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -2777,25 +2816,42 @@ private fun SamsungAlbumSidebarRail(
                 val levelData = remember(nodes, animatedPath, activeFolderId) {
                     SidebarNavigationMath.resolveLevel(nodes, animatedPath, activeFolderId)
                 }
-                val levelListState = rememberLazyListState()
-                val levelStagger = rememberLuminaStaggerState(animatedPath)
+                val initialScrollIdx = remember(animatedPath) {
+                    SidebarNavigationMath.initialScrollIndexForActiveAlbum(levelData, activeFolderId)
+                }
+                val levelListState = rememberLazyListState(initialFirstVisibleItemIndex = initialScrollIdx)
+                val levelStagger = rememberLuminaStaggerState(animatedPath, windowMs = 520L)
+                val staggerInitialDelayMs = if (animatedPath == initialPathKey) 85L else 0L
+                var hasSettledInitialScroll by remember(animatedPath) { mutableStateOf(false) }
+                var lastSyncedActiveId by remember(animatedPath) { mutableStateOf(activeFolderId) }
 
-                // Auto-scroll active album (or active ancestor folder) into view inside this level
+                // Position silently on initial open so the rail NEVER visibly scrolls when a folder opens;
+                // animate smoothly only when the user actively switches albums inside the open folder.
                 LaunchedEffect(activeFolderId, animatedPath, levelData.items.size) {
-                    val selfOffset = if (levelData.parentSelfAlbum != null) 1 else 0
-                    val targetIdx = when {
-                        levelData.parentSelfAlbum?.folder?.id == activeFolderId -> 0
-                        else -> {
-                            val childIdx = levelData.items.indexOfFirst {
-                                SidebarNavigationMath.nodeContainsAlbum(it, activeFolderId)
-                            }
-                            if (childIdx >= 0) childIdx + selfOffset else -1
+                    val scrollTarget = SidebarNavigationMath.initialScrollIndexForActiveAlbum(levelData, activeFolderId)
+                    if (!hasSettledInitialScroll) {
+                        if (scrollTarget > 0) {
+                            levelListState.scrollToItem(scrollTarget)
                         }
-                    }
-                    if (targetIdx >= 0) {
-                        val visible = levelListState.layoutInfo.visibleItemsInfo.map { it.index }
-                        if (targetIdx !in visible) {
-                            levelListState.animateScrollToItem((targetIdx - 1).coerceAtLeast(0))
+                        hasSettledInitialScroll = true
+                        lastSyncedActiveId = activeFolderId
+                    } else if (activeFolderId != lastSyncedActiveId) {
+                        lastSyncedActiveId = activeFolderId
+                        val selfOffset = if (levelData.parentSelfAlbum != null) 1 else 0
+                        val targetIdx = when {
+                            levelData.parentSelfAlbum?.folder?.id == activeFolderId -> 0
+                            else -> {
+                                val childIdx = levelData.items.indexOfFirst {
+                                    SidebarNavigationMath.nodeContainsAlbum(it, activeFolderId)
+                                }
+                                if (childIdx >= 0) childIdx + selfOffset else -1
+                            }
+                        }
+                        if (targetIdx >= 0) {
+                            val visible = levelListState.layoutInfo.visibleItemsInfo.map { it.index }
+                            if (targetIdx !in visible) {
+                                levelListState.animateScrollToItem((targetIdx - 1).coerceAtLeast(0))
+                            }
                         }
                     }
                 }
@@ -2834,14 +2890,15 @@ private fun SamsungAlbumSidebarRail(
                                 },
                                 modifier = Modifier.luminaStaggeredReveal(
                                     key = "self_${selfEntry.folder.id}",
-                                    index = 0,
+                                    index = (0 - initialScrollIdx).coerceAtLeast(0),
                                     state = levelStagger,
-                                    stepMs = 16L,
-                                    maxSteps = 6,
-                                    maxAnimatedIndex = 7,
-                                    slideY = 8.dp,
-                                    startScale = 0.97f,
-                                    durationMs = 210
+                                    initialDelayMs = staggerInitialDelayMs,
+                                    stepMs = 24L,
+                                    maxSteps = 7,
+                                    maxAnimatedIndex = 9,
+                                    slideY = 12.dp,
+                                    startScale = 0.90f,
+                                    durationMs = 220
                                 )
                             )
                         }
@@ -2851,16 +2908,18 @@ private fun SamsungAlbumSidebarRail(
                         items = levelData.items,
                         key = { _, it -> it.gridItem.itemId }
                     ) { idx, node ->
+                        val visibleWaveIdx = (idx + selfOffset - initialScrollIdx).coerceAtLeast(0)
                         val staggerMod = Modifier.luminaStaggeredReveal(
                             key = node.gridItem.itemId,
-                            index = idx + selfOffset,
+                            index = visibleWaveIdx,
                             state = levelStagger,
-                            stepMs = 16L,
-                            maxSteps = 6,
-                            maxAnimatedIndex = 7,
-                            slideY = 8.dp,
-                            startScale = 0.97f,
-                            durationMs = 210
+                            initialDelayMs = staggerInitialDelayMs,
+                            stepMs = 24L,
+                            maxSteps = 7,
+                            maxAnimatedIndex = 9,
+                            slideY = 12.dp,
+                            startScale = 0.90f,
+                            durationMs = 220
                         )
                         if (node.children.isEmpty()) {
                             val entry = node.gridItem as? AlbumGridItem.AlbumEntry ?: return@itemsIndexed
@@ -3428,10 +3487,16 @@ private fun BreadcrumbBar(
     onHomeClick: () -> Unit,
     onBreadcrumbClick: (BreadcrumbItem) -> Unit
 ) {
-    val rowState = rememberLazyListState()
+    val rowState = rememberLazyListState(initialFirstVisibleItemIndex = breadcrumbs.size.coerceAtLeast(0))
+    var hasSnappedInitial by remember { mutableStateOf(false) }
     LaunchedEffect(breadcrumbs.size) {
         if (breadcrumbs.isNotEmpty()) {
-            rowState.animateScrollToItem(breadcrumbs.size)
+            if (!hasSnappedInitial) {
+                rowState.scrollToItem(breadcrumbs.size)
+                hasSnappedInitial = true
+            } else {
+                rowState.animateScrollToItem(breadcrumbs.size)
+            }
         }
     }
 
