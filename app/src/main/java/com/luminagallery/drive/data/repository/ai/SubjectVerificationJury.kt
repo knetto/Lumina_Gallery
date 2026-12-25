@@ -305,7 +305,9 @@ internal object SubjectVerificationJury {
         topNonHumanProb: Float,
         clearFaceOccProb: Float,
         dominantOccProb: Float,
-        tightRealHumanScore: Float
+        tightRealHumanScore: Float,
+        isConfirmedLargePosedGroupPeer: Boolean = false,
+        dualDetectorCorroborated: Boolean = false
     ): Boolean {
         if (isMaskedOrHeavilyOccluded || landmarkCompletenessCount < 4) return false
         // Branch 1: existing exact peace-sign / hand-near-cheek guard (unchanged thresholds)
@@ -320,13 +322,47 @@ internal object SubjectVerificationJury {
         // while keeping all true pareidolia controls with SCRFD <= 0.61 strictly rejected!)
         val hasBodySupport = (yoloPersonScore >= 0.40f && matchedPersonHeight >= 0.18f) ||
             (confirmedHumanGroupScene && yoloPersonScore >= 0.35f && matchedPersonHeight >= 0.16f)
-        return scrfdConfidence >= 0.78f &&
+        if (scrfdConfidence >= 0.78f &&
             hasBodySupport &&
             realHumanProb >= 0.74f &&
             topNonHumanProb <= 0.12f &&
             tightRealHumanScore >= 0.092f &&
             clearFaceOccProb >= 0.68f &&
             clearFaceOccProb >= dominantOccProb * 3.0f
+        ) {
+            return true
+        }
+        // Branch 3: seated boat/vehicle/canoe group riders whose lower body is hidden behind the
+        // gunwale (YOLO detects torso >= 0.45 with visible box height >= 0.04).
+        val seatedGroupBodyClearFace = confirmedHumanGroupScene &&
+            yoloPersonScore >= 0.45f &&
+            matchedPersonHeight >= 0.04f &&
+            tightRealHumanScore >= 0.082f &&
+            ((scrfdConfidence >= 0.78f &&
+                realHumanProb >= 0.74f &&
+                topNonHumanProb <= 0.12f &&
+                clearFaceOccProb >= 0.62f &&
+                clearFaceOccProb >= dominantOccProb * 2.5f) ||
+                (dualDetectorCorroborated &&
+                    scrfdConfidence >= 0.72f &&
+                    realHumanProb >= 0.68f &&
+                    topNonHumanProb <= 0.14f &&
+                    clearFaceOccProb >= 0.44f &&
+                    dominantOccProb <= 0.36f &&
+                    clearFaceOccProb >= dominantOccProb * 1.25f))
+        if (seatedGroupBodyClearFace) return true
+        // Branch 4: clear full back-row faces in a confirmed large posed group photo whose bodies
+        // are completely occluded behind front rows (yoloPersonScore == 0.00).
+        return isConfirmedLargePosedGroupPeer &&
+            scrfdConfidence >= 0.74f &&
+            realHumanProb >= 0.76f &&
+            topNonHumanProb <= 0.10f &&
+            tightRealHumanScore >= 0.072f &&
+            ((clearFaceOccProb >= 0.60f && clearFaceOccProb >= dominantOccProb * 2.5f) ||
+                (dualDetectorCorroborated &&
+                    clearFaceOccProb >= 0.48f &&
+                    dominantOccProb <= 0.36f &&
+                    clearFaceOccProb >= dominantOccProb * 1.50f))
     }
 
     /**

@@ -1351,7 +1351,7 @@ object FaceClusteringEngine {
         val effectiveMinPx = minFacePx
         val effectiveMinRel = minRelSizeOverride
             ?: if (isGroupPhoto) GROUP_MIN_RELATIVE_FACE_SIZE else MIN_RELATIVE_FACE_SIZE
-        val effectiveMinRelMaxDim = minRelSizeOverride
+        val effectiveMinRelMaxDim = minRelSizeOverride?.let { it * 0.80f }
             ?: if (isGroupPhoto) GROUP_MIN_RELATIVE_MAX_DIM_SIZE else MIN_RELATIVE_MAX_DIM_SIZE
         val maxYaw = when {
             allowNeuralProfileGeometry -> 68f
@@ -1597,7 +1597,7 @@ object FaceClusteringEngine {
         if (abs(eulerX) > GROUP_MAX_ABS_EULER_X) return false
         if (w < minFacePx || h < minFacePx) return false
         val effectiveMinRel = minRelSizeOverride ?: MIN_RELATIVE_FACE_SIZE
-        val effectiveMinRelMaxDim = minRelSizeOverride ?: MIN_RELATIVE_MAX_DIM_SIZE
+        val effectiveMinRelMaxDim = minRelSizeOverride?.let { it * 0.80f } ?: MIN_RELATIVE_MAX_DIM_SIZE
         if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
         if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
         val aspect = w / h.coerceAtLeast(1f)
@@ -3171,6 +3171,80 @@ object FaceClusteringEngine {
      * or 3+ people converging gaze toward a shared focal point (cake, baby, altar), form an active
      * social group rather than turned-away passersby.
      */
+    /**
+     * Detects a heavily occluded behind-head forehead/hairline sliver or duplicate landmark patch
+     * sitting directly behind a larger foreground head box.
+     *
+     * - Case A: sliver directly above a larger foreground skull (top shifted upward by `0.35 * fh`
+     *   and padded `0.12 * fw` horizontally to cover hair/crown) with strong horizontal overlap
+     *   (`>= 75%`), lower band tucked behind the front head (`occLow >= 0.88`), substantial total
+     *   head overlap (`occAll >= 0.45`), `frontArea >= 1.25 * backArea`, and `bw < 0.065`.
+     * - Case B: direct face overlap (`>= 0.22`) where `>= 2` facial landmarks of the weaker back
+     *   detection actually fall inside the foreground head box when
+     *   `!backHasMlKit || backScrfdConfidence < 0.78f || backQuality < 0.58f`.
+     */
+    internal fun isOccludedSliverBehindForegroundHead(
+        backBox: PersonMemoryEngine.FaceBox,
+        frontBox: PersonMemoryEngine.FaceBox,
+        backLandmarksNorm: List<Point2D>,
+        backHasMlKit: Boolean,
+        backScrfdConfidence: Float,
+        backQuality: Float
+    ): Boolean {
+        val bw = backBox.width
+        val bh = backBox.height
+        val fw = frontBox.width
+        val fh = frontBox.height
+        if (bw <= 0f || bh <= 0f || fw <= 0f || fh <= 0f) return false
+        val backArea = bw * bh
+        val frontArea = fw * fh
+        if (frontArea <= backArea) return false
+
+        // Case A: forehead/hairline sliver peeking directly above a larger foreground skull.
+        if (frontBox.top > backBox.top &&
+            bw < 0.065f &&
+            frontArea >= backArea * 1.25f
+        ) {
+            val headTop = (frontBox.top - fh * 0.35f).coerceAtLeast(0f)
+            val headLeft = (frontBox.left - fw * 0.12f).coerceAtLeast(0f)
+            val headRight = (frontBox.right + fw * 0.12f).coerceAtMost(1f)
+            val hIx0 = max(backBox.left, headLeft)
+            val hIx1 = min(backBox.right, headRight)
+            val hIw = (hIx1 - hIx0).coerceAtLeast(0f)
+            val hIy0 = max(backBox.top, headTop)
+            val hIy1 = min(backBox.bottom, frontBox.bottom)
+            val hIh = (hIy1 - hIy0).coerceAtLeast(0f)
+            val occAll = (hIw * hIh) / backArea
+            if (hIw >= bw * 0.75f && occAll >= 0.45f) {
+                val lowTop = backBox.top + bh * 0.50f
+                val lowIy0 = max(lowTop, headTop)
+                val lowIy1 = min(backBox.bottom, frontBox.bottom)
+                val lowIh = (lowIy1 - lowIy0).coerceAtLeast(0f)
+                val lowArea = bw * (bh * 0.50f)
+                val occLow = if (lowArea > 0f) (hIw * lowIh) / lowArea else 0f
+                if (occLow >= 0.88f) return true
+            }
+        }
+        // Case B: weaker candidate whose facial landmarks actually fall inside the foreground head box.
+        val rawIx0 = max(backBox.left, frontBox.left)
+        val rawIy0 = max(backBox.top, frontBox.top)
+        val rawIx1 = min(backBox.right, frontBox.right)
+        val rawIy1 = min(backBox.bottom, frontBox.bottom)
+        val rawIw = (rawIx1 - rawIx0).coerceAtLeast(0f)
+        val rawIh = (rawIy1 - rawIy0).coerceAtLeast(0f)
+        val rawOcc = (rawIw * rawIh) / backArea
+        if (rawOcc >= 0.22f &&
+            backLandmarksNorm.size >= 2 &&
+            (!backHasMlKit || backScrfdConfidence < 0.78f || backQuality < 0.58f)
+        ) {
+            val insideCount = backLandmarksNorm.count { lm ->
+                lm.x in frontBox.left..frontBox.right && lm.y in frontBox.top..frontBox.bottom
+            }
+            if (insideCount >= 2) return true
+        }
+        return false
+    }
+
     internal fun computeFFormationCohesionIds(faces: List<FaceSalienceInput>): Set<Int> {
         val valid = faces.filter {
             it.signedEulerY.isFinite() &&
@@ -3742,6 +3816,44 @@ object FaceClusteringEngine {
             }.toFloat() / faces.size.toFloat() >= 0.70f &&
             faces.count { it.absEulerY >= 40f }.toFloat() / faces.size.toFloat() >= 0.70f &&
             faces.none { it.absEulerY <= 25f && it.box.width >= preMedianGeomScale * 1.35f }
+        // Compact sole-subject group in the distance (e.g., 3-8 friends seated together in a canoe
+        // / boat on a lake where every detected person is small, frontal, clustered, and salient —
+        // zero competing foreground hero or anonymous crowd).
+        val maxPreScenePersonCount = faces.maxOf { it.scenePersonCount }
+        val compactSoleSalientCount = faces.count {
+            it.aiSubjectSaliency >= 0.55f &&
+                it.absEulerY <= 28f &&
+                it.yoloPersonScore >= 0.35f &&
+                it.box.width >= 0.012f
+        }
+        val compactSoleClustered = if (faces.size in 3..8) {
+            faces.count { f ->
+                faces.any { other ->
+                    other.index != f.index &&
+                        hypot(
+                            (other.box.centerX - f.box.centerX).toDouble(),
+                            (other.box.centerY - f.box.centerY).toDouble()
+                        ).toFloat() <= 0.20f
+                }
+            }
+        } else 0
+        val isSalientCompactSoleSubjectGroup = faces.size in 3..8 &&
+            maxPreScenePersonCount <= faces.size + 2 &&
+            maxRelWidth < 0.035f &&
+            faces.maxOf { it.box.height } < 0.045f &&
+            faces.maxOf { it.matchedPersonHeight } < 0.24f &&
+            !anyHasNoForegroundSubject &&
+            !anyAnonymousCrowdCue &&
+            faces.none {
+                it.isLandmarkOrScenicNonPortraitScene ||
+                    it.isAnimalOrExhibitNonPortraitScene ||
+                    it.isStagePerformerSceneCue ||
+                    it.hasLargerNonFaceForegroundPerson
+            } &&
+            compactSoleSalientCount >= 3 &&
+            compactSoleSalientCount.toFloat() / faces.size.toFloat() >= 0.60f &&
+            compactSoleClustered >= 3 &&
+            compactSoleClustered.toFloat() / faces.size.toFloat() >= 0.60f
         // Private indoor living-room / home family gathering: relax depth-gap & small-face drops
         // so everyone seated around the room stays included instead of treated as street bystanders.
         val isPrivateHomeGathering = faces.size in 4..28 &&
@@ -3858,6 +3970,7 @@ object FaceClusteringEngine {
         val fFormationMemberIds = computeFFormationCohesionIds(faces)
         val isCoherentGroupScene = isPosedMultiRowGroupPhoto ||
             isUniformSoleSubjectProfileRow ||
+            isSalientCompactSoleSubjectGroup ||
             isPrivateHomeGathering ||
             selfieCompanionIds.isNotEmpty() ||
             (!crowdBlocksWeakGroup &&
@@ -4585,7 +4698,14 @@ object FaceClusteringEngine {
             // 3D Depth + U2-Net-P Foreground Protection: Depth Anything V2 rescues genuine foreground
             // co-subjects standing in the closest 3D plane even when U2-Net-P dips near frame edges,
             // while never rescuing bottom/edge turned-away silhouettes walking past the camera!
-            val microscopicBleedOnly = relW < 0.034f && maxRelAxis < 0.040f && f.matchedPersonHeight < 0.24f
+            val isSalientCompactSoleMember = isSalientCompactSoleSubjectGroup &&
+                f.aiSubjectSaliency >= 0.55f &&
+                f.absEulerY <= 28f &&
+                f.yoloPersonScore >= 0.35f &&
+                relW >= 0.012f &&
+                relW >= maxRelWidth * 0.55f
+            val microscopicBleedOnly = !isSalientCompactSoleMember &&
+                relW < 0.034f && maxRelAxis < 0.040f && f.matchedPersonHeight < 0.24f
             val depthConfirmedForeground = !distantBystander &&
                 !dwarfedBehindNonFacePerson &&
                 !bottomCrowdStripHead &&
@@ -4666,6 +4786,7 @@ object FaceClusteringEngine {
                 !isInBacklitBackRowChain(f, faces)
             val isPosedGroupMember = !distantBystander && (inConnectedGroup ||
                 isUniformSoleSubjectProfileRow ||
+                isSalientCompactSoleMember ||
                 protectedPrivateHomeMember ||
                 inConfirmedLargePosedGroupFormation ||
                 (!disconnectedLowSalBystander &&
@@ -4732,7 +4853,8 @@ object FaceClusteringEngine {
 
             // 0C. Microscopic distant crowd specks (< 4.2% max(w,h) or < 3.5% maxDim) in ANY scene:
             //     aspect-invariant so vertical 9:16 & wide 16:9 full-body portraits stay primary!
-            val posedSmallGroupException = (f.aiSubjectSaliency >= 0.65f &&
+            val posedSmallGroupException = isSalientCompactSoleMember ||
+                (f.aiSubjectSaliency >= 0.65f &&
                 (relW >= 0.036f || (relW >= 0.028f && geomScale >= 0.044f))) ||
                 (f.aiSubjectSaliency >= 0.85f &&
                     f.yoloPersonScore >= 0.80f &&

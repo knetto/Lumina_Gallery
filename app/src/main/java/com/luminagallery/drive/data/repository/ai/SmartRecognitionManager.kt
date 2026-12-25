@@ -11896,7 +11896,7 @@ class SmartRecognitionManager(
             val corroboratedLargeGroupCandidate = totalCandidateCount >= 5 &&
                 cand.hasStrongNeuralDetector &&
                 (cand.corroborated || candYoloScore >= 0.24f || hasNearbyGroupPeers) &&
-                candScrfd >= 0.74f &&
+                (candScrfd >= 0.74f || (cand.corroborated && candYoloScore >= 0.45f && candScrfd >= 0.70f)) &&
                 cand.landmarkCompletenessCount >= 4 &&
                 maxOf(cand.width, cand.height) >= 18f
             val confirmedLargeGroupCandidate = totalCandidateCount >= 5 &&
@@ -12874,8 +12874,8 @@ class SmartRecognitionManager(
                     juryRealHumanProb >= 0.74f &&
                     kotlin.math.abs(cand.eulerY) <= 28f &&
                     isFlagshipR50 &&
-                    rawFeatureNorm >= 20.0f &&
-                    juryOcclusionDominantProb < 0.65f
+                    rawFeatureNorm >= 19.0f &&
+                    juryOcclusionDominantProb < 0.78f
                 ) {
                     isMaskedOrHeavilyOccluded = false
                 }
@@ -13179,7 +13179,8 @@ class SmartRecognitionManager(
                     juryRealHumanProb >= 0.75f && visualQualitySharpness >= 10f && visualQualityEdgeAcuity >= 20f)) &&
             cand.landmarkCompletenessCount >= 4 &&
             (juryRealHumanProb < 0f || juryRealHumanProb >= 0.58f) &&
-            kotlin.math.abs(cand.eulerY) <= 44f && minOf(cand.width, cand.height) >= 18f &&
+            kotlin.math.abs(cand.eulerY) <= 44f &&
+            minOf(cand.width, cand.height) >= (if (cand.corroborated && yoloPersonScore >= 0.45f && aiSubjectSaliency >= 0.65f) 14f else 18f) &&
             visualQualitySharpness >= 3.6f && visualQualityContrast >= 8.2f && visualQualityEdgeAcuity >= 11.5f
         val canCheckUltraConfLargeSoftGroupFace = blurry && confirmedHumanGroupScene && confirmedFace &&
             isConfirmedForegroundSubject && !faceIsOnFlatSurface && !hasPrintCue && !hasToyCue && !isHairOnlyCrop &&
@@ -13734,7 +13735,9 @@ class SmartRecognitionManager(
             topNonHumanProb = verdict.topNonHumanProb,
             clearFaceOccProb = clearFaceOccProb,
             dominantOccProb = dominantOccProb,
-            tightRealHumanScore = juryEval.tightRealHumanScore
+            tightRealHumanScore = juryEval.tightRealHumanScore,
+            isConfirmedLargePosedGroupPeer = isConfirmedLargePosedGroupPeer,
+            dualDetectorCorroborated = cand.corroborated
         )
         val nonFaceObjectVeto = !verdict.reject &&
             SubjectVerificationJury.isNonFaceObjectPareidolia(
@@ -13765,7 +13768,7 @@ class SmartRecognitionManager(
                 "corrob=$hasStrongLivingCorroboration yolo=${"%.2f".format(Locale.US, yoloPersonScore)}"
         )
         if (rejected) {
-            emitTrace { "G2_DROP idx=$idx reason=faceJury:$rejectReason box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, verdict.realHumanProb)} top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} flat=$isDepthFlatPlane yolo=${"%.2f".format(Locale.US, yoloPersonScore)} roll=${"%.0f".format(Locale.US, uprightJuryRollDeg)}" }
+            emitTrace { "G2_DROP idx=$idx reason=faceJury:$rejectReason box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] real=${"%.2f".format(Locale.US, verdict.realHumanProb)} top=${verdict.topNonHuman}:${"%.2f".format(Locale.US, verdict.topNonHumanProb)} flat=$isDepthFlatPlane yolo=${"%.2f".format(Locale.US, yoloPersonScore)} roll=${"%.0f".format(Locale.US, uprightJuryRollDeg)} scrfd=${"%.2f".format(Locale.US, cand.scrfdConfidence ?: -1f)} ml=${cand.detectedByMlKit} lm=${cand.landmarkCompletenessCount} pH=${"%.2f".format(Locale.US, matchedPersonHeight)} grp=$confirmedHumanGroupScene lpg=$isConfirmedLargePosedGroupPeer tight=${"%.3f".format(Locale.US, juryEval.tightRealHumanScore)} nfo=${"%.3f".format(Locale.US, juryEval.nonFaceObjectScore)} clear=${"%.2f".format(Locale.US, clearFaceOccProb)} domOcc=${"%.2f".format(Locale.US, dominantOccProb)} masked=$isMaskedOrHeavilyOccluded mesh=$nonFaceMeshConfirmed" }
             val keepDepicted = deferredDepictedVeto || hasPrintCue || isRecessedNoBodyPoster || isNearFlatNoBody || posterFallbackVeto
             if (keepDepicted && verdict.realHumanProb < 0.40f) rejectedDepictionsDelta++
             return FaceJuryGateResult(
@@ -14023,7 +14026,7 @@ class SmartRecognitionManager(
         } else {
             rawPrepared
         }
-        val dedupedPrepared = SubjectVerificationJury.collapseSamePhotoDuplicates(
+        val rawDedupedPrepared = SubjectVerificationJury.collapseSamePhotoDuplicates(
             items = afterPreservedDedup,
             boxOf = { it.box },
             embeddingOf = { it.embedding },
@@ -14091,8 +14094,8 @@ class SmartRecognitionManager(
                 }
             }
         )
-        if (dedupedPrepared.size < afterPreservedDedup.size) {
-            val keptIds = dedupedPrepared.mapTo(HashSet(dedupedPrepared.size * 2)) { it.faceId }
+        if (rawDedupedPrepared.size < afterPreservedDedup.size) {
+            val keptIds = rawDedupedPrepared.mapTo(HashSet(rawDedupedPrepared.size * 2)) { it.faceId }
             for (pf in afterPreservedDedup) {
                 if (pf.faceId !in keptIds) {
                     pf.cropPath?.let { path ->
@@ -14101,6 +14104,59 @@ class SmartRecognitionManager(
                     }
                 }
             }
+        }
+        val preservedHeadBoxes = preservedHumanFaces.mapNotNull { existing ->
+            val eBox = PersonMemoryEngine.FaceBox(existing.bboxLeft, existing.bboxTop, existing.bboxRight, existing.bboxBottom)
+            if (eBox.isValidBox && !eBox.isLegacyWholePhotoPlaceholder) eBox else null
+        }
+        val dedupedPrepared = if (rawDedupedPrepared.size + preservedHeadBoxes.size >= 2 && imgW > 0f && imgH > 0f) {
+            rawDedupedPrepared.filter { pf ->
+                if (pf.isDepictedIdentityOnly || pf.positiveAnchor?.isUserAssigned == true) return@filter true
+                val cand = candidates.getOrNull(pf.faceIndex)
+                val landmarksNorm = if (cand != null) {
+                    listOfNotNull(cand.leftEye, cand.rightEye, cand.nose, cand.primaryMouthPoint)
+                        .map { pt -> FaceClusteringEngine.Point2D(pt.x / imgW, pt.y / imgH) }
+                } else {
+                    emptyList()
+                }
+                val hasMlKit = cand?.detectedByMlKit == true
+                val scrfdConf = cand?.scrfdConfidence ?: 0f
+                val blockedByPrepared = rawDedupedPrepared.any { front ->
+                    front !== pf && !front.isDepictedIdentityOnly &&
+                        FaceClusteringEngine.isOccludedSliverBehindForegroundHead(
+                            backBox = pf.box,
+                            frontBox = front.box,
+                            backLandmarksNorm = landmarksNorm,
+                            backHasMlKit = hasMlKit,
+                            backScrfdConfidence = scrfdConf,
+                            backQuality = pf.quality
+                        )
+                }
+                val blockedByPreserved = !blockedByPrepared && preservedHeadBoxes.any { frontBox ->
+                    FaceClusteringEngine.isOccludedSliverBehindForegroundHead(
+                        backBox = pf.box,
+                        frontBox = frontBox,
+                        backLandmarksNorm = landmarksNorm,
+                        backHasMlKit = hasMlKit,
+                        backScrfdConfidence = scrfdConf,
+                        backQuality = pf.quality
+                    )
+                }
+                if (blockedByPrepared || blockedByPreserved) {
+                    pf.cropPath?.let { path ->
+                        stagedCrops?.remove(path)
+                        faceEngine.deleteCropFile(path)
+                    }
+                    emitTrace {
+                        "G2_DROP idx=${pf.faceIndex} reason=occludedBehindHead box=[${"%.3f".format(Locale.US, pf.box.left)},${"%.3f".format(Locale.US, pf.box.top)},${"%.3f".format(Locale.US, pf.box.right)},${"%.3f".format(Locale.US, pf.box.bottom)}]"
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+        } else {
+            rawDedupedPrepared
         }
         if (dedupedPrepared.isEmpty()) return null
 
@@ -15871,7 +15927,7 @@ class SmartRecognitionManager(
                         "yaw=${"%.1f".format(Locale.US, pf.absEulerY)} norm=${"%.1f".format(Locale.US, pf.rawFeatureNorm)} sharp=${"%.1f".format(Locale.US, pf.sharpnessScore)} " +
                         "edge=${"%.1f".format(Locale.US, pf.edgeAcuityScore)} sal=${"%.2f".format(Locale.US, pf.aiSubjectSaliency)} dep=${"%.2f".format(Locale.US, pf.aiDepthScore)} " +
                         "yolo=${"%.2f".format(Locale.US, pf.yoloPersonScore)} pH=${"%.2f".format(Locale.US, pf.matchedPersonHeight)} scrfd=${"%.2f".format(Locale.US, pf.scrfdConfidence)} " +
-                        "real=${"%.2f".format(Locale.US, pf.juryRealHumanProb)} minPx=${"%.1f".format(Locale.US, pf.minSidePx)} group=$hasGroupEvidence"
+                        "real=${"%.2f".format(Locale.US, pf.juryRealHumanProb)} minPx=${"%.1f".format(Locale.US, pf.minSidePx)} group=$hasGroupEvidence masked=${pf.isMaskedOrHeavilyOccluded}"
                 }
                 val allowClutterBackgroundSave = !isNonCameraClutterPhoto ||
                     (pf.confirmedFace && pf.juryRealHumanProb >= 0.72f && pf.box.width >= 0.045f)

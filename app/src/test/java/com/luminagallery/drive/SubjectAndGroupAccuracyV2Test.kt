@@ -607,4 +607,246 @@ class SubjectAndGroupAccuracyV2Test {
             frontCand.canShareFaceLocation(backCand)
         )
     }
+
+    @Test
+    fun farCanoePortraitFiveRidersPassGate1AndSalientCompactSoleSubjectGroup() {
+        // Real portrait 1200x1600 canoe coordinates (relW=0.013..0.015, relMaxDim=0.0111..0.0127)
+        val riders = listOf(
+            FaceSalienceInput(0, box(0.362f, 0.476f, 0.014f, 0.012f), 14f, absEulerY = 8.4f, aiSubjectSaliency = 0.85f, aiDepthScore = 0.52f, matchedPersonHeight = 0.05f, yoloPersonScore = 0.69f, rawFeatureNorm = 20f, scenePersonCount = 5),
+            FaceSalienceInput(1, box(0.419f, 0.465f, 0.014f, 0.014f), 14f, absEulerY = 0.6f, aiSubjectSaliency = 0.85f, aiDepthScore = 0.52f, matchedPersonHeight = 0.05f, yoloPersonScore = 0.60f, rawFeatureNorm = 20f, scenePersonCount = 5),
+            FaceSalienceInput(2, box(0.506f, 0.468f, 0.013f, 0.0125f), 14f, absEulerY = 7.8f, aiSubjectSaliency = 0.82f, aiDepthScore = 0.52f, matchedPersonHeight = 0.05f, yoloPersonScore = 0.45f, rawFeatureNorm = 20f, scenePersonCount = 5),
+            FaceSalienceInput(3, box(0.291f, 0.469f, 0.015f, 0.014f), 14f, absEulerY = 2.5f, aiSubjectSaliency = 0.88f, aiDepthScore = 0.52f, matchedPersonHeight = 0.06f, yoloPersonScore = 0.65f, rawFeatureNorm = 20f, scenePersonCount = 5),
+            FaceSalienceInput(4, box(0.388f, 0.475f, 0.014f, 0.013f), 14f, absEulerY = 9.2f, aiSubjectSaliency = 0.84f, aiDepthScore = 0.52f, matchedPersonHeight = 0.05f, yoloPersonScore = 0.55f, rawFeatureNorm = 20f, scenePersonCount = 5)
+        )
+        // Gate 1 portrait geometry check with minRelSizeOverride=0.013f (0.013 * 0.80 = 0.0104)
+        for (r in riders) {
+            val l = r.box.left * 1200f
+            val t = r.box.top * 1600f
+            val ri = r.box.right * 1200f
+            val b = r.box.bottom * 1600f
+            val w = ri - l
+            val h = b - t
+            assertTrue(
+                "Far canoe rider ${r.index} must pass Gate 1 portrait geometry",
+                FaceClusteringEngine.isHumanFaceGeometryValid(
+                    bboxLeft = l, bboxTop = t, bboxRight = ri, bboxBottom = b,
+                    imageWidthPx = 1200f, imageHeightPx = 1600f,
+                    eulerX = 0f, eulerY = r.absEulerY,
+                    eyeA = FaceClusteringEngine.Point2D(l + w * 0.30f, t + h * 0.36f),
+                    eyeB = FaceClusteringEngine.Point2D(l + w * 0.70f, t + h * 0.36f),
+                    nose = FaceClusteringEngine.Point2D(l + w * 0.50f, t + h * 0.58f),
+                    mouth = FaceClusteringEngine.Point2D(l + w * 0.50f, t + h * 0.80f),
+                    isGroupPhoto = true,
+                    hasClassification = false,
+                    minFacePx = 14f,
+                    minRelSizeOverride = 0.013f
+                )
+            )
+        }
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(riders)
+        for (idx in 0..4) {
+            assertEquals(
+                "Far canoe rider $idx must stay PRIMARY_SUBJECT in compact sole-subject group",
+                FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                decisions[idx]?.tier
+            )
+        }
+    }
+
+    @Test
+    fun seatedCanoeAndLargeGroupBackRowFacesCorroboratedAgainstNonFacePareidolia() {
+        // Seated canoe right boy (pH=0.08, yolo=0.86, scrfd=0.82, real=0.76, top=0.10, tightReal=0.085, clear=0.68, domOcc=0.18)
+        assertTrue(
+            "Seated canoe rider must be corroborated against blurry-texture non-face-object veto",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.82f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.86f,
+                matchedPersonHeight = 0.08f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.76f,
+                topNonHumanProb = 0.10f,
+                clearFaceOccProb = 0.68f,
+                dominantOccProb = 0.18f,
+                tightRealHumanScore = 0.085f
+            )
+        )
+        // GROUP55 occluded-body back-row clear face (yolo=0.00, pH=0.00, scrfd=0.80, real=0.87, top=0.04)
+        assertTrue(
+            "Confirmed large posed group back-row clear face must survive non-face-object veto",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.80f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.00f,
+                matchedPersonHeight = 0.00f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.87f,
+                topNonHumanProb = 0.04f,
+                clearFaceOccProb = 0.66f,
+                dominantOccProb = 0.16f,
+                tightRealHumanScore = 0.078f,
+                isConfirmedLargePosedGroupPeer = true
+            )
+        )
+        // Pareidolia controls (low SCRFD <= 0.61 or non-group without body) must stay strictly rejected
+        assertFalse(
+            "Low-SCRFD pareidolia must never be corroborated even inside a confirmed large group",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.61f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.00f,
+                matchedPersonHeight = 0.00f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.87f,
+                topNonHumanProb = 0.04f,
+                clearFaceOccProb = 0.72f,
+                dominantOccProb = 0.12f,
+                tightRealHumanScore = 0.095f,
+                isConfirmedLargePosedGroupPeer = true
+            )
+        )
+        assertFalse(
+            "No-body face outside a confirmed large group must not bypass non-face-object veto",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.80f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.00f,
+                matchedPersonHeight = 0.00f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.87f,
+                topNonHumanProb = 0.04f,
+                clearFaceOccProb = 0.72f,
+                dominantOccProb = 0.12f,
+                tightRealHumanScore = 0.095f,
+                isConfirmedLargePosedGroupPeer = false
+            )
+        )
+        // Real diag90 dual-detector sunglasses canoe rider (far canoe freshRescan idx=2)
+        assertTrue(
+            "Dual-detector far canoe sunglasses rider must satisfy Branch 3",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.81f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.65f,
+                matchedPersonHeight = 0.05f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.74f,
+                topNonHumanProb = 0.11f,
+                clearFaceOccProb = 0.45f,
+                dominantOccProb = 0.34f,
+                tightRealHumanScore = 0.096f,
+                dualDetectorCorroborated = true
+            )
+        )
+        // Real diag90 dual-detector close canoe eating rider (rec idx=1)
+        assertTrue(
+            "Dual-detector close canoe right rider must satisfy Branch 3",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.88f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.86f,
+                matchedPersonHeight = 0.15f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.69f,
+                topNonHumanProb = 0.12f,
+                clearFaceOccProb = 0.49f,
+                dominantOccProb = 0.30f,
+                tightRealHumanScore = 0.096f,
+                dualDetectorCorroborated = true
+            )
+        )
+        // Real diag90 dual-detector GROUP55 back-row face (2560px idx=41)
+        assertTrue(
+            "Dual-detector GROUP55 back-row clear face must satisfy Branch 4",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.88f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.00f,
+                matchedPersonHeight = 0.00f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.85f,
+                topNonHumanProb = 0.06f,
+                clearFaceOccProb = 0.53f,
+                dominantOccProb = 0.31f,
+                tightRealHumanScore = 0.090f,
+                isConfirmedLargePosedGroupPeer = true,
+                dualDetectorCorroborated = true
+            )
+        )
+        // Real diag90 single-detector low-confidence GROUP55 candidate (idx=59, scrfd=0.60, ml=false)
+        assertFalse(
+            "Single-detector low-SCRFD candidate must remain blocked by Branch 4",
+            SubjectVerificationJury.isStrongClearFaceCorroborated(
+                isMaskedOrHeavilyOccluded = false,
+                scrfdConfidence = 0.60f,
+                landmarkCompletenessCount = 4,
+                yoloPersonScore = 0.00f,
+                matchedPersonHeight = 0.00f,
+                confirmedHumanGroupScene = true,
+                realHumanProb = 0.76f,
+                topNonHumanProb = 0.10f,
+                clearFaceOccProb = 0.64f,
+                dominantOccProb = 0.21f,
+                tightRealHumanScore = 0.096f,
+                isConfirmedLargePosedGroupPeer = true,
+                dualDetectorCorroborated = false
+            )
+        )
+    }
+
+    @Test
+    fun occludedForeheadHairlineAndBehindHeadLandmarkSliversAreDropped() {
+        // Real GROUP55_2560 SUB[49] hairline/forehead sliver directly above trench-coat woman SUB[24]
+        val sub49 = PersonMemoryEngine.FaceBox(0.3433f, 0.4726f, 0.3634f, 0.5038f)
+        val sub24 = PersonMemoryEngine.FaceBox(0.3449f, 0.4973f, 0.3705f, 0.5384f)
+        assertTrue(
+            "Forehead/hairline sliver directly above larger foreground skull must be dropped",
+            FaceClusteringEngine.isOccludedSliverBehindForegroundHead(
+                backBox = sub49,
+                frontBox = sub24,
+                backLandmarksNorm = emptyList(),
+                backHasMlKit = false,
+                backScrfdConfidence = 0.703f,
+                backQuality = 0.469f
+            )
+        )
+        // Normal stacked back-row person sitting clearly above foreground head must be kept
+        val clearBackRow = PersonMemoryEngine.FaceBox(0.345f, 0.440f, 0.366f, 0.474f)
+        assertFalse(
+            "Clear stacked back-row face above foreground crown must remain kept",
+            FaceClusteringEngine.isOccludedSliverBehindForegroundHead(
+                backBox = clearBackRow,
+                frontBox = sub24,
+                backLandmarksNorm = emptyList(),
+                backHasMlKit = true,
+                backScrfdConfidence = 0.86f,
+                backQuality = 0.70f
+            )
+        )
+        // Case B: weaker candidate whose landmarks fall inside the foreground head box must be dropped
+        val overlapBack = PersonMemoryEngine.FaceBox(0.335f, 0.490f, 0.358f, 0.525f)
+        val overlapLandmarks = listOf(
+            FaceClusteringEngine.Point2D(0.346f, 0.505f),
+            FaceClusteringEngine.Point2D(0.353f, 0.505f),
+            FaceClusteringEngine.Point2D(0.350f, 0.512f)
+        )
+        assertTrue(
+            "Weaker overlapping candidate with >=2 landmarks inside front head must be dropped",
+            FaceClusteringEngine.isOccludedSliverBehindForegroundHead(
+                backBox = overlapBack,
+                frontBox = sub24,
+                backLandmarksNorm = overlapLandmarks,
+                backHasMlKit = false,
+                backScrfdConfidence = 0.72f,
+                backQuality = 0.50f
+            )
+        )
+    }
 }
