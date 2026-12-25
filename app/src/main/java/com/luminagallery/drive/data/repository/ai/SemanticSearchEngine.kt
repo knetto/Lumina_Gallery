@@ -1880,6 +1880,9 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedGroupRoleNegVecs: Array<FloatArray>? = null
     @Volatile private var cachedIncidentalSceneVecs: Array<FloatArray>? = null
     @Volatile private var cachedPeopleSubjectSceneVecs: Array<FloatArray>? = null
+    @Volatile private var cachedSocialHomeRoomVecs: Array<FloatArray>? = null
+    @Volatile private var cachedSocialNightBarVecs: Array<FloatArray>? = null
+    @Volatile private var cachedSocialPublicVenueVecs: Array<FloatArray>? = null
     @Volatile private var cachedPetConceptVecs: Map<PetRecognitionEngine.PetSpecies, FloatArray>? = null
     @Volatile private var cachedNonPetConceptVecs: List<Pair<Boolean, FloatArray>>? = null // Pair(isWildOrFarm, vec)
     @Volatile private var cachedSmartSceneVecs: List<SmartSceneSpecVec>? = null
@@ -2034,6 +2037,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedGroupRoleNegVecs = null
             cachedIncidentalSceneVecs = null
             cachedPeopleSubjectSceneVecs = null
+            cachedSocialHomeRoomVecs = null
+            cachedSocialNightBarVecs = null
+            cachedSocialPublicVenueVecs = null
             cachedPetConceptVecs = null
             cachedNonPetConceptVecs = null
             cachedSmartSceneVecs = null
@@ -2629,14 +2635,24 @@ internal class SemanticSearchEngine(private val context: Context) {
         )
     }
 
+    data class SocialSettingScores(
+        val homeRoom: Float,
+        val nightBar: Float,
+        val publicVenue: Float
+    )
+
     /**
      * Zero-shot SigLIP 2 context-crop group-role tie-breaker: evaluates a `3.5×` torso-and-scene
      * context crop around a borderline detected face and returns `meanCosine(POS) - meanCosine(NEG)`.
+     * When [otherFaceBoxes] is provided, neighboring faces that overlap the `3.5×` crop are masked
+     * with neutral gray `(128,128,128)` so a smiling foreground subject never contaminates an
+     * adjacent background bystander's score.
      */
     fun evaluateFaceGroupRoleMargin(
         source: Bitmap,
         faceBox: PersonMemoryEngine.FaceBox,
-        rollDegrees: Float = 0f
+        rollDegrees: Float = 0f,
+        otherFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
     ): Float? {
         if (!isAvailable || !isSigLip2Active || !faceBox.isValidBox) return null
         ensureAllStaticPromptVectors()
@@ -2652,9 +2668,11 @@ internal class SemanticSearchEngine(private val context: Context) {
             bottom = faceBox.bottom
         ) ?: return null
         val uprightRoll = if (kotlin.math.abs(rollDegrees) >= 25f) rollDegrees else 0f
-        val cropVec = encodeRectCropFloat(
+        val cropVec = encodeGroupRoleCropFloat(
             source = source,
-            srcRect = Rect(bounds[0], bounds[1], bounds[2], bounds[3]),
+            cropBounds = bounds,
+            targetFaceBox = faceBox,
+            otherFaceBoxes = otherFaceBoxes,
             rollDegrees = uprightRoll
         ) ?: return null
         var posSum = 0f
@@ -2666,6 +2684,131 @@ internal class SemanticSearchEngine(private val context: Context) {
             negSum += FaceClusteringEngine.cosineSimilarity(cropVec, v)
         }
         return (posSum / posVecs.size.toFloat()) - (negSum / negVecs.size.toFloat())
+    }
+
+    private fun encodeGroupRoleCropFloat(
+        source: Bitmap,
+        cropBounds: IntArray,
+        targetFaceBox: PersonMemoryEngine.FaceBox,
+        otherFaceBoxes: List<PersonMemoryEngine.FaceBox>,
+        rollDegrees: Float
+    ): FloatArray? {
+        val bx0 = cropBounds[0]
+        val by0 = cropBounds[1]
+        val bx1 = cropBounds[2]
+        val by1 = cropBounds[3]
+        val cropRect = Rect(bx0, by0, bx1, by1)
+        if (otherFaceBoxes.isEmpty()) {
+            return encodeRectCropFloat(source, cropRect, rollDegrees)
+        }
+        val imgW = source.width.toFloat().coerceAtLeast(1f)
+        val imgH = source.height.toFloat().coerceAtLeast(1f)
+        val tLeft = targetFaceBox.left * imgW
+        val tTop = targetFaceBox.top * imgH
+        val tRight = targetFaceBox.right * imgW
+        val tBottom = targetFaceBox.bottom * imgH
+        val masks = ArrayList<android.graphics.RectF>(4)
+        for (peer in otherFaceBoxes) {
+            if (!peer.isValidBox) continue
+            if (PersonMemoryEngine.computeIoU(targetFaceBox, peer) >= 0.35f) continue
+            val pw = (peer.right - peer.left) * imgW
+            val ph = (peer.bottom - peer.top) * imgH
+            val ml = (peer.left * imgW - pw * 0.15f).coerceAtLeast(bx0.toFloat())
+            val mt = (peer.top * imgH).coerceAtLeast(by0.toFloat())
+            val mr = (peer.right * imgW + pw * 0.15f).coerceAtMost(bx1.toFloat())
+            val mb = (peer.bottom * imgH + ph * 0.25f).coerceAtMost(by1.toFloat())
+            if (mr <= ml + 2f || mb <= mt + 2f) continue
+            // Never paint inside the target face box itself
+            if (ml < tRight && mr > tLeft && mt < tBottom && mb > tTop) {
+                val safeLeft = ml
+                val safeRight = mr
+                if (safeLeft < tLeft && tLeft - safeLeft >= 4f) {
+                    masks.add(android.graphics.RectF(safeLeft - bx0, mt - by0, tLeft - bx0, mb - by0))
+                }
+                if (safeRight > tRight && safeRight - tRight >= 4f) {
+                    masks.add(android.graphics.RectF(tRight - bx0, mt - by0, safeRight - bx0, mb - by0))
+                }
+            } else {
+                masks.add(android.graphics.RectF(ml - bx0, mt - by0, mr - bx0, mb - by0))
+            }
+        }
+        if (masks.isEmpty()) {
+            return encodeRectCropFloat(source, cropRect, rollDegrees)
+        }
+        val cw = (bx1 - bx0).coerceAtLeast(2)
+        val ch = (by1 - by0).coerceAtLeast(2)
+        val temp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = android.graphics.Canvas(temp)
+            canvas.drawBitmap(source, cropRect, Rect(0, 0, cw, ch), null)
+            val paint = android.graphics.Paint().apply {
+                color = android.graphics.Color.rgb(128, 128, 128)
+                style = android.graphics.Paint.Style.FILL
+            }
+            for (r in masks) {
+                canvas.drawRect(r, paint)
+            }
+            encodeRectCropFloat(temp, Rect(0, 0, cw, ch), rollDegrees)
+        } finally {
+            temp.recycle()
+        }
+    }
+
+    /**
+     * Zero-cost (`~0.01 ms`) 3-way social-setting prior (`homeRoom`, `nightBar`, `publicVenue`)
+     * scored directly from the already-computed whole-photo [semanticBlob].
+     */
+    fun evaluateSocialSettingFromBlob(semanticBlob: ByteArray): SocialSettingScores? {
+        if (!isAvailable || !isSigLip2Active || semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return null
+        }
+        ensureSocialSettingPromptVectors()
+        val homeVecs = cachedSocialHomeRoomVecs ?: return null
+        val barVecs = cachedSocialNightBarVecs ?: return null
+        val pubVecs = cachedSocialPublicVenueVecs ?: return null
+        val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
+        if (invNorm <= 0f) return null
+        fun maxScore(vecs: Array<FloatArray>): Float {
+            var best = -1f
+            val dim = semanticBlob.size
+            for (v in vecs) {
+                val s = if (v.size == dim) {
+                    (SemanticEmbeddingCodec.dotQueryAgainstInt8(v, semanticBlob) * invNorm).coerceIn(-1f, 1f)
+                } else -1f
+                if (s > best) best = s
+            }
+            return best
+        }
+        return SocialSettingScores(
+            homeRoom = maxScore(homeVecs),
+            nightBar = maxScore(barVecs),
+            publicVenue = maxScore(pubVecs)
+        )
+    }
+
+    private fun ensureSocialSettingPromptVectors() {
+        if (cachedSocialHomeRoomVecs != null && cachedSocialNightBarVecs != null && cachedSocialPublicVenueVecs != null) {
+            return
+        }
+        synchronized(this) {
+            if (cachedSocialHomeRoomVecs == null) {
+                encodePromptGroupVectors(PRIVATE_HOME_GATHERING_PROMPTS)
+                    ?.takeIf { it.size == PRIVATE_HOME_GATHERING_PROMPTS.size }
+                    ?.let { cachedSocialHomeRoomVecs = it.toTypedArray() }
+            }
+            if (cachedSocialNightBarVecs == null) {
+                encodePromptGroupVectors(NIGHTLIFE_BAR_CROWD_PROMPTS)
+                    ?.takeIf { it.size == NIGHTLIFE_BAR_CROWD_PROMPTS.size }
+                    ?.let { cachedSocialNightBarVecs = it.toTypedArray() }
+            }
+            if (cachedSocialPublicVenueVecs == null) {
+                encodePromptGroupVectors(PUBLIC_VENUE_STRANGER_PROMPTS)
+                    ?.takeIf { it.size == PUBLIC_VENUE_STRANGER_PROMPTS.size }
+                    ?.let { cachedSocialPublicVenueVecs = it.toTypedArray() }
+            }
+        }
     }
 
     /**
@@ -4649,6 +4792,20 @@ internal class SemanticSearchEngine(private val context: Context) {
             "this is a portrait or close-up photo of a person posing for the camera.",
             "this is a group photo of friends, family, or teammates posing together.",
             "this is a photo where people in the foreground are the main subject."
+        )
+        private val PRIVATE_HOME_GATHERING_PROMPTS = listOf(
+            "this is a photo of family or friends sitting on sofas and chairs inside a private home living room.",
+            "this is a candid photo of a family birthday gathering around a coffee table in a cozy home.",
+            "this is a photo of people sitting around a dining table or living room inside a house."
+        )
+        private val NIGHTLIFE_BAR_CROWD_PROMPTS = listOf(
+            "this is a candid nightlife photo taken inside a dark bar, pub, club, or party venue with drinks and crowd.",
+            "this is a flash photo of people socializing in a crowded bar or nightclub."
+        )
+        private val PUBLIC_VENUE_STRANGER_PROMPTS = listOf(
+            "this is a photo taken at a tourist attraction, amusement park queue, busy street, or public plaza with strangers nearby.",
+            "this is a photo of a public outdoor performance, traditional musicians, or street show watched by spectators.",
+            "this is a sightseeing photo of a landmark, park, or street with incidental passersby."
         )
 
         // Keep every prompt strictly parallel ("this is a photo of ...") with zero template bias

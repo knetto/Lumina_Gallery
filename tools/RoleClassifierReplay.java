@@ -77,6 +77,26 @@ class RoleClassifierReplay {
                 }
             }
         }
+        Map<String, boolean[]> socialByPhoto = new HashMap<>();
+        Map<String, Float> lumaByPhoto = new HashMap<>();
+        if (args.length >= 5 && !args[4].isBlank()) {
+            Path socialPath = Path.of(args[4]);
+            try (BufferedReader sbr = Files.newBufferedReader(socialPath, StandardCharsets.UTF_8)) {
+                String sline;
+                while ((sline = sbr.readLine()) != null) {
+                    if (sline.isBlank()) continue;
+                    String[] sc = sline.split("\t");
+                    if (sc.length < 3) continue;
+                    socialByPhoto.put(sc[0], new boolean[] {
+                        "1".equals(sc[1]) || "true".equalsIgnoreCase(sc[1]),
+                        "1".equals(sc[2]) || "true".equalsIgnoreCase(sc[2])
+                    });
+                    if (sc.length >= 4) {
+                        lumaByPhoto.put(sc[0], Float.parseFloat(sc[3]));
+                    }
+                }
+            }
+        }
 
         Map<String, List<Row>> byPhoto = new LinkedHashMap<>();
         try (BufferedReader br = Files.newBufferedReader(inPath, StandardCharsets.UTF_8)) {
@@ -137,8 +157,21 @@ class RoleClassifierReplay {
                     maxRelW = Math.max(maxRelW, box.getWidth());
                     String gazeKey = r.photoId + ":" + r.faceIdx;
                     float eyeContact = gazeByKey.getOrDefault(gazeKey, -1f);
+                    if (eyeContact >= 0f && Float.isFinite(r.absEulerY) && r.absEulerY >= 36f) {
+                        float yawCap;
+                        if (r.absEulerY >= 55f) {
+                            yawCap = 0.14f;
+                        } else if (r.absEulerY >= 45f) {
+                            yawCap = 0.14f + ((55f - r.absEulerY) / 10f) * 0.24f;
+                        } else {
+                            yawCap = 0.38f + ((45f - r.absEulerY) / 9f) * 0.62f;
+                        }
+                        if (eyeContact > yawCap) eyeContact = yawCap;
+                    }
                     float gazeYaw = gazeYawByKey.getOrDefault(gazeKey, Float.NaN);
                     float torsoEngagement = poseByKey.getOrDefault(gazeKey, -1f);
+                    boolean[] socialFlags = socialByPhoto.getOrDefault(r.photoId, new boolean[] { false, false });
+                    float meanLuma = lumaByPhoto.getOrDefault(r.photoId, Float.NaN);
                     inputs.add(new FaceSalienceInput(
                         r.faceIdx,
                         box,
@@ -174,7 +207,10 @@ class RoleClassifierReplay {
                         gazeYaw,
                         0,
                         0f,
-                        torsoEngagement
+                        torsoEngagement,
+                        socialFlags[0],
+                        socialFlags[1],
+                        meanLuma
                     ));
                 }
 

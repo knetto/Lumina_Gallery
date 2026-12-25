@@ -11147,8 +11147,8 @@ class SmartRecognitionManager(
         private val frontalCoreBoxes: List<Pair<Int, PersonMemoryEngine.FaceBox>>
     ) {
         fun matchesFormationScale(box: PersonMemoryEngine.FaceBox): Boolean =
-            box.width >= medRelW * 0.68f ||
-                (medRelH > 0f && box.height >= medRelH * 0.78f && box.width >= medRelW * 0.54f)
+            box.width >= medRelW * 0.58f ||
+                (medRelH > 0f && box.height >= medRelH * 0.72f && box.width >= medRelW * 0.52f)
 
         fun hasFormationPeers(faceIndex: Int, box: PersonMemoryEngine.FaceBox): Boolean {
             var nearPeers = 0
@@ -11156,8 +11156,9 @@ class SmartRecognitionManager(
                 if (peerIdx == faceIndex) continue
                 val dx = kotlin.math.abs(peerBox.centerX - box.centerX)
                 val dy = kotlin.math.abs(peerBox.centerY - box.centerY)
-                if (dx <= medRelW * 3.2f && dy <= medRelH * 2.0f) return true
-                if (dx <= medRelW * 4.5f && dy <= medRelH * 3.0f) {
+                if (dx <= medRelW * 3.5f && dy <= medRelH * 2.2f) return true
+                if (dx <= medRelW * 5.0f && dy <= medRelH * 2.5f) return true
+                if (dx <= medRelW * 5.5f && dy <= medRelH * 3.2f) {
                     nearPeers++
                     if (nearPeers >= 2) return true
                 }
@@ -11298,14 +11299,28 @@ class SmartRecognitionManager(
         val preservedHumanBoxesForGroup = preservedHumanFaces
             .map { PersonMemoryEngine.FaceBox(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom) }
             .filter { it.isValidBox && !it.isLegacyWholePhotoPlaceholder }
+        val preGateSocialSetting = if (semanticBlob.isNotEmpty()) {
+            semanticSearchEngine.evaluateSocialSettingFromBlob(semanticBlob)
+        } else null
+        val preGateCrowdMargin = if (semanticBlob.isNotEmpty()) {
+            semanticSearchEngine.evaluateAnonymousCrowdSceneMarginFromBlob(semanticBlob)
+        } else null
+        val preGateIncidentalMargin = if (semanticBlob.isNotEmpty()) {
+            semanticSearchEngine.evaluateIncidentalSceneMarginFromBlob(semanticBlob)
+        } else null
+        val isPrivateIndoorGatheringPreGate = preGateSocialSetting != null &&
+            preGateSocialSetting.homeRoom >= 0.088f &&
+            (preGateSocialSetting.homeRoom - preGateSocialSetting.publicVenue) >= 0.024f &&
+            (preGateCrowdMargin == null || preGateCrowdMargin <= 0.005f) &&
+            (preGateIncidentalMargin == null || preGateIncidentalMargin <= 0.0f)
         val largeGroupSceneMarginsOk = totalCandidateCount >= 12 &&
             !item.isVideo &&
             !hasPrintCue &&
             !hasToyCue &&
             mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
             semanticBlob.isNotEmpty() && run {
-                val cm = semanticSearchEngine.evaluateAnonymousCrowdSceneMarginFromBlob(semanticBlob)
-                val im = semanticSearchEngine.evaluateIncidentalSceneMarginFromBlob(semanticBlob)
+                val cm = preGateCrowdMargin
+                val im = preGateIncidentalMargin
                 val sm = semanticSearchEngine.evaluateStagePerformerSceneMarginFromBlob(semanticBlob)
                 cm != null && cm < -0.005f &&
                     (im == null || im < 0.015f) &&
@@ -11690,7 +11705,8 @@ class SmartRecognitionManager(
                     largePosedGroupStage2 = largePosedGroupStage2,
                     precomputedBatchEmbedding = precomputedBatchEmbeddings[idx],
                     cachedVisualQuality = cachedVisualQualityByFaceIdx[idx],
-                    sharedDetailProvider = sharedDetailProvider
+                    sharedDetailProvider = sharedDetailProvider,
+                    isPrivateIndoorGatheringScene = isPrivateIndoorGatheringPreGate
                 )
                 if (evalResult.updatedDepthMap != null) {
                     depthSubjectMap = evalResult.updatedDepthMap
@@ -12098,7 +12114,8 @@ class SmartRecognitionManager(
         largePosedGroupStage2: ConfirmedLargePosedGroupStage2Context? = null,
         precomputedBatchEmbedding: FaceEmbeddingEngine.EmbeddingWithNorm? = null,
         cachedVisualQuality: CropVisualQuality? = null,
-        sharedDetailProvider: ((PersonMemoryEngine.FaceBox, Float) -> LocalDetail?)? = null
+        sharedDetailProvider: ((PersonMemoryEngine.FaceBox, Float) -> LocalDetail?)? = null,
+        isPrivateIndoorGatheringScene: Boolean = false
     ): FaceCandidateEvalResult {
         var depthSubjectMap = initialDepthMap
         var rejectedDepictionsDelta = 0
@@ -12838,7 +12855,8 @@ class SmartRecognitionManager(
                     precomputedEnhancedTta = if (precomputedBatchEmbedding != null) false else speculativeUseEnhancedTta,
                     largePosedGroupStage2 = largePosedGroupStage2,
                     isMaskedOrHeavilyOccluded = isMaskedOrHeavilyOccluded,
-                    sharedDetailProvider = sharedDetailProvider
+                    sharedDetailProvider = sharedDetailProvider,
+                    isPrivateIndoorGatheringScene = isPrivateIndoorGatheringScene
                 ) ?: return dropped()
                 embedding = embedGate.embedding
                 rawFeatureNorm = embedGate.rawFeatureNorm
@@ -13017,7 +13035,8 @@ class SmartRecognitionManager(
         precomputedEnhancedTta: Boolean = false,
         largePosedGroupStage2: ConfirmedLargePosedGroupStage2Context? = null,
         isMaskedOrHeavilyOccluded: Boolean = false,
-        sharedDetailProvider: ((PersonMemoryEngine.FaceBox, Float) -> LocalDetail?)? = null
+        sharedDetailProvider: ((PersonMemoryEngine.FaceBox, Float) -> LocalDetail?)? = null,
+        isPrivateIndoorGatheringScene: Boolean = false
     ): FaceEmbedGateResult? {
         val isSoleCorroboratedForeground = gate1Size == 1 &&
             yoloPersonScore >= 0.75f &&
@@ -13163,7 +13182,7 @@ class SmartRecognitionManager(
             cand.landmarkCompletenessCount >= 4 &&
             (juryRealHumanProb < 0f || juryRealHumanProb >= 0.64f) &&
             largePosedGroupStage2.matchesFormationScale(detectedBox) &&
-            minOf(cand.width, cand.height) >= 22f &&
+            minOf(cand.width, cand.height) >= 18f &&
             kotlin.math.abs(cand.eulerY) <= 64f &&
             visualQualitySharpness >= maxOf(1.8f, largePosedGroupStage2.medSharpness * 0.25f) &&
             visualQualityContrast >= 4.8f &&
@@ -13313,6 +13332,7 @@ class SmartRecognitionManager(
         if (canCheckLargeSoftGroupFace) groupBlurNormFloor = minOf(groupBlurNormFloor, 18.0f)
         if (canCheckConfirmedLargePosedGroupFace) {
             val posedFloor = when {
+                (cand.scrfdConfidence ?: 0f) >= 0.78f && visualQualitySharpness >= 10f -> 15.0f
                 (cand.scrfdConfidence ?: 0f) >= 0.76f && visualQualitySharpness >= 10f -> 15.5f
                 juryRealHumanProb >= 0.80f && kotlin.math.abs(cand.eulerY) <= 28f &&
                     visualQualityContrast >= 12f && visualQualityEdgeAcuity >= 15f -> 15.0f
@@ -13341,14 +13361,21 @@ class SmartRecognitionManager(
         val recoveredShadowDetail = canCheckShadowedDiningFace
 
         val allowSharpForegroundProfileNorm = isSideProfileOnly &&
-            rawFeatureNorm >= 13.5f &&
+            rawFeatureNorm >= 11.5f &&
             (cand.scrfdConfidence ?: 0f) >= 0.72f &&
-            yoloPersonScore >= 0.82f &&
-            matchedPersonHeight >= 0.25f &&
-            juryRealHumanProb >= 0.78f &&
-            visualQualitySharpness >= 8.5f &&
-            visualQualityEdgeAcuity >= 20.0f &&
-            (activeScene?.persons?.size ?: 0) in 1..4
+            yoloPersonScore >= 0.75f &&
+            matchedPersonHeight >= 0.24f &&
+            (aiSubjectSaliency < 0f || aiSubjectSaliency >= 0.50f) &&
+            juryRealHumanProb >= 0.65f &&
+            visualQualitySharpness >= 10.0f &&
+            visualQualityEdgeAcuity >= 18.0f &&
+            (activeScene?.persons?.size ?: 0) in 1..12
+        val allowPrivateHomeSmallFaceNorm = isPrivateIndoorGatheringScene &&
+            minOf(cand.width, cand.height) >= 18f &&
+            (cand.scrfdConfidence ?: 0f) >= 0.65f &&
+            visualQualitySharpness >= 12.0f &&
+            rawFeatureNorm >= 13.0f &&
+            (aiDepthScore >= 0.80f || yoloPersonScore >= 0.50f)
         val allowConfirmedPosedGroupNorm = canCheckConfirmedLargePosedGroupFace &&
             rawFeatureNorm >= 15.0f &&
             juryRealHumanProb >= 0.80f &&
@@ -13360,6 +13387,7 @@ class SmartRecognitionManager(
             juryRealHumanProb >= 0.85f &&
             rawFeatureNorm >= 14.0f
         if (!isUserExplicitAnchor && isFlagshipR50 && !allowSharpForegroundProfileNorm &&
+            !allowPrivateHomeSmallFaceNorm &&
             !allowConfirmedPosedGroupNorm && !allowBorderClippedForegroundNorm &&
             FaceClusteringEngine.isArcFaceR50NormUnrecognizable(
                 rawFeatureNorm = rawFeatureNorm,
@@ -13984,17 +14012,32 @@ class SmartRecognitionManager(
             canCollapse = { a, b ->
                 val distinctAnchors = a.positiveAnchor != null && b.positiveAnchor != null &&
                     a.positiveAnchor.memoryId != b.positiveAnchor.memoryId
-                // For overlapping heads, respect both original landmarks and scene person assignments.
+                // For overlapping heads, distinguish two DIFFERENT matched YOLO people from a
+                // vertically shifted double-detection on the SAME person (e.g. 55-person group!).
                 val overlapIoU = PersonMemoryEngine.computeIoU(a.box, b.box)
                 val overlapContain = SubjectVerificationJury.containmentOfSmaller(a.box, b.box)
                 val pairEmbSim = if (a.embedding.isNotEmpty() && a.embedding.size == b.embedding.size) {
                     FaceClusteringEngine.cosineSimilarity(a.embedding, b.embedding)
                 } else -1f
+                val personA = matchedPersonByFaceIdx[a.faceIndex]
+                val personB = matchedPersonByFaceIdx[b.faceIndex]
+                val distinctScenePersons = personA != null && personB != null &&
+                    personA !== personB &&
+                    PersonMemoryEngine.computeIoU(personA.box, personB.box) < 0.72f
+                val xOverlap = (minOf(a.box.right, b.box.right) - maxOf(a.box.left, b.box.left)).coerceAtLeast(0f)
+                val minW = minOf(a.box.width, b.box.width).coerceAtLeast(1e-4f)
+                val maxH = maxOf(a.box.height, b.box.height).coerceAtLeast(1e-4f)
+                val centerDy = kotlin.math.abs(a.box.centerY - b.box.centerY)
+                val samePersonVerticalShiftDup = !distinctScenePersons &&
+                    (xOverlap / minW) >= 0.68f &&
+                    overlapIoU >= 0.28f &&
+                    centerDy <= maxH * 0.52f
                 when {
                     distinctAnchors -> false
                     overlapContain < 0.1f -> false
                     overlapIoU >= 0.55f && overlapContain >= 0.85f -> true
-                    a.matchedPersonHeight > 0f && b.matchedPersonHeight > 0f -> pairEmbSim >= 0.55f
+                    distinctScenePersons -> pairEmbSim >= 0.55f
+                    samePersonVerticalShiftDup -> true
                     overlapIoU >= 0.36f && overlapContain >= 0.55f -> true
                     overlapIoU >= 0.30f && overlapContain >= 0.68f -> true
                     else -> candidates[a.faceIndex].canShareFaceLocation(candidates[b.faceIndex])
@@ -14096,8 +14139,20 @@ class SmartRecognitionManager(
                 (activeScene?.animals?.any { it.box.area >= 0.04f } == true) ||
                 (exhibitSceneMargin != null && exhibitSceneMargin >= 0.015f)
             )
+        val socialSetting = if (semanticBlob.isNotEmpty()) {
+            semanticSearchEngine.evaluateSocialSettingFromBlob(semanticBlob)
+        } else null
+        val isPrivateIndoorGatheringScene = socialSetting != null &&
+            socialSetting.homeRoom >= 0.088f &&
+            (socialSetting.homeRoom - socialSetting.publicVenue) >= 0.024f &&
+            (crowdSceneMargin == null || crowdSceneMargin <= 0.005f) &&
+            (incidentalSceneMargin == null || incidentalSceneMargin <= 0.0f)
+        val isDarkNightlifeBarScene = socialSetting != null &&
+            socialSetting.nightBar >= 0.102f &&
+            (socialSetting.nightBar - socialSetting.homeRoom) >= 0.030f
+        val photoMeanLuma = estimateMeanLuma(bitmap)
         emitTrace {
-            "SCENE_CUES inc=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} crowd=${crowdSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} stage=${stageSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} anon=$isAnonymousCrowdSceneCue stageCue=$isStagePerformerSceneCue grpEv=$hasGroupEvidence"
+            "SCENE_CUES inc=${incidentalSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} crowd=${crowdSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} stage=${stageSceneMargin?.let { "%.4f".format(Locale.US, it) } ?: "null"} privHome=$isPrivateIndoorGatheringScene darkBar=$isDarkNightlifeBarScene luma=${"%.0f".format(Locale.US, photoMeanLuma)} anon=$isAnonymousCrowdSceneCue stageCue=$isStagePerformerSceneCue grpEv=$hasGroupEvidence"
         }
 
         // Person-relative depth plane analysis (solves foreground-table depth compression where
@@ -14148,11 +14203,29 @@ class SmartRecognitionManager(
         }
         val exifSubjectArea = exifSignals.subjectAreaBox
 
-        val neuralGazeByFaceIdx = HashMap<Int, Pair<Float, Float>>(6)
+        val neuralGazeByFaceIdx = HashMap<Int, Pair<Float, Float>>(12)
         val bodyPoseScoreByFaceIdx = HashMap<Int, Float>(6)
         val companionPriorByFaceIdx = HashMap<Int, Float>(6)
         var neuralGazeEvalBudget = 0
         var bodyPoseEvalBudget = 0
+        // Eager multi-face gaze pass BEFORE salience/group locking (~7 ms/face -> ~70 ms for 10 faces):
+        // lets eye-contact inform back-row posed protection, adjacent photobomber break-out, and
+        // dark-bar peripheral filtering instead of running only after hard locks fired.
+        if (mediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
+            dedupedPrepared.size in 2..16
+        ) {
+            val eagerCandidates = dedupedPrepared
+                .filter { !it.isDepictedIdentityOnly }
+                .sortedByDescending { it.box.width }
+                .take(12)
+            for (pf in eagerCandidates) {
+                val pred = faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb, pf.absEulerY)
+                if (pred != null) {
+                    neuralGazeByFaceIdx[pf.faceIndex] = pred.cameraEyeContactScore to pred.yawDeg
+                    neuralGazeEvalBudget++
+                }
+            }
+        }
         val effectiveDHash64 = if (photoDHash64 != 0L) photoDHash64 else if (burstHistory.isNotEmpty() && !item.isVideo) {
             computeBitmapPerceptualDHash64(bitmap)
         } else 0L
@@ -14198,16 +14271,27 @@ class SmartRecognitionManager(
                 (pf.box.centerX < 0.25f || pf.box.centerX > 0.75f || pf.box.centerY >= 0.88f) &&
                 pf.box.width < 0.085f &&
                 (pf.matchedPersonHeight <= 0f || pf.matchedPersonHeight <= 0.28f)
-            val initialGaze: Pair<Float, Float> = if (isBottomCornerCandidate && neuralGazeEvalBudget < 6) {
-                neuralGazeEvalBudget++
-                val pred = faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb)
-                if (pred != null) {
-                    val pair = pred.cameraEyeContactScore to pred.yawDeg
-                    neuralGazeByFaceIdx[pf.faceIndex] = pair
-                    emitTrace {
-                        "PRE_SALIENCE_GAZE idx=${pf.faceIndex} yaw=${"%.1f".format(Locale.US, pred.yawDeg)} pitch=${"%.1f".format(Locale.US, pred.pitchDeg)} eyeContact=${"%.3f".format(Locale.US, pred.cameraEyeContactScore)}"
+            val initialGaze: Pair<Float, Float> = neuralGazeByFaceIdx[pf.faceIndex]
+                ?: if (isBottomCornerCandidate && neuralGazeEvalBudget < 12) {
+                    neuralGazeEvalBudget++
+                    val pred = faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb, pf.absEulerY)
+                    if (pred != null) {
+                        val pair = pred.cameraEyeContactScore to pred.yawDeg
+                        neuralGazeByFaceIdx[pf.faceIndex] = pair
+                        emitTrace {
+                            "PRE_SALIENCE_GAZE idx=${pf.faceIndex} yaw=${"%.1f".format(Locale.US, pred.yawDeg)} pitch=${"%.1f".format(Locale.US, pred.pitchDeg)} eyeContact=${"%.3f".format(Locale.US, pred.cameraEyeContactScore)}"
+                        }
+                        pair
+                    } else {
+                        FaceGazeScorer.estimateHeadLensEyeContact(
+                            signedEulerY = pf.signedEulerY,
+                            absEulerY = pf.absEulerY,
+                            eulerX = pf.eulerX,
+                            centerX = pf.box.centerX,
+                            centerY = pf.box.centerY,
+                            eyeOpenProb = pf.eyeOpenProb
+                        ) to Float.NaN
                     }
-                    pair
                 } else {
                     FaceGazeScorer.estimateHeadLensEyeContact(
                         signedEulerY = pf.signedEulerY,
@@ -14218,16 +14302,6 @@ class SmartRecognitionManager(
                         eyeOpenProb = pf.eyeOpenProb
                     ) to Float.NaN
                 }
-            } else {
-                FaceGazeScorer.estimateHeadLensEyeContact(
-                    signedEulerY = pf.signedEulerY,
-                    absEulerY = pf.absEulerY,
-                    eulerX = pf.eulerX,
-                    centerX = pf.box.centerX,
-                    centerY = pf.box.centerY,
-                    eyeOpenProb = pf.eyeOpenProb
-                ) to Float.NaN
-            }
             val burstState = if (burstHistory.isNotEmpty() && !item.isVideo && effectiveDHash64 != 0L) {
                 FaceClusteringEngine.assessBurstFaceMotion(
                     targetBox = pf.box,
@@ -14278,7 +14352,10 @@ class SmartRecognitionManager(
                     cameraEyeContactScore = initialGaze.first,
                     cameraGazeYawDeg = initialGaze.second,
                     burstMotionState = burstState,
-                    knownCompanionPrior = initialCompanionPrior
+                    knownCompanionPrior = initialCompanionPrior,
+                    isPrivateIndoorGatheringScene = isPrivateIndoorGatheringScene,
+                    isDarkNightlifeBarScene = isDarkNightlifeBarScene,
+                    photoMeanLuma = photoMeanLuma
                 )
             )
         }
@@ -14327,7 +14404,10 @@ class SmartRecognitionManager(
                         isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
                         isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
                         isAnimalOrExhibitNonPortraitScene = isAnimalOrExhibitNonPortraitScene,
-                        isStagePerformerSceneCue = isStagePerformerSceneCue
+                        isStagePerformerSceneCue = isStagePerformerSceneCue,
+                        isPrivateIndoorGatheringScene = isPrivateIndoorGatheringScene,
+                        isDarkNightlifeBarScene = isDarkNightlifeBarScene,
+                        photoMeanLuma = photoMeanLuma
                     )
                 )
             }
@@ -14438,9 +14518,9 @@ class SmartRecognitionManager(
             baseInput: FaceClusteringEngine.FaceSalienceInput
         ): FaceClusteringEngine.FaceSalienceInput {
             val gazePair = neuralGazeByFaceIdx[pf.faceIndex] ?: run {
-                if (neuralGazeEvalBudget < 6 && !pf.isDepictedIdentityOnly) {
+                if (neuralGazeEvalBudget < 12 && !pf.isDepictedIdentityOnly) {
                     neuralGazeEvalBudget++
-                    faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb)?.let { pred ->
+                    faceGazeEngine.estimateGaze(bitmap, pf.box, pf.eyeOpenProb, pf.absEulerY)?.let { pred ->
                         (pred.cameraEyeContactScore to pred.yawDeg).also { neuralGazeByFaceIdx[pf.faceIndex] = it }
                     }
                 } else null
@@ -14501,10 +14581,14 @@ class SmartRecognitionManager(
                 val (pf, input, decision) = triple
                 val (canRescue, canVeto) = flags
                 val rollDeg = candidates.getOrNull(pf.faceIndex)?.eulerZ ?: 0f
+                val otherBoxes = dedupedPrepared
+                    .filter { it.faceIndex != pf.faceIndex && !it.isDepictedIdentityOnly }
+                    .map { it.box }
                 val roleMargin = semanticSearchEngine.evaluateFaceGroupRoleMargin(
                     source = bitmap,
                     faceBox = pf.box,
-                    rollDegrees = rollDeg
+                    rollDegrees = rollDeg,
+                    otherFaceBoxes = otherBoxes
                 ) ?: continue
                 computedRoleMarginByFaceIdx[pf.faceIndex] = roleMargin
                 val enrichedInput = resolveBorderlineSignals(pf, input)
@@ -14559,7 +14643,10 @@ class SmartRecognitionManager(
                     if (semanticSearchEngine.isSigLip2Active && lazyRoleEvalBudget < 6) {
                         lazyRoleEvalBudget++
                         val rollDeg = candidates.getOrNull(pf.faceIndex)?.eulerZ ?: 0f
-                        semanticSearchEngine.evaluateFaceGroupRoleMargin(bitmap, pf.box, rollDeg) ?: 0f
+                        val otherBoxes = dedupedPrepared
+                            .filter { it.faceIndex != pf.faceIndex && !it.isDepictedIdentityOnly }
+                            .map { it.box }
+                        semanticSearchEngine.evaluateFaceGroupRoleMargin(bitmap, pf.box, rollDeg, otherBoxes) ?: 0f
                     } else {
                         0f
                     }
@@ -33420,7 +33507,12 @@ class SmartRecognitionManager(
                     verifiedFaceMinSidePx >= 26f &&
                     sharpnessScore >= 6.5f &&
                     edgeAcuityScore >= 12.5f
-                return legacyCrispWide || neuralFiqaSmall
+                val readableSmallRoomOrGroup = rawFeatureNorm >= 16.5f &&
+                    box.width >= 0.016f &&
+                    box.height >= 0.016f &&
+                    verifiedFaceMinSidePx >= 20f &&
+                    sharpnessScore >= 10f
+                return legacyCrispWide || neuralFiqaSmall || readableSmallRoomOrGroup
             }
             val darkSceneHighNormBypass = rawFeatureNorm >= 20.5f &&
                 meanLuma in 1f..58f &&
@@ -33506,8 +33598,10 @@ class SmartRecognitionManager(
                 }
                 if (sceneType == FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP &&
                     isSideProfileOnly && !isUnclearBlurryOnly &&
-                    absEulerY <= 44f && aiSubjectSaliency >= 0.55f &&
-                    (rawFeatureNorm <= 0f || rawFeatureNorm >= 19.5f)
+                    ((absEulerY <= 44f && aiSubjectSaliency >= 0.55f &&
+                        (rawFeatureNorm <= 0f || rawFeatureNorm >= 19.5f)) ||
+                        (absEulerY <= 68f && scrfdConfidence >= 0.70f &&
+                            (rawFeatureNorm <= 0f || rawFeatureNorm >= 11.5f)))
                 ) {
                     return true
                 }

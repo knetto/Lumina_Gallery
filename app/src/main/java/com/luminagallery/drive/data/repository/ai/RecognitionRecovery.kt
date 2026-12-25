@@ -234,6 +234,22 @@ internal object RecognitionRecovery {
             face.matchedPersonHeight > 0f && face.matchedPersonHeight <= 0.20f &&
             !face.isFrontCameraSelfie && peers.size >= 4
         ) {
+            val flankedFrontalBackRow = face.absEulerY <= 15f &&
+                face.rawFeatureNorm >= 22.0f &&
+                face.aiDepthScore >= 0.28f &&
+                peers.any { p ->
+                    p.index != face.index && p.absEulerY <= 24f &&
+                        (p.box.centerX - face.box.centerX) in -0.14f..-0.02f &&
+                        abs(p.box.centerY - face.box.centerY) <= 0.08f &&
+                        p.box.width in (face.box.width * 0.70f)..(face.box.width * 1.65f)
+                } &&
+                peers.any { p ->
+                    p.index != face.index && p.absEulerY <= 24f &&
+                        (p.box.centerX - face.box.centerX) in 0.02f..0.14f &&
+                        abs(p.box.centerY - face.box.centerY) <= 0.08f &&
+                        p.box.width in (face.box.width * 0.70f)..(face.box.width * 1.65f)
+                }
+            if (flankedFrontalBackRow) return false
             val foreground = peers.count {
                 it.index != face.index && it.yoloPersonScore >= 0.60f &&
                     it.matchedPersonHeight >= maxOf(0.40f, 3f * face.matchedPersonHeight) &&

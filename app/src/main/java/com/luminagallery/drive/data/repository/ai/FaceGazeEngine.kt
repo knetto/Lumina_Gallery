@@ -97,7 +97,8 @@ internal object FaceGazeScorer {
         gazePitchDeg: Float,
         centerX: Float,
         centerY: Float,
-        eyeOpenProb: Float = -1f
+        eyeOpenProb: Float = -1f,
+        absHeadYawDeg: Float = Float.NaN
     ): Pair<Float, Float> {
         if (!gazeYawDeg.isFinite() || !gazePitchDeg.isFinite()) return -1f to Float.NaN
         val lensTargetYaw = (centerX - 0.5f) * 36f
@@ -112,6 +113,14 @@ internal object FaceGazeScorer {
         if (eyeOpenProb in 0f..0.25f) {
             // Soft blink/closed-eye attenuation (never hard-zero so blinking subjects stay protected)
             score *= 0.65f + 0.35f * (eyeOpenProb / 0.25f)
+        }
+        if (absHeadYawDeg.isFinite() && absHeadYawDeg >= 36f) {
+            val yawCap = when {
+                absHeadYawDeg >= 55f -> 0.14f
+                absHeadYawDeg >= 45f -> 0.14f + ((55f - absHeadYawDeg) / 10f) * 0.24f
+                else -> 0.38f + ((45f - absHeadYawDeg) / 9f) * 0.62f
+            }
+            if (score > yawCap) score = yawCap
         }
         return score.coerceIn(0f, 1f) to angleOffLens
     }
@@ -268,7 +277,8 @@ internal class FaceGazeEngine(private val context: Context) {
     fun estimateGaze(
         source: Bitmap,
         box: PersonMemoryEngine.FaceBox,
-        eyeOpenProb: Float = -1f
+        eyeOpenProb: Float = -1f,
+        absHeadYawDeg: Float = Float.NaN
     ): FaceGazeScorer.GazePrediction? {
         if (!box.isValidBox || source.width < 16 || source.height < 16) return null
         val detector = ensureSession() ?: return null
@@ -315,7 +325,8 @@ internal class FaceGazeEngine(private val context: Context) {
                         gazePitchDeg = pitchDeg,
                         centerX = box.centerX,
                         centerY = box.centerY,
-                        eyeOpenProb = eyeOpenProb
+                        eyeOpenProb = eyeOpenProb,
+                        absHeadYawDeg = absHeadYawDeg
                     )
                     if (!score.isFinite() || score < 0f) return null
                     FaceGazeScorer.GazePrediction(
