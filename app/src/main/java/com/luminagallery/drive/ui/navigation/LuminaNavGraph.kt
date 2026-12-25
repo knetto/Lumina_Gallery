@@ -256,6 +256,11 @@ private fun NavBackStackEntry.isLockedDestination(lockedIds: Set<String>): Boole
     return false
 }
 
+internal fun isNavigationSourceRouteActive(
+    currentBackStackEntryId: String?,
+    sourceEntryId: String
+): Boolean = currentBackStackEntryId == sourceEntryId
+
 @Composable
 fun LuminaNavGraph(
     externalViewUri: String? = null,
@@ -338,6 +343,12 @@ fun LuminaNavGraph(
         if (!backNavGuard.tryPop(currentId, hasPrevious, now, expectedEntryId)) return
         originTracker.onBackGesture(active = false, swipeEdge = 0)
         navController.popBackStack()
+    }
+
+    fun runIfRouteActive(entryId: String, action: () -> Unit) {
+        if (isNavigationSourceRouteActive(navController.currentBackStackEntry?.id, entryId)) {
+            action()
+        }
     }
 
     // Auto-relock private albums whenever the app goes to background (home / recents / screen lock),
@@ -554,113 +565,137 @@ fun LuminaNavGraph(
                             lastViewedAlbumId = lastViewedAlbumId,
                             onConsumedLastViewedAlbumId = { backStackEntry.clearLastViewedAlbumId() },
                             onOpenFolder = { folderId, folderName ->
-                                prewarmFolderAndNavigate(folderId, folderName)
+                                runIfRouteActive(backStackEntry.id) {
+                                    prewarmFolderAndNavigate(folderId, folderName)
+                                }
                             },
                             onOpenCollection = { collectionId, collectionName ->
-                                prewarmCollectionAndNavigate(collectionId, collectionName)
+                                runIfRouteActive(backStackEntry.id) {
+                                    prewarmCollectionAndNavigate(collectionId, collectionName)
+                                }
                             },
                             onOpenPictureViewer = { itemId ->
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
-                                        initialItemId = itemId
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
+                                            initialItemId = itemId
+                                        )
                                     )
-                                )
+                                }
                             },
                             onOpenSearch = {
-                                navController.navigate(SearchRoute())
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(SearchRoute())
+                                }
                             },
                             onOpenSettings = {
-                                navController.navigate(SettingsRoute)
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(SettingsRoute)
+                                }
                             },
                             onOpenSpecialFilter = { filter ->
-                                val prefs = container.preferencesManager.latestPreferences
-                                val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
-                                val blocked = container.galleryRepository.expandBlockedFolderIds(
-                                    container.galleryExtrasRepository.latestLockedAlbumIds +
-                                        container.galleryExtrasRepository.latestHiddenAlbumIds
-                                )
-                                val previewItems = when (filter) {
-                                    SpecialGalleryFilter.FAVORITES -> {
-                                        val localById = container.localMediaRepository.getCachedMediaById()
-                                        val driveById = container.galleryRepository.getCachedMediaById()
-                                        container.galleryExtrasRepository.latestFavoriteItemIds
-                                            .mapNotNull { id ->
-                                                val item = localById[id] ?: driveById[id]
-                                                if (item != null && item.parentId !in blocked) item else null
-                                            }
-                                            .sortedByDescending { it.createdTimeEpochMs }
-                                            .take(24)
+                                runIfRouteActive(backStackEntry.id) {
+                                    val prefs = container.preferencesManager.latestPreferences
+                                    val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
+                                    val blocked = container.galleryRepository.expandBlockedFolderIds(
+                                        container.galleryExtrasRepository.latestLockedAlbumIds +
+                                            container.galleryExtrasRepository.latestHiddenAlbumIds
+                                    )
+                                    val previewItems = when (filter) {
+                                        SpecialGalleryFilter.FAVORITES -> {
+                                            val localById = container.localMediaRepository.getCachedMediaById()
+                                            val driveById = container.galleryRepository.getCachedMediaById()
+                                            container.galleryExtrasRepository.latestFavoriteItemIds
+                                                .mapNotNull { id ->
+                                                    val item = localById[id] ?: driveById[id]
+                                                    if (item != null && item.parentId !in blocked) item else null
+                                                }
+                                                .sortedByDescending { it.createdTimeEpochMs }
+                                                .take(24)
+                                        }
+                                        SpecialGalleryFilter.VIDEOS ->
+                                            com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                                                first = container.localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_VIDEOS),
+                                                second = container.galleryRepository.getCachedAllVideos(),
+                                                blockedIds = blocked,
+                                                limit = 24
+                                            )
+                                        SpecialGalleryFilter.RECENT ->
+                                            com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
+                                                first = container.localMediaRepository.getCachedAllMedia(),
+                                                second = container.galleryRepository.getCachedAllMedia(),
+                                                blockedIds = blocked,
+                                                limit = 24
+                                            )
+                                        SpecialGalleryFilter.TRASH ->
+                                            container.localMediaRepository.getCachedTrashedMedia().take(24)
                                     }
-                                    SpecialGalleryFilter.VIDEOS ->
-                                        com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
-                                            first = container.localMediaRepository.getCachedAlbumMedia(LocalMediaRepository.LOCAL_BUCKET_VIDEOS),
-                                            second = container.galleryRepository.getCachedAllVideos(),
-                                            blockedIds = blocked,
-                                            limit = 24
-                                        )
-                                    SpecialGalleryFilter.RECENT ->
-                                        com.luminagallery.drive.data.repository.GalleryRepository.mergeSortedMediaDesc(
-                                            first = container.localMediaRepository.getCachedAllMedia(),
-                                            second = container.galleryRepository.getCachedAllMedia(),
-                                            blockedIds = blocked,
-                                            limit = 24
-                                        )
-                                    SpecialGalleryFilter.TRASH ->
-                                        container.localMediaRepository.getCachedTrashedMedia().take(24)
+                                    prefetchAlbumThumbnails(
+                                        context = appContext,
+                                        imageLoader = imageLoader,
+                                        items = previewItems,
+                                        isUnmeteredWifi = highRes,
+                                        maxItems = 24,
+                                        isTrashed = filter == SpecialGalleryFilter.TRASH
+                                    )
+                                    navController.navigate(SpecialCollectionRoute(filter.name))
                                 }
-                                prefetchAlbumThumbnails(
-                                    context = appContext,
-                                    imageLoader = imageLoader,
-                                    items = previewItems,
-                                    isUnmeteredWifi = highRes,
-                                    maxItems = 24,
-                                    isTrashed = filter == SpecialGalleryFilter.TRASH
-                                )
-                                navController.navigate(SpecialCollectionRoute(filter.name))
                             },
                             onOpenLocations = {
-                                navController.navigate(LocationsRoute)
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(LocationsRoute)
+                                }
                             },
                             onOpenPeople = {
-                                val crops = container.smartRecognitionManager.getCachedPersons()
-                                    .asSequence()
-                                    .filterNot { it.isHidden }
-                                    .mapNotNull { it.coverCropPath?.takeIf(String::isNotBlank) }
-                                    .take(24)
-                                    .toList()
-                                prefetchPersonAvatars(appContext, imageLoader, crops, maxAvatars = 24)
-                                navController.navigate(PeopleRoute)
+                                runIfRouteActive(backStackEntry.id) {
+                                    val crops = container.smartRecognitionManager.getCachedPersons()
+                                        .asSequence()
+                                        .filterNot { it.isHidden }
+                                        .mapNotNull { it.coverCropPath?.takeIf(String::isNotBlank) }
+                                        .take(24)
+                                        .toList()
+                                    prefetchPersonAvatars(appContext, imageLoader, crops, maxAvatars = 24)
+                                    navController.navigate(PeopleRoute)
+                                }
                             },
                             onOpenCleanOut = {
-                                navController.navigate(CleanOutRoute)
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(CleanOutRoute)
+                                }
                             },
                             onOpenCompare = { ids ->
-                                navController.navigate(CompareRoute(ids.joinToString(",")))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(CompareRoute(ids.joinToString(",")))
+                                }
                             },
                             onOpenStoryMediaItem = { mediaItem ->
-                                originTracker.recordTappedMediaItem(mediaItem)
-                                val targetFolder = if (mediaItem.isLocal) {
-                                    LocalMediaRepository.LOCAL_BUCKET_ALL
-                                } else {
-                                    mediaItem.parentId.orEmpty()
-                                }
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = targetFolder,
-                                        initialItemId = mediaItem.id
+                                runIfRouteActive(backStackEntry.id) {
+                                    originTracker.recordTappedMediaItem(mediaItem)
+                                    val targetFolder = if (mediaItem.isLocal) {
+                                        LocalMediaRepository.LOCAL_BUCKET_ALL
+                                    } else {
+                                        mediaItem.parentId.orEmpty()
+                                    }
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = targetFolder,
+                                            initialItemId = mediaItem.id
+                                        )
                                     )
-                                )
+                                }
                             },
                             onOpenPhotoEditor = { mediaItem ->
-                                navController.navigate(
-                                    EditorRoute(
-                                        itemId = mediaItem.id,
-                                        sourceUri = mediaItem.localContentUri.orEmpty(),
-                                        displayName = mediaItem.name,
-                                        isLocal = mediaItem.isLocal
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        EditorRoute(
+                                            itemId = mediaItem.id,
+                                            sourceUri = mediaItem.localContentUri.orEmpty(),
+                                            displayName = mediaItem.name,
+                                            isLocal = mediaItem.isLocal
+                                        )
                                     )
-                                )
+                                }
                             }
                         )
                     }
@@ -679,13 +714,15 @@ fun LuminaNavGraph(
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenViewer = { activeFilter, itemId ->
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = "",
-                                        initialItemId = itemId,
-                                        specialFilterName = activeFilter.name
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = "",
+                                            initialItemId = itemId,
+                                            specialFilterName = activeFilter.name
+                                        )
                                     )
-                                )
+                                }
                             }
                         )
                     }
@@ -699,13 +736,15 @@ fun LuminaNavGraph(
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPhoto = { item, locKey ->
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
-                                        initialItemId = item.id,
-                                        locationKey = locKey
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
+                                            initialItemId = item.id,
+                                            locationKey = locKey
+                                        )
                                     )
-                                )
+                                }
                             }
                         )
                     }
@@ -723,26 +762,28 @@ fun LuminaNavGraph(
                             onConsumedLastViewedPersonId = { backStackEntry.clearLastViewedPersonId() },
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPerson = { personId ->
-                                navController.navigate(PersonDetailRoute(personId))
-                                navScope.launch(Dispatchers.Default) {
-                                    val prefs = container.preferencesManager.latestPreferences
-                                    val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
-                                    val blocked = container.galleryRepository.expandBlockedFolderIds(
-                                        container.galleryExtrasRepository.latestLockedAlbumIds +
-                                            container.galleryExtrasRepository.latestHiddenAlbumIds
-                                    )
-                                    val localById = container.localMediaRepository.getCachedMediaById()
-                                    val driveById = container.galleryRepository.getCachedMediaById()
-                                    val personItems = container.smartRecognitionManager.getCachedActiveLightFaces()
-                                        .asSequence()
-                                        .filter { it.personId == personId }
-                                        .mapNotNull { localById[it.itemId] ?: driveById[it.itemId] }
-                                        .filterNot { it.parentId in blocked }
-                                        .distinctBy { it.id }
-                                        .sortedByDescending { it.createdTimeEpochMs }
-                                        .take(20)
-                                        .toList()
-                                    prefetchAlbumThumbnails(appContext, imageLoader, personItems, highRes, maxItems = 20)
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(PersonDetailRoute(personId))
+                                    navScope.launch(Dispatchers.Default) {
+                                        val prefs = container.preferencesManager.latestPreferences
+                                        val highRes = container.networkMonitor.networkState.value.isUnmeteredWifi || !prefs.wifiOnlyHighRes
+                                        val blocked = container.galleryRepository.expandBlockedFolderIds(
+                                            container.galleryExtrasRepository.latestLockedAlbumIds +
+                                                container.galleryExtrasRepository.latestHiddenAlbumIds
+                                        )
+                                        val localById = container.localMediaRepository.getCachedMediaById()
+                                        val driveById = container.galleryRepository.getCachedMediaById()
+                                        val personItems = container.smartRecognitionManager.getCachedActiveLightFaces()
+                                            .asSequence()
+                                            .filter { it.personId == personId }
+                                            .mapNotNull { localById[it.itemId] ?: driveById[it.itemId] }
+                                            .filterNot { it.parentId in blocked }
+                                            .distinctBy { it.id }
+                                            .sortedByDescending { it.createdTimeEpochMs }
+                                            .take(20)
+                                            .toList()
+                                        prefetchAlbumThumbnails(appContext, imageLoader, personItems, highRes, maxItems = 20)
+                                    }
                                 }
                             }
                         )
@@ -804,19 +845,25 @@ fun LuminaNavGraph(
                             viewModel = detailViewModel,
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenViewer = { pids, itemId ->
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = "",
-                                        initialItemId = itemId,
-                                        personId = pids.joinToString(",")
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = "",
+                                            initialItemId = itemId,
+                                            personId = pids.joinToString(",")
+                                        )
                                     )
-                                )
+                                }
                             },
                             onOpenPerson = { targetPid ->
-                                navController.navigate(PersonDetailRoute(targetPid))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(PersonDetailRoute(targetPid))
+                                }
                             },
                             onOpenCompare = { ids ->
-                                navController.navigate(CompareRoute(ids.joinToString(",")))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(CompareRoute(ids.joinToString(",")))
+                                }
                             }
                         )
                     }
@@ -831,15 +878,19 @@ fun LuminaNavGraph(
                             viewModel = cleanOutViewModel,
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPreview = { item ->
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
-                                        initialItemId = item.id
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = LocalMediaRepository.LOCAL_BUCKET_ALL,
+                                            initialItemId = item.id
+                                        )
                                     )
-                                )
+                                }
                             },
                             onOpenCompare = { ids ->
-                                navController.navigate(CompareRoute(ids.joinToString(",")))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(CompareRoute(ids.joinToString(",")))
+                                }
                             }
                         )
                     }
@@ -890,21 +941,29 @@ fun LuminaNavGraph(
                             onConsumedLastViewedAlbumId = { backStackEntry.clearLastViewedAlbumId() },
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onNavigateHome = {
-                                navController.popBackStack(route = HomeRoute, inclusive = false)
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.popBackStack(route = HomeRoute, inclusive = false)
+                                }
                             },
                             onOpenAlbum = { folderId, folderName ->
-                                prewarmFolderAndNavigate(folderId, folderName)
+                                runIfRouteActive(backStackEntry.id) {
+                                    prewarmFolderAndNavigate(folderId, folderName)
+                                }
                             },
                             onOpenSubCollection = { subId, subName ->
-                                prewarmCollectionAndNavigate(subId, subName)
+                                runIfRouteActive(backStackEntry.id) {
+                                    prewarmCollectionAndNavigate(subId, subName)
+                                }
                             },
                             onOpenBreadcrumbCollection = { ancestorId, ancestorName ->
-                                val popped = navController.popBackStack(
-                                    route = CollectionRoute(ancestorId, ancestorName),
-                                    inclusive = false
-                                )
-                                if (!popped) {
-                                    navController.navigate(CollectionRoute(ancestorId, ancestorName))
+                                runIfRouteActive(backStackEntry.id) {
+                                    val popped = navController.popBackStack(
+                                        route = CollectionRoute(ancestorId, ancestorName),
+                                        inclusive = false
+                                    )
+                                    if (!popped) {
+                                        navController.navigate(CollectionRoute(ancestorId, ancestorName))
+                                    }
                                 }
                             }
                         )
@@ -966,51 +1025,63 @@ fun LuminaNavGraph(
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onNavigateHome = {
-                                navController.popBackStack(route = HomeRoute, inclusive = false)
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.popBackStack(route = HomeRoute, inclusive = false)
+                                }
                             },
                             onOpenSubfolder = { subId, subName ->
-                                prewarmFolderAndNavigate(subId, subName)
+                                runIfRouteActive(backStackEntry.id) {
+                                    prewarmFolderAndNavigate(subId, subName)
+                                }
                             },
                             onOpenBreadcrumb = { ancestorId, ancestorName ->
-                                val openAncestor = {
-                                    val popped = navController.popBackStack(
-                                        route = FolderRoute(ancestorId, ancestorName),
-                                        inclusive = false
-                                    )
-                                    if (!popped) {
-                                        navController.navigate(FolderRoute(ancestorId, ancestorName))
-                                    }
-                                }
-                                if (isAlbumLocked(ancestorId)) {
-                                    BiometricLockHelper.authenticate(
-                                        context = activityContext,
-                                        title = "Unlock \"$ancestorName\"",
-                                        subtitle = "Verify your identity to open locked album",
-                                        onSuccess = openAncestor,
-                                        onFailure = { msg ->
-                                            Toast.makeText(activityContext, msg, Toast.LENGTH_SHORT).show()
+                                runIfRouteActive(backStackEntry.id) {
+                                    val openAncestor = {
+                                        val popped = navController.popBackStack(
+                                            route = FolderRoute(ancestorId, ancestorName),
+                                            inclusive = false
+                                        )
+                                        if (!popped) {
+                                            navController.navigate(FolderRoute(ancestorId, ancestorName))
                                         }
-                                    )
-                                } else {
-                                    openAncestor()
+                                    }
+                                    if (isAlbumLocked(ancestorId)) {
+                                        BiometricLockHelper.authenticate(
+                                            context = activityContext,
+                                            title = "Unlock \"$ancestorName\"",
+                                            subtitle = "Verify your identity to open locked album",
+                                            onSuccess = openAncestor,
+                                            onFailure = { msg ->
+                                                Toast.makeText(activityContext, msg, Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+                                    } else {
+                                        openAncestor()
+                                    }
                                 }
                             },
                             onOpenViewer = { folderId, itemId, isFlattened, filter, sort ->
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = folderId,
-                                        initialItemId = itemId,
-                                        isFlattened = isFlattened,
-                                        albumFilterName = filter.name,
-                                        albumSortName = sort.name
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = folderId,
+                                            initialItemId = itemId,
+                                            isFlattened = isFlattened,
+                                            albumFilterName = filter.name,
+                                            albumSortName = sort.name
+                                        )
                                     )
-                                )
+                                }
                             },
                             onOpenSearch = {
-                                navController.navigate(SearchRoute())
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(SearchRoute())
+                                }
                             },
                             onOpenCompare = { ids ->
-                                navController.navigate(CompareRoute(ids.joinToString(",")))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(CompareRoute(ids.joinToString(",")))
+                                }
                             }
                         )
                     }
@@ -1059,28 +1130,36 @@ fun LuminaNavGraph(
                             onConsumedLastViewedItemId = { backStackEntry.clearLastViewedItemId() },
                             onNavigateBack = { safePopBackStack(backStackEntry.id) },
                             onOpenPeople = {
-                                navController.navigate(PeopleRoute)
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(PeopleRoute)
+                                }
                             },
                             onOpenPersonDetail = { personId ->
-                                navController.navigate(PersonDetailRoute(personId))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(PersonDetailRoute(personId))
+                                }
                             },
                             onOpenViewer = { itemId, query, mediaType, fromMs, toMs, onlyWithText, personIdsCsv ->
-                                navController.navigate(
-                                    ViewerRoute(
-                                        folderId = "",
-                                        initialItemId = itemId,
-                                        isSearchMode = true,
-                                        searchQuery = query,
-                                        mediaTypeName = mediaType?.name,
-                                        fromEpochMs = fromMs,
-                                        toEpochMs = toMs,
-                                        onlyWithText = onlyWithText,
-                                        personId = personIdsCsv
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        ViewerRoute(
+                                            folderId = "",
+                                            initialItemId = itemId,
+                                            isSearchMode = true,
+                                            searchQuery = query,
+                                            mediaTypeName = mediaType?.name,
+                                            fromEpochMs = fromMs,
+                                            toEpochMs = toMs,
+                                            onlyWithText = onlyWithText,
+                                            personId = personIdsCsv
+                                        )
                                     )
-                                )
+                                }
                             },
                             onOpenCompare = { ids ->
-                                navController.navigate(CompareRoute(ids.joinToString(",")))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(CompareRoute(ids.joinToString(",")))
+                                }
                             }
                         )
                     }
@@ -1206,24 +1285,32 @@ fun LuminaNavGraph(
                                 writeToParentSavedState(parentScopeId, KEY_LAST_VIEWED_ITEM_ID, activeId)
                             },
                             onOpenEditor = { itemId, sourceUri, displayName, isLocal ->
-                                navController.navigate(
-                                    EditorRoute(
-                                        itemId = itemId,
-                                        sourceUri = sourceUri,
-                                        displayName = displayName,
-                                        isLocal = isLocal,
-                                        isLocked = isAlbumLocked(route.folderId) || sourceUri.startsWith("file://")
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(
+                                        EditorRoute(
+                                            itemId = itemId,
+                                            sourceUri = sourceUri,
+                                            displayName = displayName,
+                                            isLocal = isLocal,
+                                            isLocked = isAlbumLocked(route.folderId) || sourceUri.startsWith("file://")
+                                        )
                                     )
-                                )
+                                }
                             },
                             onOpenPerson = { pid ->
-                                navController.navigate(PersonDetailRoute(pid))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(PersonDetailRoute(pid))
+                                }
                             },
                             onSearchTag = { tag ->
-                                navController.navigate(SearchRoute(initialQuery = tag))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(SearchRoute(initialQuery = tag))
+                                }
                             },
                             onFindSimilar = { itemId ->
-                                navController.navigate(SearchRoute(similarToItemId = itemId))
+                                runIfRouteActive(backStackEntry.id) {
+                                    navController.navigate(SearchRoute(similarToItemId = itemId))
+                                }
                             },
                             onDismiss = { safePopBackStack(backStackEntry.id) }
                         )

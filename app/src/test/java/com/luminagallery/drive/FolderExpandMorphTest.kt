@@ -16,6 +16,9 @@ import com.luminagallery.drive.domain.model.MediaType
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
 import com.luminagallery.drive.ui.components.CollageMorphMath
 import com.luminagallery.drive.ui.components.LuminaStaggerMath
+import com.luminagallery.drive.ui.components.shouldBlockInvisibleOpenMorphClicks
+import com.luminagallery.drive.ui.components.shouldBypassMorphContentHitTest
+import com.luminagallery.drive.ui.navigation.isNavigationSourceRouteActive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -391,5 +394,145 @@ class FolderExpandMorphTest {
         val r6Cols2 = rollups2.getValue("root6")
         assertEquals(4, r6Cols2.previewCovers.size)
         assertEquals(listOf("r6_a", "r6_b", "r6_c", "r6_d"), r6Cols2.previewCovers.map { it.sourceAlbumId })
+    }
+
+    // --- 5. Hit-test bypass, invisible open click block, ownership & route guard ---
+
+    @Test
+    fun shouldBypassMorphContentHitTest_handlesAllLifecycleStates() {
+        // Active / Visible screen must always stay interactive
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = false, morphEnabled = true, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = true,
+                closeAnimDone = true, closeAnimFlight = 1f, morphProgress = 1f, predictiveReleaseProgress = -1f
+            )
+        )
+        // Non-morph PostExit bypasses immediately
+        assertTrue(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = false, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = false,
+                closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0f, predictiveReleaseProgress = -1f
+            )
+        )
+        // Button-back collage stays interactive until alpha hits 0 at flight >= 0.34f
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = true,
+                closeAnimDone = false, closeAnimFlight = 0.25f, morphProgress = 0.25f, predictiveReleaseProgress = -1f
+            )
+        )
+        assertTrue(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = true,
+                closeAnimDone = false, closeAnimFlight = 0.34f, morphProgress = 0.34f, predictiveReleaseProgress = -1f
+            )
+        )
+        // Button-back non-collage waits until closeAnimDone
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = false,
+                closeAnimDone = false, closeAnimFlight = 0.80f, morphProgress = 0.80f, predictiveReleaseProgress = -1f
+            )
+        )
+        assertTrue(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = false,
+                backGestureActive = false, canAttemptPerTileCollage = false,
+                closeAnimDone = true, closeAnimFlight = 1f, morphProgress = 1f, predictiveReleaseProgress = -1f
+            )
+        )
+        // Predictive back seeking (finger down) never bypasses
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = true,
+                backGestureActive = true, canAttemptPerTileCollage = true,
+                closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0.90f, predictiveReleaseProgress = -1f
+            )
+        )
+        // Predictive back cancelled (progress dropping below release) never bypasses
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = true,
+                backGestureActive = false, canAttemptPerTileCollage = true,
+                closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0.30f, predictiveReleaseProgress = 0.40f
+            )
+        )
+        // Predictive back released collage bypasses once local progress >= 0.48f
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = true,
+                backGestureActive = false, canAttemptPerTileCollage = true,
+                closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0.65f, predictiveReleaseProgress = 0.40f
+            )
+        )
+        assertTrue(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = true,
+                backGestureActive = false, canAttemptPerTileCollage = true,
+                closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0.70f, predictiveReleaseProgress = 0.40f
+            )
+        )
+        // Predictive back released non-collage bypasses at morphProgress >= 0.94f
+        assertFalse(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = true,
+                backGestureActive = false, canAttemptPerTileCollage = false,
+                closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0.90f, predictiveReleaseProgress = 0.40f
+            )
+        )
+        assertTrue(
+            shouldBypassMorphContentHitTest(
+                isPostExit = true, morphEnabled = true, isPredictiveClose = true,
+                backGestureActive = false, canAttemptPerTileCollage = false,
+                closeAnimDone = false, closeAnimFlight = 0f, morphProgress = 0.94f, predictiveReleaseProgress = 0.40f
+            )
+        )
+    }
+
+    @Test
+    fun shouldBlockInvisibleOpenMorphClicks_respectsThresholdsAndSettledState() {
+        assertTrue(shouldBlockInvisibleOpenMorphClicks(true, true, false, canAttemptPerTileCollage = true, openAnimFlight = 0.51f))
+        assertFalse(shouldBlockInvisibleOpenMorphClicks(true, true, false, canAttemptPerTileCollage = true, openAnimFlight = 0.50f))
+        assertTrue(shouldBlockInvisibleOpenMorphClicks(true, true, false, canAttemptPerTileCollage = false, openAnimFlight = 0.66f))
+        assertFalse(shouldBlockInvisibleOpenMorphClicks(true, true, false, canAttemptPerTileCollage = false, openAnimFlight = 0.65f))
+        assertFalse(shouldBlockInvisibleOpenMorphClicks(true, true, true, canAttemptPerTileCollage = true, openAnimFlight = 1f))
+        assertFalse(shouldBlockInvisibleOpenMorphClicks(false, true, false, canAttemptPerTileCollage = true, openAnimFlight = 1f))
+        assertFalse(shouldBlockInvisibleOpenMorphClicks(true, false, false, canAttemptPerTileCollage = true, openAnimFlight = 1f))
+    }
+
+    @Test
+    fun originTracker_rapidCloseReopen_preservesNewEnteringOwner() {
+        val tracker = AlbumTransitionOriginTracker()
+        val rect = Rect(100f, 200f, 400f, 500f)
+        val tok = tracker.allocateBoundsToken()
+        tracker.recordBounds("col_1", rect, 1080f, 2400f, scopeId = "home", token = tok)
+
+        // New entry B starts opening the same collection
+        tracker.setActiveMorph(entryId = "entry_b", key = "col_1", scopeId = "home", isEntering = true)
+        assertTrue(tracker.isSourceHidden("home", "col_1"))
+
+        // Stale closing entry A tries to steal ownership or clear it — must be ignored!
+        tracker.setActiveMorph(entryId = "entry_a", key = "col_2", scopeId = "home", isEntering = false)
+        assertTrue(tracker.isSourceHidden("home", "col_1"))
+        assertFalse(tracker.isSourceHidden("home", "col_2"))
+
+        tracker.clearActiveMorph(entryId = "entry_a")
+        assertTrue(tracker.isSourceHidden("home", "col_1"))
+
+        // Only owning entry B may clear it
+        tracker.clearActiveMorph(entryId = "entry_b")
+        assertFalse(tracker.isSourceHidden("home", "col_1"))
+    }
+
+    @Test
+    fun isNavigationSourceRouteActive_rejectsPoppedEntry() {
+        assertTrue(isNavigationSourceRouteActive(currentBackStackEntryId = "entry_2", sourceEntryId = "entry_2"))
+        assertFalse(isNavigationSourceRouteActive(currentBackStackEntryId = "home_1", sourceEntryId = "entry_2"))
+        assertFalse(isNavigationSourceRouteActive(currentBackStackEntryId = null, sourceEntryId = "entry_2"))
     }
 }

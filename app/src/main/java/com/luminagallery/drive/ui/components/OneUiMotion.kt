@@ -84,6 +84,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -578,6 +579,7 @@ class AlbumTransitionOriginTracker {
 
     private var nextBoundsToken = 1
     private var activeMorphOwnerEntryId: String? = null
+    private var activeMorphIsEntering: Boolean = false
     private var watchedTargetOwnerEntryId: String? = null
     private var watchedTargetKey: String? = null
 
@@ -663,13 +665,24 @@ class AlbumTransitionOriginTracker {
         }
     }
 
-    fun setActiveMorph(entryId: String, key: String?, scopeId: String? = null) {
+    fun setActiveMorph(
+        entryId: String,
+        key: String?,
+        scopeId: String? = null,
+        isEntering: Boolean = true
+    ) {
         if (key != null) {
+            // Never let a stale closing entry steal morph ownership from a newly entering entry.
+            if (!isEntering && activeMorphOwnerEntryId != null && activeMorphOwnerEntryId != entryId && activeMorphIsEntering) {
+                return
+            }
             activeMorphOwnerEntryId = entryId
+            activeMorphIsEntering = isEntering
             if (activeMorphKey != key) activeMorphKey = key
             if (activeMorphScopeId != scopeId) activeMorphScopeId = scopeId
         } else if (activeMorphOwnerEntryId == entryId) {
             activeMorphOwnerEntryId = null
+            activeMorphIsEntering = false
             if (activeMorphKey != null) activeMorphKey = null
             if (activeMorphScopeId != null) activeMorphScopeId = null
         }
@@ -678,6 +691,7 @@ class AlbumTransitionOriginTracker {
     fun clearActiveMorph(entryId: String) {
         if (activeMorphOwnerEntryId == entryId) {
             activeMorphOwnerEntryId = null
+            activeMorphIsEntering = false
             if (activeMorphKey != null) activeMorphKey = null
             if (activeMorphScopeId != null) activeMorphScopeId = null
         }
@@ -1353,6 +1367,45 @@ private fun scaleAboutCenter(rect: Rect, scale: Float): Rect {
  *  - All geometry runs strictly in the GPU `graphicsLayer` draw phase at 120Hz with zero
  *    per-frame recomposition of the screen content.
  */
+internal fun shouldBypassMorphContentHitTest(
+    isPostExit: Boolean,
+    morphEnabled: Boolean,
+    isPredictiveClose: Boolean,
+    backGestureActive: Boolean,
+    canAttemptPerTileCollage: Boolean,
+    closeAnimDone: Boolean,
+    closeAnimFlight: Float,
+    morphProgress: Float,
+    predictiveReleaseProgress: Float
+): Boolean {
+    if (!isPostExit) return false
+    if (!morphEnabled) return true
+    if (isPredictiveClose) {
+        if (backGestureActive || predictiveReleaseProgress < 0f) return false
+        if (morphProgress < predictiveReleaseProgress - 0.0005f) return false
+        if (morphProgress >= 0.94f) return true
+        if (canAttemptPerTileCollage) {
+            val local = ((morphProgress - predictiveReleaseProgress) /
+                (1f - predictiveReleaseProgress).coerceAtLeast(0.02f)).coerceIn(0f, 1f)
+            return local >= 0.48f
+        }
+        return false
+    }
+    return closeAnimDone || (canAttemptPerTileCollage && closeAnimFlight >= 0.34f)
+}
+
+internal fun shouldBlockInvisibleOpenMorphClicks(
+    isEnteringToVisible: Boolean,
+    morphEnabled: Boolean,
+    openAnimDone: Boolean,
+    canAttemptPerTileCollage: Boolean,
+    openAnimFlight: Float
+): Boolean {
+    if (!isEnteringToVisible || !morphEnabled || openAnimDone) return false
+    val threshold = if (canAttemptPerTileCollage) 0.50f else 0.65f
+    return openAnimFlight > threshold
+}
+
 @Composable
 fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
     entryId: String,
@@ -1622,9 +1675,45 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             originTracker.clearWatchedChildKeys(entryId)
         }
         if (shouldHideSource && targetKey != null) {
-            originTracker.setActiveMorph(entryId, targetKey, scopeId = parentScopeId)
+            originTracker.setActiveMorph(
+                entryId = entryId,
+                key = targetKey,
+                scopeId = parentScopeId,
+                isEntering = animTransition.targetState == EnterExitState.Visible
+            )
         } else {
             originTracker.clearActiveMorph(entryId)
+        }
+    }
+
+    val bypassContentHitTest by remember(entryId, animTransition, canAttemptPerTileCollage) {
+        derivedStateOf {
+            val predictive = originTracker.backGestureActive ||
+                originTracker.isPredictivePopEntry(entryId) ||
+                seekHandoff.releaseProgress >= 0f
+            shouldBypassMorphContentHitTest(
+                isPostExit = animTransition.targetState == EnterExitState.PostExit,
+                morphEnabled = originTracker.isMorphEnabled(entryId),
+                isPredictiveClose = predictive,
+                backGestureActive = originTracker.backGestureActive,
+                canAttemptPerTileCollage = canAttemptPerTileCollage,
+                closeAnimDone = closeAnimDone,
+                closeAnimFlight = closeAnim.value.coerceIn(0f, 1f),
+                morphProgress = morphProgressState.value.coerceIn(0f, 1f),
+                predictiveReleaseProgress = seekHandoff.releaseProgress
+            )
+        }
+    }
+
+    val blockInvisibleOpenClicks by remember(entryId, animTransition, canAttemptPerTileCollage) {
+        derivedStateOf {
+            shouldBlockInvisibleOpenMorphClicks(
+                isEnteringToVisible = animTransition.targetState == EnterExitState.Visible,
+                morphEnabled = originTracker.isMorphEnabled(entryId),
+                openAnimDone = openAnimDone,
+                canAttemptPerTileCollage = canAttemptPerTileCollage,
+                openAnimFlight = openAnim.value.coerceIn(0f, 1f)
+            )
         }
     }
 
@@ -1974,7 +2063,30 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
             }
             Box(
                 modifier = Modifier
+                    .layout { measurable, constraints ->
+                        if (bypassContentHitTest) {
+                            layout(0, 0) {}
+                        } else {
+                            val placeable = measurable.measure(constraints)
+                            layout(placeable.width, placeable.height) {
+                                placeable.place(0, 0)
+                            }
+                        }
+                    }
                     .fillMaxSize()
+                    .then(
+                        if (blockInvisibleOpenClicks) {
+                            Modifier.pointerInput(entryId) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
                     .onGloballyPositioned { screenCoordsRef.coords = it }
                     .graphicsLayer {
                         if (!canAttemptPerTileCollage || !morphActiveFor()) return@graphicsLayer

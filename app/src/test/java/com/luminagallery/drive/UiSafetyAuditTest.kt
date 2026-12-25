@@ -525,4 +525,38 @@ class UiSafetyAuditTest {
             openPersonBlock.contains("Dispatchers.Default")
         )
     }
+
+    @Test
+    fun closingMorphFrames_bypassHitTestingAndNavCallbacksRequireActiveRoute() {
+        val motionText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/components/OneUiMotion.kt"
+        ).readText()
+        assertTrue(
+            "HyperOsRectMorphFrame must wire shouldBypassMorphContentHitTest so invisible closing screens never steal taps",
+            motionText.contains("shouldBypassMorphContentHitTest(") &&
+                motionText.contains("if (bypassContentHitTest)")
+        )
+        assertTrue(
+            "HyperOsRectMorphFrame must block accidental taps during the invisible start of an open bloom",
+            motionText.contains("shouldBlockInvisibleOpenMorphClicks(")
+        )
+
+        val navGraphText = File(
+            projectSrcRoot(),
+            "java/com/luminagallery/drive/ui/navigation/LuminaNavGraph.kt"
+        ).readText()
+        val collectionBlock = navGraphText.substringAfter("composable<CollectionRoute>(")
+            .substringBefore("composable<FolderRoute>(")
+        val folderBlock = navGraphText.substringAfter("composable<FolderRoute>(")
+            .substringBefore("composable<SearchRoute>(")
+        assertTrue(
+            "CollectionRoute forward callbacks must guard against already-popped routes via runIfRouteActive",
+            collectionBlock.contains("runIfRouteActive(backStackEntry.id)")
+        )
+        assertTrue(
+            "FolderRoute forward callbacks must guard against already-popped routes via runIfRouteActive",
+            folderBlock.contains("runIfRouteActive(backStackEntry.id)")
+        )
+    }
 }
