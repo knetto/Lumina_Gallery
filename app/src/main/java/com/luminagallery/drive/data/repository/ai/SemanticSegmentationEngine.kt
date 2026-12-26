@@ -35,6 +35,13 @@ import kotlin.math.sqrt
  */
 class SemanticSegmentationEngine(private val context: Context) {
 
+    internal data class SocialContactMetrics(
+        val physicalContactDegree: Int = 0,
+        val inDominantContactComponent: Boolean = false,
+        val depthDisjointOccluderOverlap: Boolean = false,
+        val touchingKnownAnchor: Boolean = false
+    )
+
     data class ScenePerson(
         val box: PersonMemoryEngine.FaceBox,
         val score: Float,
@@ -2211,10 +2218,139 @@ class SemanticSegmentationEngine(private val context: Context) {
         )
 
         /**
-         * Returns `(dominantArea, dominantDepth)` for the largest/closest prominent non-person
-         * foreground object (car, boat, exhibit, cake, etc.) so peering spectators behind it
-         * are cleanly recognized as background inside a `NON_FACE_MAIN_SUBJECT` scene.
+         * Builds the pixel-mask Social Contact Graph (`G_social`) on a shared `24×24` dilated grid:
+         * - Pairs with touching/dilated body masks (or overlapping boxes when mask absent) AND
+         *   similar 3D depth (`|d_i - d_j| <= 0.13f`) are linked via Union-Find (huddle/arm-around-
+         *   shoulder/group cohesion!).
+         * - Pairs with touching pixels where person `j` is substantially closer (`d_j >= d_i + 0.22f`)
+         *   mark `depthDisjointOccluderOverlap = true` on `i` (background head peeking behind a
+         *   foreground shoulder).
          */
+        internal fun buildSocialContactGraph(
+            faceBoxes: List<PersonMemoryEngine.FaceBox>,
+            matchedPersons: List<ScenePerson?>,
+            faceDepths: FloatArray,
+            knownAnchorIndices: Set<Int> = emptySet()
+        ): List<SocialContactMetrics> {
+            val n = faceBoxes.size
+            if (n == 0) return emptyList()
+            val g = 24
+            val masks = Array(n) { i ->
+                val grid = BooleanArray(g * g)
+                val p = matchedPersons.getOrNull(i)
+                val box = p?.box ?: faceBoxes[i]
+                val pMask = p?.mask
+                val pmW = p?.maskWidth ?: 0
+                val pmH = p?.maskHeight ?: 0
+                var filled = false
+                if (p != null && pMask != null && pmW >= 4 && pmH >= 4 && pMask.size >= pmW * pmH) {
+                    for (gy in 0 until g) {
+                        val ny = (gy + 0.5f) / g
+                        if (ny < box.top || ny > box.bottom) continue
+                        val my = (((ny - box.top) / box.height.coerceAtLeast(1e-4f)) * pmH).toInt().coerceIn(0, pmH - 1)
+                        val mRow = my * pmW
+                        for (gx in 0 until g) {
+                            val nx = (gx + 0.5f) / g
+                            if (nx < box.left || nx > box.right) continue
+                            val mx = (((nx - box.left) / box.width.coerceAtLeast(1e-4f)) * pmW).toInt().coerceIn(0, pmW - 1)
+                            if (pMask[mRow + mx] >= 0.40f) {
+                                grid[gy * g + gx] = true
+                                filled = true
+                            }
+                        }
+                    }
+                }
+                if (!filled && box.isValidBox) {
+                    val x0 = (box.left * g).toInt().coerceIn(0, g - 1)
+                    val x1 = (box.right * g).toInt().coerceIn(x0, g - 1)
+                    val y0 = (box.top * g).toInt().coerceIn(0, g - 1)
+                    val y1 = (box.bottom * g).toInt().coerceIn(y0, g - 1)
+                    for (gy in y0..y1) for (gx in x0..x1) grid[gy * g + gx] = true
+                }
+                // Dilate 1 cell (3×3 neighborhood) so shoulders/arms nearly touching link cleanly
+                val dilated = BooleanArray(g * g)
+                for (gy in 0 until g) {
+                    for (gx in 0 until g) {
+                        if (!grid[gy * g + gx]) continue
+                        for (dy in -1..1) {
+                            val ny = gy + dy
+                            if (ny !in 0 until g) continue
+                            for (dx in -1..1) {
+                                val nx = gx + dx
+                                if (nx in 0 until g) dilated[ny * g + nx] = true
+                            }
+                        }
+                    }
+                }
+                dilated
+            }
+
+            val parent = IntArray(n) { it }
+            fun find(x: Int): Int {
+                var r = x
+                while (parent[r] != r) r = parent[r]
+                var cur = x
+                while (parent[cur] != r) {
+                    val nxt = parent[cur]
+                    parent[cur] = r
+                    cur = nxt
+                }
+                return r
+            }
+            fun union(a: Int, b: Int) {
+                val ra = find(a); val rb = find(b)
+                if (ra != rb) parent[ra] = rb
+            }
+
+            val degree = IntArray(n)
+            val occluded = BooleanArray(n)
+            for (i in 0 until n) {
+                val mi = masks[i]
+                val di = faceDepths.getOrNull(i) ?: -1f
+                for (j in i + 1 until n) {
+                    val mj = masks[j]
+                    var touch = false
+                    for (k in mi.indices) {
+                        if (mi[k] && mj[k]) { touch = true; break }
+                    }
+                    if (!touch) continue
+                    val dj = faceDepths.getOrNull(j) ?: -1f
+                    val bothDepthValid = di in 0f..1f && dj in 0f..1f
+                    if (!bothDepthValid || kotlin.math.abs(di - dj) <= 0.13f) {
+                        degree[i]++
+                        degree[j]++
+                        union(i, j)
+                    } else if (dj >= di + 0.22f) {
+                        occluded[i] = true
+                    } else if (di >= dj + 0.22f) {
+                        occluded[j] = true
+                    }
+                }
+            }
+
+            val compSizes = HashMap<Int, Int>()
+            val compHasAnchor = HashSet<Int>()
+            for (i in 0 until n) {
+                val r = find(i)
+                compSizes[r] = (compSizes[r] ?: 0) + 1
+                if (i in knownAnchorIndices) compHasAnchor.add(r)
+            }
+            val bestRoot = compSizes.entries
+                .filter { it.value >= 2 }
+                .maxByOrNull { it.value }
+                ?.key
+
+            return List(n) { i ->
+                val r = find(i)
+                SocialContactMetrics(
+                    physicalContactDegree = degree[i],
+                    inDominantContactComponent = bestRoot != null && r == bestRoot,
+                    depthDisjointOccluderOverlap = occluded[i],
+                    touchingKnownAnchor = r in compHasAnchor && (compSizes[r] ?: 0) >= 2
+                )
+            }
+        }
+
         internal fun computeDominantForegroundObject(
             scene: SceneOverview?,
             depthMap: DepthSubjectEngine.DepthMap?

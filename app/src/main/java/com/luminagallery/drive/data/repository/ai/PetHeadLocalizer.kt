@@ -166,4 +166,135 @@ internal object PetHeadLocalizer {
             confidence = peakProb
         )
     }
+
+    /**
+     * Multi-peak DINOv2-patch head localizer handling 2 cuddling/adjacent pets inside one merged
+     * YOLO box. Extracts the strongest head peak, masks its neighborhood, and checks for a
+     * distinct secondary peak (`>= max(minConfidence, peak1 * 0.68f)`).
+     */
+    fun localizeMultipleHeadsFromTokens(
+        allTokens: FloatArray,
+        numTokens: Int,
+        dim: Int,
+        patchAlphaWeights: FloatArray,
+        contentLeftNorm: Float,
+        contentTopNorm: Float,
+        contentRightNorm: Float,
+        contentBottomNorm: Float,
+        minConfidence: Float = MIN_HEAD_CONFIDENCE,
+        maxHeads: Int = 2,
+        minPeakSeparationCells: Int = 4
+    ): List<HeadDetection> {
+        if (maxHeads <= 0 || dim != DINO_DIM || patchAlphaWeights.size < PATCH_COUNT || numTokens < 1 + PATCH_COUNT) {
+            return emptyList()
+        }
+        val (weights, bias) = probeParams ?: return emptyList()
+        val patchStartToken = (numTokens - PATCH_COUNT).coerceAtLeast(1)
+        if (allTokens.size < (patchStartToken + PATCH_COUNT) * dim) return emptyList()
+
+        val probs = FloatArray(PATCH_COUNT)
+        for (p in 0 until PATCH_COUNT) {
+            if (patchAlphaWeights[p] < MIN_FOREGROUND_PATCH_ALPHA) continue
+            val off = (patchStartToken + p) * dim
+            var normSq = 0f
+            var dot = 0f
+            for (d in 0 until dim) {
+                val v = allTokens[off + d]
+                normSq += v * v
+                dot += v * weights[d]
+            }
+            if (normSq <= 1e-8f) continue
+            val logit = ((dot / sqrt(normSq)) + bias).coerceIn(-20f, 20f)
+            probs[p] = (1.0 / (1.0 + exp(-logit.toDouble()))).toFloat()
+        }
+
+        val cSpanW = (contentRightNorm - contentLeftNorm).coerceAtLeast(1e-4f)
+        val cSpanH = (contentBottomNorm - contentTopNorm).coerceAtLeast(1e-4f)
+        val out = ArrayList<HeadDetection>(maxHeads)
+        val suppressed = BooleanArray(PATCH_COUNT)
+        var firstPeakProb = 0f
+
+        repeat(maxHeads) { round ->
+            var peakIdx = -1
+            var peakProb = 0f
+            for (p in 0 until PATCH_COUNT) {
+                if (!suppressed[p] && probs[p] > peakProb) {
+                    peakProb = probs[p]
+                    peakIdx = p
+                }
+            }
+            val bar = if (round == 0) minConfidence else max(minConfidence, firstPeakProb * 0.68f)
+            if (peakIdx < 0 || peakProb < bar) return out
+            if (round == 0) firstPeakProb = peakProb
+
+            val cut = max(MIN_PATCH_THRESHOLD, peakProb * RELATIVE_THRESHOLD_FRAC)
+            val visited = BooleanArray(PATCH_COUNT)
+            val queue = IntArray(PATCH_COUNT)
+            var head = 0
+            var tail = 0
+            queue[tail++] = peakIdx
+            visited[peakIdx] = true
+            var minGx = GRID_SIDE; var maxGx = -1; var minGy = GRID_SIDE; var maxGy = -1
+            while (head < tail) {
+                val cur = queue[head++]
+                val cy = cur / GRID_SIDE
+                val cx = cur % GRID_SIDE
+                if (cx < minGx) minGx = cx
+                if (cx > maxGx) maxGx = cx
+                if (cy < minGy) minGy = cy
+                if (cy > maxGy) maxGy = cy
+                for (dy in -1..1) {
+                    val ny = cy + dy
+                    if (ny !in 0 until GRID_SIDE) continue
+                    for (dx in -1..1) {
+                        if (dx == 0 && dy == 0) continue
+                        val nx = cx + dx
+                        if (nx !in 0 until GRID_SIDE) continue
+                        val nIdx = ny * GRID_SIDE + nx
+                        if (!visited[nIdx] && !suppressed[nIdx] && probs[nIdx] >= cut) {
+                            visited[nIdx] = true
+                            queue[tail++] = nIdx
+                        }
+                    }
+                }
+            }
+            val peakY = peakIdx / GRID_SIDE
+            val peakX = peakIdx % GRID_SIDE
+            for (gy in 0 until GRID_SIDE) {
+                for (gx in 0 until GRID_SIDE) {
+                    val idx = gy * GRID_SIDE + gx
+                    if (visited[idx] || (kotlin.math.abs(gx - peakX) <= minPeakSeparationCells &&
+                            kotlin.math.abs(gy - peakY) <= minPeakSeparationCells)
+                    ) {
+                        suppressed[idx] = true
+                    }
+                }
+            }
+            if (maxGx < minGx || maxGy < minGy) return@repeat
+
+            var nl = (((minGx / GRID_SIDE.toFloat()) - contentLeftNorm) / cSpanW).coerceIn(0f, 1f)
+            var nr = ((((maxGx + 1) / GRID_SIDE.toFloat()) - contentLeftNorm) / cSpanW).coerceIn(0f, 1f)
+            var nt = (((minGy / GRID_SIDE.toFloat()) - contentTopNorm) / cSpanH).coerceIn(0f, 1f)
+            var nb = ((((maxGy + 1) / GRID_SIDE.toFloat()) - contentTopNorm) / cSpanH).coerceIn(0f, 1f)
+            val bw = nr - nl; val bh = nb - nt
+            nl = (nl - bw * 0.08f).coerceIn(0f, 1f)
+            nr = (nr + bw * 0.08f).coerceIn(0f, 1f)
+            nt = (nt - bh * 0.08f).coerceIn(0f, 1f)
+            nb = (nb + bh * 0.08f).coerceIn(0f, 1f)
+            if (nr - nl < MIN_BOX_SPAN) {
+                val cx = (nl + nr) * 0.5f
+                nl = (cx - MIN_BOX_SPAN * 0.5f).coerceIn(0f, 1f - MIN_BOX_SPAN)
+                nr = min(1f, nl + MIN_BOX_SPAN)
+            }
+            if (nb - nt < MIN_BOX_SPAN) {
+                val cy = (nt + nb) * 0.5f
+                nt = (cy - MIN_BOX_SPAN * 0.5f).coerceIn(0f, 1f - MIN_BOX_SPAN)
+                nb = min(1f, nt + MIN_BOX_SPAN)
+            }
+            if (nr > nl + 0.04f && nb > nt + 0.04f) {
+                out.add(HeadDetection(PersonMemoryEngine.FaceBox(nl, nt, nr, nb), peakProb))
+            }
+        }
+        return out
+    }
 }

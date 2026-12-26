@@ -276,7 +276,13 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         payload: QwenRoleReasonerCore.VlmPhotoReviewPayload
     ): ByteArray? {
         if (payload.faces.isEmpty() || sourceBitmap.isRecycled) return null
-        return renderSetOfMarkJpeg(sourceBitmap, payload.faces, posterCue = payload.posterCue)
+        val zoomed = QwenRoleReasonerCore.selectZoomedCropFaces(payload.faces, posterCue = payload.posterCue)
+        return renderSetOfMarkJpeg(
+            source = sourceBitmap,
+            faces = payload.faces,
+            posterCue = payload.posterCue,
+            zoomedFaces = zoomed
+        )
     }
 
     fun evaluatePhoto(
@@ -284,7 +290,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
         focused: Boolean = false,
         galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior> = emptyMap(),
-        preRenderedJpegBytes: ByteArray? = null
+        preRenderedJpegBytes: ByteArray? = null,
+        allowTwoViewFlip: Boolean = true
     ): Map<Int, Float>? {
         if (payload.faces.isEmpty() || (preRenderedJpegBytes == null && sourceBitmap.isRecycled)) return null
         val port = activePort
@@ -295,9 +302,70 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val activePortNow = activePort
         if (activePortNow <= 0) return null
 
+        val zoomedFaces = QwenRoleReasonerCore.selectZoomedCropFaces(payload.faces, posterCue = payload.posterCue)
+        val hasStrip = zoomedFaces.isNotEmpty() || payload.hasZoomedCropStrip
         val jpegBytes = preRenderedJpegBytes
-            ?: renderSetOfMarkJpeg(sourceBitmap, payload.faces, posterCue = payload.posterCue)
+            ?: renderSetOfMarkJpeg(sourceBitmap, payload.faces, posterCue = payload.posterCue, zoomedFaces = zoomedFaces)
             ?: return null
+        val firstPass = executeSingleSomCall(
+            activePortNow = activePortNow,
+            jpegBytes = jpegBytes,
+            payload = payload.copy(hasZoomedCropStrip = hasStrip),
+            focused = focused,
+            galleryPriors = galleryPriors
+        ) ?: return null
+
+        // Selective 2-view horizontal-flip ensembling ONLY on uncertain / SRS-conflicting cases
+        if (!allowTwoViewFlip || stopRequested || sourceBitmap.isRecycled || sourceBitmap.width < 64) {
+            return firstPass
+        }
+        val needsFlip = payload.faces.any { f ->
+            val p1 = firstPass[f.somNumber] ?: return@any false
+            val srsP = galleryPriors[f.faceIndex]?.setTransformerProb ?: f.setTransformerProb
+            QwenRoleReasonerCore.needsSecondViewEnsemble(p1, srsP)
+        }
+        if (!needsFlip) return firstPass
+
+        val flippedBitmap = runCatching {
+            val m = android.graphics.Matrix().apply { postScale(-1f, 1f, sourceBitmap.width * 0.5f, sourceBitmap.height * 0.5f) }
+            Bitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, m, true)
+        }.getOrNull() ?: return firstPass
+        return try {
+            val flippedFaces = QwenRoleReasonerCore.mirrorFacesHorizontally(payload.faces)
+            val flippedZoomed = QwenRoleReasonerCore.selectZoomedCropFaces(flippedFaces, posterCue = payload.posterCue)
+            val flippedJpeg = renderSetOfMarkJpeg(
+                source = flippedBitmap,
+                faces = flippedFaces,
+                posterCue = payload.posterCue,
+                zoomedFaces = flippedZoomed
+            ) ?: return firstPass
+            val secondPass = executeSingleSomCall(
+                activePortNow = activePortNow,
+                jpegBytes = flippedJpeg,
+                payload = payload.copy(faces = flippedFaces, hasZoomedCropStrip = flippedZoomed.isNotEmpty()),
+                focused = focused,
+                galleryPriors = galleryPriors
+            ) ?: return firstPass
+            val combined = HashMap<Int, Float>(firstPass.size)
+            for ((som, p1) in firstPass) {
+                val p2 = secondPass[som]
+                combined[som] = if (p2 != null) {
+                    QwenRoleReasonerCore.combineTwoViewLogOdds(p1, p2)
+                } else p1
+            }
+            combined
+        } finally {
+            if (flippedBitmap !== sourceBitmap && !flippedBitmap.isRecycled) flippedBitmap.recycle()
+        }
+    }
+
+    private fun executeSingleSomCall(
+        activePortNow: Int,
+        jpegBytes: ByteArray,
+        payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
+        focused: Boolean,
+        galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior>
+    ): Map<Int, Float>? {
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val totalFaces = payload.faces.size
         val grammar = QwenRoleReasonerCore.buildRoleGrammar(totalFaces)
@@ -310,6 +378,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             QwenRoleReasonerCore.buildUserPromptWithContext(
                 faces = payload.faces,
                 galleryPriors = galleryPriors,
+                hasZoomedCropStrip = payload.hasZoomedCropStrip,
                 useDenseCrowdPrompt = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
             )
         }
@@ -455,7 +524,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     private fun renderSetOfMarkJpeg(
         source: Bitmap,
         faces: List<QwenRoleReasonerCore.VlmFaceEvidence>,
-        posterCue: Boolean = false
+        posterCue: Boolean = false,
+        zoomedFaces: List<QwenRoleReasonerCore.VlmFaceEvidence> = emptyList()
     ): ByteArray? {
         val srcW = source.width
         val srcH = source.height
@@ -464,8 +534,9 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val scale = minOf(1.0f, maxEdge.toFloat() / maxOf(srcW, srcH).toFloat())
         val nw = (srcW * scale).roundToInt().coerceAtLeast(16)
         val nh = (srcH * scale).roundToInt().coerceAtLeast(16)
+        val stripH = if (zoomedFaces.isNotEmpty()) 140 else 0
 
-        val canvasBitmap = Bitmap.createBitmap(nw, nh, Bitmap.Config.ARGB_8888)
+        val canvasBitmap = Bitmap.createBitmap(nw, nh + stripH, Bitmap.Config.ARGB_8888)
         return try {
             val canvas = Canvas(canvasBitmap)
             val bitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -579,6 +650,58 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                     badge.top + padY - textBounds.top,
                     textPaint
                 )
+            }
+
+            // Native-resolution zoomed face-crop strip for small/edge/poster faces (`1.8×` padded crops)
+            if (zoomedFaces.isNotEmpty() && stripH > 0) {
+                val bgPaint = Paint().apply { color = Color.rgb(18, 18, 22); style = Paint.Style.FILL }
+                canvas.drawRect(0f, nh.toFloat(), nw.toFloat(), (nh + stripH).toFloat(), bgPaint)
+                val count = zoomedFaces.size.coerceAtMost(6)
+                val gap = 6f
+                val cellW = ((nw - gap * (count + 1)) / count.toFloat()).coerceAtLeast(32f)
+                val cellH = (stripH - 12f).coerceAtLeast(32f)
+                val cellSize = minOf(cellW, cellH)
+                val startX = (nw - (cellSize * count + gap * (count - 1))) * 0.5f
+                val cellTop = nh + (stripH - cellSize) * 0.5f
+                val idxBySom = ordered.withIndex().associate { (idx, f) -> f.somNumber to idx }
+                for (ci in 0 until count) {
+                    val zf = zoomedFaces[ci]
+                    val color = PALETTE[(idxBySom[zf.somNumber] ?: ci) % PALETTE.size]
+                    val cx = ((zf.left + zf.right) * 0.5f) * srcW
+                    val cy = ((zf.top + zf.bottom) * 0.5f) * srcH
+                    val side = maxOf((zf.right - zf.left) * srcW, (zf.bottom - zf.top) * srcH) * 1.8f
+                    val rL = (cx - side * 0.5f).toInt()
+                    val rT = (cy - side * 0.5f).toInt()
+                    val rR = (cx + side * 0.5f).toInt().coerceAtLeast(rL + 8)
+                    val rB = (cy + side * 0.5f).toInt().coerceAtLeast(rT + 8)
+                    val cropBmp = if (rL < 0 || rR > srcW || rT < 0 || rB > srcH) {
+                        BorderReflectionHelper.extractMirrorPaddedRoi(source, rL, rT, rR, rB)
+                    } else {
+                        runCatching { Bitmap.createBitmap(source, rL, rT, rR - rL, rB - rT) }.getOrNull()
+                    }
+                    val leftX = startX + ci * (cellSize + gap)
+                    val dst = RectF(leftX, cellTop, leftX + cellSize, cellTop + cellSize)
+                    if (cropBmp != null) {
+                        try {
+                            canvas.drawBitmap(cropBmp, null, dst, bitmapPaint)
+                        } finally {
+                            cropBmp.recycle()
+                        }
+                    }
+                    boxPaint.color = color
+                    boxPaint.strokeWidth = 2.4f
+                    canvas.drawRect(dst, boxPaint)
+                    val lbl = zf.somNumber.toString()
+                    textPaint.getTextBounds(lbl, 0, lbl.length, textBounds)
+                    val bW = textBounds.width() + 7f
+                    val bH = textBounds.height() + 5f
+                    val bRect = RectF(dst.left + 2f, dst.top + 2f, dst.left + 2f + bW, dst.top + 2f + bH)
+                    fillPaint.color = color
+                    canvas.drawRect(bRect, fillPaint)
+                    val lum = 0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)
+                    textPaint.color = if (lum > 155f) Color.BLACK else Color.WHITE
+                    canvas.drawText(lbl, bRect.left + 3.5f - textBounds.left, bRect.top + 2.5f - textBounds.top, textPaint)
+                }
             }
 
             ByteArrayOutputStream(48 * 1024).use { bos ->

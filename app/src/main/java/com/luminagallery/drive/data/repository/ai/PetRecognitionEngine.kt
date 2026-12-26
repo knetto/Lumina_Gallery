@@ -380,7 +380,9 @@ object PetRecognitionEngine {
         "monkey", "primate", "ape", "gorilla", "chimpanzee", "orangutan", "baboon", "macaque", "lemur",
         "bear", "panda", "elephant", "giraffe", "zebra", "rhino", "rhinoceros", "hippo", "hippopotamus",
         "cow", "cattle", "bull", "ox", "calf", "dairy cow", "livestock", "bovine", "herd", "pasture",
-        "horse", "pony", "foal", "equine", "sheep", "lamb", "goat", "pig", "swine", "hog", "boar", "wild boar", "warthog", "piglet", "farm animal",
+        "horse", "pony", "foal", "equine", "sheep", "lamb", "goat", "donkey", "mule", "llama", "alpaca",
+        "pig", "swine", "hog", "boar", "wild boar", "warthog", "piglet", "sow", "suidae", "peccary",
+        "miniature pig", "pot-bellied pig", "feral pig", "farm animal",
         "deer", "elk", "moose", "antelope", "gazelle", "bison", "buffalo", "camel", "kangaroo", "koala",
         "squirrel", "chipmunk", "beaver", "porcupine", "raccoon", "otter", "badger", "hedgehog",
         "red panda", "meerkat", "mongoose", "coati", "sloth", "capybara", "wombat", "wallaby",
@@ -466,6 +468,17 @@ object PetRecognitionEngine {
     /** A localized close-up can be ambiguous between cat and dog. Only nominate the
      * crop classifier's species when the independent photo label also supports it.
      * The caller still needs a matching visual verdict before accepting a new proposal. */
+    private val TOY_OR_STATUE_MLKIT_LABELS: Set<String> = setOf(
+        "toy", "plush", "stuffed toy", "teddy bear", "figurine", "statue", "sculpture", "piggy bank", "doll", "ceramic"
+    )
+
+    private val UNMISTAKABLE_SWINE_OR_ZOO_MLKIT_LABELS: Set<String> = setOf(
+        "pig", "hog", "swine", "boar", "wild boar", "warthog", "piglet", "sow", "suidae", "peccary",
+        "miniature pig", "pot-bellied pig", "feral pig", "cow", "cattle", "sheep", "goat",
+        "elephant", "giraffe", "zebra", "hippo", "hippopotamus", "rhino", "rhinoceros",
+        "monkey", "gorilla", "chimpanzee", "orangutan"
+    )
+
     internal fun closeUpProposal(
         crop: AnimalTaxonomy.Analysis,
         labels: List<Pair<String, Float>>,
@@ -476,12 +489,23 @@ object PetRecognitionEngine {
         if (area < 0.50f || score < 0.50f ||
             (cocoClass != SemanticSegmentationEngine.COCO_CLASS_DOG && cocoClass != SemanticSegmentationEngine.COCO_CLASS_CAT) ||
             crop.humanCueMass >= 0.20f || crop.fakeFaceMass >= 0.10f || crop.primateMass >= 0.15f ||
-            crop.hoofedOrPigMass >= 0.08f ||
+            crop.pigMass >= 0.03f || crop.hoofedOrPigMass >= 0.05f || crop.piggyBankProb >= 0.12f ||
+            crop.massOf(AnimalTaxonomy.Group.HORSE) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) >= 0.06f ||
+            crop.massOf(AnimalTaxonomy.Group.PANDA) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.ELEPHANT) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.ZEBRA) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.MARINE_MAMMAL) >= 0.04f ||
             crop.wildCanineOrFoxMass >= 0.10f ||
             crop.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.10f ||
             crop.massOf(AnimalTaxonomy.Group.BEAR) >= 0.05f ||
             crop.dominantMass < 0.22f || crop.dominantMass < crop.runnerUpMass * 1.5f
         ) return null
+        if (labels.any { (label, confidence) ->
+                val low = label.trim().lowercase(java.util.Locale.US)
+                (low in WILDLIFE_VETO_MLKIT_LABELS && confidence >= 0.48f) ||
+                    (low in TOY_OR_STATUE_MLKIT_LABELS && confidence >= 0.45f)
+            }) return null
         val species = when (crop.dominant) {
             AnimalTaxonomy.Group.DOG -> PetSpecies.DOG
             AnimalTaxonomy.Group.CAT -> PetSpecies.CAT
@@ -910,6 +934,48 @@ object PetRecognitionEngine {
         return (ix2 - ix1) * (iy2 - iy1)
     }
 
+    /**
+     * Guards against non-pet livestock/wildlife whole-photo scenes (pigs, boars, cows, bears,
+     * elephants, zebras, big cats) leaking a cropped head/ear as a domestic pet.
+     */
+    internal fun passesWildOrLivestockScenePetCheck(
+        species: PetSpecies,
+        scene: AnimalTaxonomy.Analysis?,
+        crop: AnimalTaxonomy.Analysis,
+        semanticCocoClassId: Int?,
+        semanticScore: Float,
+        verdict: SubjectVerificationJury.PetVerdict?
+    ): Boolean {
+        if (scene == null) return true
+        val isWildOrLivestockScene = scene.pigMass >= 0.18f ||
+            scene.hoofedOrPigMass >= 0.25f ||
+            scene.massOf(AnimalTaxonomy.Group.BEAR) >= 0.22f ||
+            scene.massOf(AnimalTaxonomy.Group.ELEPHANT) >= 0.22f ||
+            scene.massOf(AnimalTaxonomy.Group.ZEBRA) >= 0.22f ||
+            scene.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.22f
+        if (!isWildOrLivestockScene) return true
+        if (species == PetSpecies.HORSE && scene.pigMass < 0.12f) {
+            return crop.pigMass < 0.02f &&
+                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_HORSE &&
+                (verdict == null || !verdict.reject)
+        }
+        if (species == PetSpecies.BIRD) return true
+        if (crop.pigMass >= 0.02f || crop.hoofedOrPigMass >= 0.03f) return false
+        val (group, cocoClass, concept) = when (species) {
+            PetSpecies.DOG -> Triple(AnimalTaxonomy.Group.DOG, SemanticSegmentationEngine.COCO_CLASS_DOG, SubjectVerificationJury.PetConcept.DOG)
+            PetSpecies.CAT -> Triple(AnimalTaxonomy.Group.CAT, SemanticSegmentationEngine.COCO_CLASS_CAT, SubjectVerificationJury.PetConcept.CAT)
+            PetSpecies.RABBIT -> Triple(AnimalTaxonomy.Group.RABBIT, null, SubjectVerificationJury.PetConcept.RABBIT)
+            PetSpecies.GUINEA_PIG -> Triple(AnimalTaxonomy.Group.RODENT, null, SubjectVerificationJury.PetConcept.GUINEA_PIG)
+            PetSpecies.SMALL_PET -> Triple(AnimalTaxonomy.Group.RODENT, null, SubjectVerificationJury.PetConcept.SMALL_PET)
+            else -> return true
+        }
+        if (cocoClass != null && semanticCocoClassId != cocoClass) return false
+        val domMass = crop.massOf(group)
+        if (verdict == null) return if (cocoClass != null) semanticScore >= 0.78f && domMass >= 0.60f else domMass >= 0.70f
+        if (verdict.reject || verdict.topNonPetProb >= 0.15f) return false
+        return verdict.resolvedDomesticConcept == concept && verdict.resolvedDomesticProb >= 0.65f
+    }
+
     internal fun passesPrimateScenePetCheck(
         species: PetSpecies,
         scene: AnimalTaxonomy.Analysis?,
@@ -1097,6 +1163,10 @@ object PetRecognitionEngine {
             (deferWildToJury && isLocalizedCrop && semIsDomesticMammal && (catMass + dogMass) >= 0.28f &&
                 bigCatMass < 0.05f && wildCanineMass < 0.05f && bearMass < 0.05f &&
                 analysis.primateMass < 0.05f && analysis.hoofedOrPigMass < 0.05f)
+        val hasUnmistakableSwineOrZooLabel = lowerMl.any { (lbl, conf) ->
+            conf >= 0.58f && lbl in UNMISTAKABLE_SWINE_OR_ZOO_MLKIT_LABELS
+        }
+        if (hasUnmistakableSwineOrZooLabel) return null
         if (!deferMlWildlifeToJury && lowerMl.any { (lbl, conf) ->
                 !(allowHorse && lbl in HORSE_MLKIT_LABELS) &&
                     !(allowHorsePaddockMl && lbl in HORSE_PADDOCK_MLKIT_LABELS) && (
@@ -1124,6 +1194,11 @@ object PetRecognitionEngine {
             semanticScore >= 0.40f && (dogMass + catMass) >= 0.16f
         ) 0.58f else 0.25f
         if (probs.size > 850 && probs[850] >= teddyVetoCeil) return null
+        if (analysis.piggyBankProb >= 0.12f) return null
+        val fakeFaceVetoCeil = if (deferWildToJury && isLocalizedCrop && semIsDomesticMammal &&
+            semanticScore >= 0.40f && (dogMass + catMass) >= 0.16f && analysis.piggyBankProb < 0.08f
+        ) 0.58f else if (deferWildToJury && isLocalizedCrop && semIsDomesticMammal) 0.35f else 0.18f
+        if (analysis.fakeFaceMass >= fakeFaceVetoCeil) return null
         val minorWildCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.05f
         val minorReptileBirdCeil = if (juryVerifiedStrongDomesticCatOrDog) minorSpilloverCap else 0.08f
         val lemurMass = (if (probs.size > 383) probs[383].coerceAtLeast(0f) else 0f) +
@@ -1205,8 +1280,14 @@ object PetRecognitionEngine {
         }
         val rodentBlocksCatRescue = rodentMass >= 0.10f && !(catMass >= rodentMass * 1.5f && rodentMass < 0.22f)
         val rodentBlocksDogRescue = rodentMass >= 0.10f && !(dogMass >= rodentMass * 1.5f && rodentMass < 0.22f)
+        val hasToyStatueMlCue = lowerMl.any { (lbl, conf) -> conf >= 0.45f && lbl in TOY_OR_STATUE_MLKIT_LABELS }
         if (!householdPetBlockedByOptInSpecies && isLocalizedCrop && repeatedInstance && semanticScore >= 0.65f &&
+            analysis.pigMass < 0.04f &&
             analysis.hoofedOrPigMass < 0.04f &&
+            analysis.fakeFaceMass < 0.18f &&
+            analysis.humanCueMass < 0.30f &&
+            !hasToyStatueMlCue &&
+            ((catMass + dogMass) >= 0.03f || mlExplicitCat || mlExplicitDog) &&
             rabbitMass < 0.12f &&
             birdMass < 0.12f) {
             if (semIsCat && effectiveBigCatForCat < 0.08f && wildCanineMass < 0.08f && !rodentBlocksCatRescue && dogMass < 0.50f) {
@@ -5969,5 +6050,27 @@ object PetRecognitionEngine {
             )
         }
         return results
+    }
+
+    /**
+     * Suppresses only tiny distant background animals (`area < 0.015f`) far behind foreground
+     * humans (`sceneMaxDepth - aiDepth >= 0.35f`) with low saliency (`<= 0.15f`).
+     */
+    internal fun classifyPetSalience(
+        box: PersonMemoryEngine.FaceBox,
+        aiDepth: Float,
+        aiSaliency: Float,
+        sceneMaxDepth: Float,
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox>,
+        hasStrongDomesticSpeciesConfirm: Boolean
+    ): Boolean {
+        if (hasStrongDomesticSpeciesConfirm && box.area >= 0.030f) return true
+        if (humanFaceBoxes.isEmpty()) return true
+        val tinyDistantBackground = box.area < 0.015f &&
+            aiDepth in 0f..1f &&
+            sceneMaxDepth in 0f..1f &&
+            (sceneMaxDepth - aiDepth) >= 0.35f &&
+            aiSaliency in 0f..0.15f
+        return !tinyDistantBackground
     }
 }

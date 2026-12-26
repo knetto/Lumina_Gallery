@@ -97,7 +97,27 @@ internal class FaceOutlineDetector(private val context: Context) {
                 }
             }
             crop.eraseColor(Color.BLACK)
-            Canvas(crop).drawBitmap(source, matrix, paint)
+            val touchesHorizBorder = box.left <= 0.03f || box.right >= 0.97f
+            if (touchesHorizBorder && source.width >= 32 && source.height >= 32) {
+                val half = span * 0.65f
+                val rL = kotlin.math.floor(box.centerX * source.width - half).toInt()
+                val rT = kotlin.math.floor(box.centerY * source.height - half).toInt()
+                val rR = kotlin.math.ceil(box.centerX * source.width + half).toInt()
+                val rB = kotlin.math.ceil(box.centerY * source.height + half).toInt()
+                if ((rR - rL).toLong() * (rB - rT).toLong() <= 4_000_000L) {
+                    val mirrored = BorderReflectionHelper.extractMirrorPaddedRoi(source, rL, rT, rR, rB)
+                    try {
+                        val mShift = Matrix(matrix).apply { preTranslate(rL.toFloat(), rT.toFloat()) }
+                        Canvas(crop).drawBitmap(mirrored, mShift, paint)
+                    } finally {
+                        mirrored.recycle()
+                    }
+                } else {
+                    Canvas(crop).drawBitmap(source, matrix, paint)
+                }
+            } else {
+                Canvas(crop).drawBitmap(source, matrix, paint)
+            }
             crop.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
             input.clear()
             if (normalizeContrast) {

@@ -141,8 +141,10 @@ object QwenRoleReasonerCore {
         val burstTotalFrames: Int = 1,
         /** 3-frame stationary burst motion cue: -1 walking passerby, 0 neutral, +1 steady subject. */
         val burstMotionState: Int = 0,
-        /** Calibrated live Pass-1 SRS2 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
-        val setTransformerProb: Float = -1f
+        /** Calibrated live Pass-1 SRS4 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
+        val setTransformerProb: Float = -1f,
+        /** Multi-day PMI social co-occurrence affinity `[0..1]` from SocialCoOccurrenceGraph. */
+        val socialAffinityScore: Float = 0f
     )
 
     @Serializable
@@ -161,7 +163,9 @@ object QwenRoleReasonerCore {
         /** Optional SigLIP-2 scene routing signal (`denseCrowd + incidentalScenic - posedGroup - candidGroup`). */
         val sceneCrowdMargin: Float = Float.NaN,
         /** Optional largest non-person foreground exhibit/animal area in `[0..1]`. */
-        val dominantFgObjArea: Float = 0f
+        val dominantFgObjArea: Float = 0f,
+        /** True when a high-res zoomed face-crop strip was appended along the bottom edge. */
+        val hasZoomedCropStrip: Boolean = false
     )
 
     sealed interface VlmRunAllowance {
@@ -342,13 +346,62 @@ object QwenRoleReasonerCore {
     fun buildUserPromptWithContext(
         faces: List<VlmFaceEvidence>,
         galleryPriors: Map<Int, FaceGalleryPrior> = emptyMap(),
-        @Suppress("UNUSED_PARAMETER") hasZoomedCropStrip: Boolean = false,
+        hasZoomedCropStrip: Boolean = false,
         useDenseCrowdPrompt: Boolean = false
-    ): String = appendGalleryPriorsToPrompt(
-        base = if (useDenseCrowdPrompt) buildDenseCrowdUserPrompt(faces.size) else buildUserPrompt(faces.size),
-        faces = faces,
-        galleryPriors = galleryPriors
-    )
+    ): String {
+        val base = if (useDenseCrowdPrompt) buildDenseCrowdUserPrompt(faces.size) else buildUserPrompt(faces.size)
+        val withStrip = if (hasZoomedCropStrip) {
+            "$base\nBottom strip shows zoomed high-resolution crops for the numbered small/edge faces."
+        } else base
+        return appendGalleryPriorsToPrompt(
+            base = withStrip,
+            faces = faces,
+            galleryPriors = galleryPriors
+        )
+    }
+
+    /**
+     * Selects up to [maxCount] small, border-clipped, or poster-risk faces that benefit from a
+     * native-resolution zoomed bottom strip appended below the Set-of-Mark overview image.
+     */
+    fun selectZoomedCropFaces(
+        faces: List<VlmFaceEvidence>,
+        posterCue: Boolean = false,
+        maxCount: Int = 6
+    ): List<VlmFaceEvidence> {
+        if (faces.isEmpty() || maxCount <= 0) return emptyList()
+        val eligible = faces.filter { f ->
+            f.relW < 0.055f || f.left <= 0.025f || f.right >= 0.975f || posterCue
+        }
+        return eligible
+            .sortedWith(compareByDescending<VlmFaceEvidence> { it.gate == VlmFaceGate.UNCERTAIN.name }
+                .thenBy { it.relW })
+            .take(maxCount)
+            .sortedBy { it.somNumber }
+    }
+
+    /** Returns true when Qwen's answer is uncertain or sharply disagrees with SRS4. */
+    fun needsSecondViewEnsemble(pQwen: Float, srsProb: Float): Boolean {
+        if (pQwen !in 0f..1f) return false
+        return pQwen in 0.30f..0.70f || (srsProb in 0f..1f && abs(pQwen - srsProb) >= 0.45f)
+    }
+
+    /** Mirrors normalized face boxes horizontally for 2-view flip ensembling. */
+    fun mirrorFacesHorizontally(faces: List<VlmFaceEvidence>): List<VlmFaceEvidence> =
+        faces.map { f ->
+            f.copy(
+                left = (1f - f.right).coerceIn(0f, 1f),
+                right = (1f - f.left).coerceIn(0f, 1f)
+            )
+        }
+
+    /** Combines original and horizontally-flipped Qwen probabilities cleanly in log-odds space. */
+    fun combineTwoViewLogOdds(p1: Float, p2: Float): Float {
+        val c1 = p1.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+        val c2 = p2.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+        val avgLogit = 0.5 * (kotlin.math.ln(c1 / (1.0 - c1)) + kotlin.math.ln(c2 / (1.0 - c2)))
+        return (1.0 / (1.0 + exp(-avgLogit.coerceIn(-12.0, 12.0)))).toFloat()
+    }
 
     fun focusedPromptWithContext(
         faces: List<VlmFaceEvidence>,
@@ -373,6 +426,7 @@ object QwenRoleReasonerCore {
             when {
                 prior.isNamedOrFavorite -> parts.add("known saved person (${prior.knownPhotoCount.coerceAtLeast(1)} photos)")
                 prior.distinctDays >= RECURRING_PERSON_MIN_DAYS -> parts.add("known recurring person (${prior.knownPhotoCount} photos)")
+                prior.socialAffinityScore >= 0.55f -> parts.add("frequent companion")
                 prior.isOutingCompanion -> parts.add("companion seen in this outing")
                 prior.knownPhotoCount >= 2 -> parts.add("seen in ${prior.knownPhotoCount} photos")
                 else -> parts.add("unknown 1-time face")

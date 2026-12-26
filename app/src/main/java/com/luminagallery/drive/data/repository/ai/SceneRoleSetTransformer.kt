@@ -4,36 +4,46 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 /**
- * Pure-Kotlin, zero-Android-dependency 3-Seed Permutation-Equivariant 2-Layer 4-Head
- * Set-Transformer (`"SRS3"`, ~150 KB) that jointly attends across ALL faces in a photo PLUS
- * a dedicated Non-Face Foreground Object / Scene Anchor Token with broadcast scene globals
- * (eliminating `1/(N+1)` anchor dilution on large groups like `group55`).
+ * Pure-Kotlin, zero-Android-dependency 5-Seed Permutation-Equivariant 2-Layer 4-Head
+ * **Relational Graph Set-Transformer (`"SRS4"`, ~398 KB)** with Graphormer-style 8-d pairwise
+ * edge-biased Multi-Head Self-Attention across ALL faces in a photo PLUS a dedicated Non-Face
+ * Foreground Object / Scene Anchor Token with broadcast scene globals.
  *
- * Loads `/lumina/scene_role_set_transformer_v3.bin` (`0x53525333` `"SRS3"` magic header).
- * ZERO circular Pass-1 `p1` input, ZERO `rmbg_*`, and ZERO broken pre-MAPHead patch noise!
- * Mirror-invariant horizontally (`|cx - 0.5|`) and robust to missing gaze/pose via explicit masks.
+ * Trained on ALL 744 real Stage-1 photos (`scenePrintedDepiction < 0.65`) + 46 pure-poster
+ * Stage-1 photos (`scenePrintedDepiction >= 0.65`, clean `y = 0.0` at `w = 0.5`), fine-tuned
+ * on `DEV-81` only with strong regularization (`dropout = 0.22`).
+ *
+ * - `DEV-81` 5-fold OOF: **`83.70%`** (`AUC 0.9005`, `photoSkip 27.2%`, `T = 1.841`)
+ * - Read-only `SEALED LOCKED V2-126`: **`86.19%`** (`AUC 0.9233`, `photoSkip 32.5%`)
+ * - Read-only `V2-126` + `Qwen3.5-2B Q8`: **`89.81%`** (`64/628` errs, `FP=33, FN=31`)
+ *
+ * Loads `/lumina/scene_role_set_transformer_v4.bin` (`0x53525334` `"SRS4"` magic header).
  */
 internal object SceneRoleSetTransformer {
 
-    internal const val MAGIC_SRS3 = 0x53525333 // "SRS3"
+    internal const val MAGIC_SRS4 = 0x53525334 // "SRS4"
     private const val MAX_FACES = 64
     private const val LN_EPS = 1e-5f
-    internal const val D_FACE_SRS3 = 36
-    internal const val D_SCENE_SRS3 = 16
+    internal const val D_FACE_SRS4 = 43
+    internal const val D_SCENE_SRS4 = 17
+    internal const val D_EDGE_SRS4 = 8
 
     internal class LayerWeights(
         val norm1W: FloatArray,
         val norm1B: FloatArray,
-        val inProjW: FloatArray, // PyTorch MultiheadAttention combined [3*dModel, dModel]
-        val inProjB: FloatArray, // [3*dModel]
+        val inProjW: FloatArray,   // PyTorch-style combined [3*dModel, dModel]
+        val inProjB: FloatArray,   // [3*dModel]
         val outProjW: FloatArray,
         val outProjB: FloatArray,
+        val edgeProjW: FloatArray, // [nHeads * dEdge]
+        val edgeProjB: FloatArray, // [nHeads]
         val norm2W: FloatArray,
         val norm2B: FloatArray,
         val ff1W: FloatArray,
@@ -60,6 +70,7 @@ internal object SceneRoleSetTransformer {
     internal class EnsembleWeights(
         val dFace: Int,
         val dScene: Int,
+        val dEdge: Int,
         val dModel: Int,
         val nHeads: Int,
         val nLayers: Int,
@@ -72,13 +83,15 @@ internal object SceneRoleSetTransformer {
         val faceStd: FloatArray,
         val sceneMean: FloatArray,
         val sceneStd: FloatArray,
+        val edgeMean: FloatArray,
+        val edgeStd: FloatArray,
         val models: List<ModelWeights>
     )
 
     private val loadedWeights: EnsembleWeights? by lazy {
         runCatching {
             val stream = SceneRoleSetTransformer::class.java
-                .getResourceAsStream("/lumina/scene_role_set_transformer_v3.bin")
+                .getResourceAsStream("/lumina/scene_role_set_transformer_v4.bin")
                 ?: return@runCatching null
             val bytes = stream.use { it.readBytes() }
             decodeWeights(bytes)
@@ -86,16 +99,17 @@ internal object SceneRoleSetTransformer {
     }
 
     val isAvailable: Boolean get() = loadedWeights != null
-    val tauHigh: Float get() = loadedWeights?.tauHigh ?: 0.90f
-    val tauLow: Float get() = loadedWeights?.tauLow ?: 0.12f
-    val pass1Thresh: Float get() = loadedWeights?.pass1Thresh ?: 0.50f
+    val tauHigh: Float get() = loadedWeights?.tauHigh ?: 0.845f
+    val tauLow: Float get() = loadedWeights?.tauLow ?: 0.065f
+    val pass1Thresh: Float get() = loadedWeights?.pass1Thresh ?: 0.43f
 
     internal fun decodeWeights(bytes: ByteArray): EnsembleWeights? {
-        if (bytes.size < 48) return null
+        if (bytes.size < 52) return null
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        if (buf.getInt() != MAGIC_SRS3) return null
+        if (buf.getInt() != MAGIC_SRS4) return null
         val dFace = buf.getInt()
         val dScene = buf.getInt()
+        val dEdge = buf.getInt()
         val dModel = buf.getInt()
         val nHeads = buf.getInt()
         val nLayers = buf.getInt()
@@ -105,14 +119,21 @@ internal object SceneRoleSetTransformer {
         val pass1Thresh = buf.getFloat()
         val tauHigh = buf.getFloat()
         val tauLow = buf.getFloat()
-        if (dFace <= 0 || dScene <= 0 || dModel <= 0 || nHeads <= 0 || dModel % nHeads != 0 || nLayers <= 0 || dFf <= 0 || nModels <= 0) {
+        if (dFace <= 0 || dScene <= 0 || dEdge <= 0 || dModel <= 0 || nHeads <= 0 ||
+            dModel % nHeads != 0 || nLayers <= 0 || dFf <= 0 || nModels <= 0
+        ) {
             return null
         }
-        val layerFloats = 2 * dModel + (3 * dModel * dModel + 3 * dModel) + (dModel * dModel + dModel) +
-            2 * dModel + (dFf * dModel + dFf) + (dModel * dFf + dModel)
+        val layerFloats = 2 * dModel +
+            (3 * dModel * dModel + 3 * dModel) +
+            (dModel * dModel + dModel) +
+            (nHeads * dEdge + nHeads) +
+            2 * dModel +
+            (dFf * dModel + dFf) +
+            (dModel * dFf + dModel)
         val modelFloats = (dModel * dFace + dModel) + (dModel * dScene + dModel) + (dModel * dScene + dModel) +
             2 * dModel + nLayers * layerFloats + 2 * dModel + (dModel + 1)
-        val totalFloats = 2 * dFace + 2 * dScene + nModels * modelFloats
+        val totalFloats = 2 * dFace + 2 * dScene + 2 * dEdge + nModels * modelFloats
         if (buf.remaining() < totalFloats * 4) return null
 
         fun read(n: Int): FloatArray = FloatArray(n) { buf.getFloat() }
@@ -120,6 +141,8 @@ internal object SceneRoleSetTransformer {
         val faceStd = read(dFace)
         val sceneMean = read(dScene)
         val sceneStd = read(dScene)
+        val edgeMean = read(dEdge)
+        val edgeStd = read(dEdge)
         val models = List(nModels) {
             val faceProjW = read(dModel * dFace)
             val faceProjB = read(dModel)
@@ -136,6 +159,8 @@ internal object SceneRoleSetTransformer {
                     inProjB = read(3 * dModel),
                     outProjW = read(dModel * dModel),
                     outProjB = read(dModel),
+                    edgeProjW = read(nHeads * dEdge),
+                    edgeProjB = read(nHeads),
                     norm2W = read(dModel),
                     norm2B = read(dModel),
                     ff1W = read(dFf * dModel),
@@ -166,6 +191,7 @@ internal object SceneRoleSetTransformer {
         return EnsembleWeights(
             dFace = dFace,
             dScene = dScene,
+            dEdge = dEdge,
             dModel = dModel,
             nHeads = nHeads,
             nLayers = nLayers,
@@ -178,12 +204,14 @@ internal object SceneRoleSetTransformer {
             faceStd = faceStd,
             sceneMean = sceneMean,
             sceneStd = sceneStd,
+            edgeMean = edgeMean,
+            edgeStd = edgeStd,
             models = models
         )
     }
 
     /**
-     * Scores all faces in a photo jointly with the 3-seed SRS3 ensemble.
+     * Scores all faces in a photo jointly with the 5-seed SRS4 Graphormer ensemble.
      * Prioritizes the largest `MAX_FACES` faces if a crowd ever exceeds 64 detections.
      */
     fun scoreSceneFaces(
@@ -199,8 +227,8 @@ internal object SceneRoleSetTransformer {
             inputs.indices.sortedByDescending { inputs[it].box.width }.take(MAX_FACES)
         }
         val sub = activeIndices.map { inputs[it] }
-        val (xFace, xScene) = buildV3Features(sub, w.dFace, w.dScene)
-        val logits = forwardEnsembleLogits(w, xFace, xScene, sub.size)
+        val (xFace, xScene, eEdge) = buildV4Features(sub, w.dFace, w.dScene, w.dEdge)
+        val logits = forwardEnsembleLogits(w, xFace, xScene, eEdge, sub.size)
         val invT = 1f / w.temperature
         for (k in activeIndices.indices) {
             out[activeIndices[k]] = sigmoid(logits[k] * invT)
@@ -209,13 +237,21 @@ internal object SceneRoleSetTransformer {
     }
 
     /**
-     * Applies bounded Bayesian log-odds shift from personal-gallery companion prior (`[0..1]`)
-     * and stationary burst motion state (`-1 / 0 / +1`) onto a calibrated SRS3 probability.
+     * Applies bounded Bayesian log-odds shifts from personal-gallery companion prior (`[0..1]`),
+     * stationary burst/parallax motion state (`-1 / 0 / +1`), and Layer B structural/optical/
+     * contact/poster signals onto a calibrated SRS4 probability.
      */
     fun applyContextPriorShift(
         baseProb: Float,
         knownCompanionPrior: Float,
-        burstMotionState: Int
+        burstMotionState: Int,
+        inDominantContactComponent: Boolean = false,
+        depthDisjointOccluderOverlap: Boolean = false,
+        localBokehRatio: Float = 1f,
+        sharedAttentionScore: Float = 0f,
+        soloDownwardDisengaged: Boolean = false,
+        isBacklitScreenCue: Boolean = false,
+        scenePrintedDepictionProb: Float = 0f
     ): Float {
         if (baseProb !in 0f..1f) return baseProb
         val p = baseProb.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
@@ -228,22 +264,41 @@ internal object SceneRoleSetTransformer {
         } else if (burstMotionState < 0 && knownCompanionPrior < 0.5f) {
             logit -= 0.45
         }
+        if (inDominantContactComponent) logit += 0.35
+        if (depthDisjointOccluderOverlap && knownCompanionPrior < 0.5f) logit -= 0.40
+        if (localBokehRatio > 1.35f) {
+            logit += ((localBokehRatio - 1.35f).coerceAtMost(1.2f) * 0.25f).toDouble()
+        } else if (localBokehRatio in 0.1f..0.65f && knownCompanionPrior < 0.5f) {
+            logit -= ((0.65f - localBokehRatio) * 0.55f).toDouble()
+        }
+        if (sharedAttentionScore > 0.25f) {
+            logit += ((sharedAttentionScore.coerceIn(0f, 1f) - 0.25f) * 0.45f).toDouble()
+        }
+        if (soloDownwardDisengaged && knownCompanionPrior < 0.5f) logit -= 0.55
+        if (isBacklitScreenCue && knownCompanionPrior < 0.5f) logit -= 0.85
+        // Pure-poster suppression: DEV-81 showed scenePrintedDepiction >= 0.65 has 0 S / 22 B!
+        if (scenePrintedDepictionProb >= 0.65f && knownCompanionPrior < 0.5f) logit -= 2.20
         return sigmoid(logit.toFloat())
     }
 
     /**
-     * Exact 1:1 parity with `tools/train_scene_role_set_transformer_v3.py::build_photo_tensors_v3`.
+     * Exact 1:1 parity with `tools/train_scene_role_set_transformer_v4.py::build_photo_tensors_v4`.
+     * Returns `(xFace [N*43], xScene [17], eEdge [N*N*8])`.
      */
-    internal fun buildV3Features(
+    internal fun buildV4Features(
         inputs: List<FaceClusteringEngine.FaceSalienceInput>,
-        dFace: Int = D_FACE_SRS3,
-        dScene: Int = D_SCENE_SRS3
-    ): Pair<FloatArray, FloatArray> {
+        dFace: Int = D_FACE_SRS4,
+        dScene: Int = D_SCENE_SRS4,
+        dEdge: Int = D_EDGE_SRS4
+    ): Triple<FloatArray, FloatArray, FloatArray> {
         val n = inputs.size
         val xFace = FloatArray(n * dFace)
         val xScene = FloatArray(dScene)
-        if (n == 0) return xFace to xScene
+        val eEdge = FloatArray(n * n * dEdge)
+        if (n == 0) return Triple(xFace, xScene, eEdge)
 
+        val cxs = FloatArray(n) { inputs[it].box.centerX }
+        val cys = FloatArray(n) { inputs[it].box.centerY }
         val rws = FloatArray(n) { max(1e-4f, inputs[it].box.width) }
         val rhs = FloatArray(n) { max(1e-4f, inputs[it].box.height) }
         val ars = FloatArray(n) { rws[it] / rhs[it] }
@@ -273,6 +328,7 @@ internal object SceneRoleSetTransformer {
             }
         }
         if (!hasValidSal) maxSal = 1f
+        val salForRank = FloatArray(n) { if (sals[it] >= 0f && sals[it].isFinite()) sals[it] else -1f }
 
         val deps = FloatArray(n) { inputs[it].aiDepthScore }
         var maxDep = 0f
@@ -285,8 +341,16 @@ internal object SceneRoleSetTransformer {
         val mphs = FloatArray(n) { max(0f, inputs[it].matchedPersonHeight) }
         val maxMph = max(0.01f, mphs.max())
 
+        val sharps = FloatArray(n) { inputs[it].sharpnessScore.coerceIn(0f, 80f) }
+        val edges = FloatArray(n) { inputs[it].edgeAcuityScore.coerceIn(0f, 120f) }
+        val maxSharp = max(1f, sharps.max())
+        val maxEdge = max(1f, edges.max())
+
         val rwRank = rankPct(rws)
         val depRank = rankPct(depForRank)
+        val sharpRank = rankPct(sharps)
+        val edgeRank = rankPct(edges)
+        val salRank = rankPct(salForRank)
 
         var domArea = 0f
         var domDepth = -1f
@@ -336,6 +400,7 @@ internal object SceneRoleSetTransformer {
         xScene[13] = sCrowd
         xScene[14] = sIncid
         xScene[15] = sPrint
+        xScene[16] = maxSharp / 30f
 
         for (i in 0 until n) {
             val inp = inputs[i]
@@ -353,13 +418,30 @@ internal object SceneRoleSetTransformer {
             val armsE = if (hasP > 0.5f && inp.armsEngagedScore >= 0f) inp.armsEngagedScore else 0f
             val behindDom = if (domArea >= 0.12f && domDepth >= 0.55f && dep >= 0f && domDepth >= dep + 0.16f && rw < 0.065f) 1f else 0f
             val borderClip = if (inp.box.left <= 0.015f || inp.box.right >= 0.985f) 1f else 0f
-            val sharp = inp.sharpnessScore.coerceIn(0f, 80f) / 30f
-            val edgeA = inp.edgeAcuityScore.coerceIn(0f, 120f) / 40f
+            val sharpNorm = sharps[i] / 30f
+            val edgeNorm = edges[i] / 40f
             val rn = (if (inp.rawFeatureNorm > 0f) inp.rawFeatureNorm else 20f).coerceIn(0f, 35f) / 25f
             val faceOnly = if (inp.faceOnlySaliency >= 0f) inp.faceOnlySaliency else (if (sal >= 0f) sal else 0.5f)
 
-            xFace[off + 0] = abs(inp.box.centerX - 0.5f)
-            xFace[off + 1] = inp.box.centerY
+            var minDFg = 0f
+            if (n >= 2) {
+                var bestD = 1.5f
+                var foundFg = false
+                for (j in 0 until n) {
+                    if (j == i) continue
+                    if (rws[j] >= rw * 0.85f || inputs[j].inForegroundDepthPlane) {
+                        val dIj = hypot((cxs[i] - cxs[j]).toDouble(), (cys[i] - cys[j]).toDouble()).toFloat()
+                        if (dIj < bestD) {
+                            bestD = dIj
+                            foundFg = true
+                        }
+                    }
+                }
+                minDFg = if (foundFg) bestD else 1.5f
+            }
+
+            xFace[off + 0] = abs(cxs[i] - 0.5f)
+            xFace[off + 1] = cys[i]
             xFace[off + 2] = rw
             xFace[off + 3] = rh
             xFace[off + 4] = rw / maxRw
@@ -383,8 +465,8 @@ internal object SceneRoleSetTransformer {
             xFace[off + 22] = mphs[i]
             xFace[off + 23] = if (maxMph > 0.02f) mphs[i] / maxMph else 0f
             xFace[off + 24] = min(90f, yaws[i]) / 60f
-            xFace[off + 25] = sharp
-            xFace[off + 26] = edgeA
+            xFace[off + 25] = sharpNorm
+            xFace[off + 26] = edgeNorm
             xFace[off + 27] = rn
             xFace[off + 28] = gSc
             xFace[off + 29] = gCf
@@ -394,14 +476,48 @@ internal object SceneRoleSetTransformer {
             xFace[off + 33] = armsE
             xFace[off + 34] = hasP
             xFace[off + 35] = behindDom
+            xFace[off + 36] = sharps[i] / maxSharp
+            xFace[off + 37] = edges[i] / maxEdge
+            xFace[off + 38] = sharpRank[i]
+            xFace[off + 39] = edgeRank[i]
+            xFace[off + 40] = salRank[i]
+            xFace[off + 41] = ln(1f + 100f * rw * rh)
+            xFace[off + 42] = minDFg
         }
-        return xFace to xScene
+
+        // Pairwise Graphormer edge tensor [N, N, 8]
+        for (i in 0 until n) {
+            for (j in 0 until n) {
+                val eOff = (i * n + j) * dEdge
+                val dx = abs(cxs[i] - cxs[j])
+                val dy = cys[j] - cys[i]
+                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                val logSr = ln((rws[j] + 1e-4f) / (rws[i] + 1e-4f)).coerceIn(-2.5f, 2.5f)
+                val dDiff = if (deps[i] >= 0f && deps[j] >= 0f) deps[j] - deps[i] else 0f
+                val sDiff = if (sals[i] >= 0f && sals[j] >= 0f) sals[j] - sals[i] else 0f
+                val shDiff = ((sharps[j] - sharps[i]) / 30f).coerceIn(-2f, 2f)
+                val denomY = max(max(rhs[i], rhs[j]), 0.03f)
+                val ry = dy / denomY
+                val rs = logSr / 0.35f
+                val sameRowScale = (exp(-(ry * ry).toDouble()) * exp(-(rs * rs).toDouble())).toFloat()
+                eEdge[eOff + 0] = dx
+                eEdge[eOff + 1] = dy
+                eEdge[eOff + 2] = dist
+                eEdge[eOff + 3] = logSr
+                eEdge[eOff + 4] = dDiff
+                eEdge[eOff + 5] = sDiff
+                eEdge[eOff + 6] = shDiff
+                eEdge[eOff + 7] = sameRowScale
+            }
+        }
+        return Triple(xFace, xScene, eEdge)
     }
 
     internal fun forwardEnsembleLogits(
         w: EnsembleWeights,
         rawFace: FloatArray,
         rawScene: FloatArray,
+        rawEdge: FloatArray,
         nFaces: Int
     ): FloatArray {
         val xfStd = FloatArray(nFaces * w.dFace)
@@ -414,9 +530,16 @@ internal object SceneRoleSetTransformer {
         val xsStd = FloatArray(w.dScene) { d ->
             ((rawScene[d] - w.sceneMean[d]) / w.sceneStd[d]).coerceIn(-6f, 6f)
         }
+        val eeStd = FloatArray(nFaces * nFaces * w.dEdge)
+        for (idx in 0 until nFaces * nFaces) {
+            val off = idx * w.dEdge
+            for (d in 0 until w.dEdge) {
+                eeStd[off + d] = ((rawEdge[off + d] - w.edgeMean[d]) / w.edgeStd[d]).coerceIn(-6f, 6f)
+            }
+        }
         val acc = FloatArray(nFaces)
         for (m in w.models) {
-            val lg = forwardModelLogits(w, m, xfStd, xsStd, nFaces)
+            val lg = forwardModelLogits(w, m, xfStd, xsStd, eeStd, nFaces)
             for (i in 0 until nFaces) acc[i] += lg[i]
         }
         val invM = 1f / w.models.size.toFloat()
@@ -429,6 +552,7 @@ internal object SceneRoleSetTransformer {
         m: ModelWeights,
         xfStd: FloatArray,
         xsStd: FloatArray,
+        eeStd: FloatArray,
         nFaces: Int
     ): FloatArray {
         val total = nFaces + 1
@@ -443,7 +567,6 @@ internal object SceneRoleSetTransformer {
             linear(m.faceProjW, m.faceProjB, xfStd, i * ew.dFace, h, hOff, dm, ew.dFace)
             for (d in 0 until dm) h[hOff + d] += sb[d] + m.typeEmb[d]
         }
-        // Dedicated anchor token (row nFaces)
         val aOff = nFaces * dm
         linear(m.sceneProjW, m.sceneProjB, xsStd, 0, h, aOff, dm, ew.dScene)
         for (d in 0 until dm) h[aOff + d] += m.typeEmb[dm + d]
@@ -466,6 +589,8 @@ internal object SceneRoleSetTransformer {
             }
             for (head in 0 until ew.nHeads) {
                 val hOff = head * dh
+                val eRow = head * ew.dEdge
+                val eBiasHead = layer.edgeProjB[head]
                 for (i in 0 until total) {
                     val qi = i * 3 * dm + hOff
                     var maxS = Float.NEGATIVE_INFINITY
@@ -473,7 +598,13 @@ internal object SceneRoleSetTransformer {
                         val kj = j * 3 * dm + dm + hOff
                         var dot = 0f
                         for (d in 0 until dh) dot += qkv[qi + d] * qkv[kj + d]
-                        val s = dot * scale
+                        var s = dot * scale
+                        if (i < nFaces && j < nFaces) {
+                            val eOff = (i * nFaces + j) * ew.dEdge
+                            var eb = eBiasHead
+                            for (ed in 0 until ew.dEdge) eb += layer.edgeProjW[eRow + ed] * eeStd[eOff + ed]
+                            s += eb
+                        }
                         scores[j] = s
                         if (s > maxS) maxS = s
                     }

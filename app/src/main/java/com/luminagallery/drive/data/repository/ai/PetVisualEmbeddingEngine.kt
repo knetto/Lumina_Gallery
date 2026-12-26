@@ -1195,7 +1195,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                             patchSize = DINO_PATCH_SIZE,
                             flipHorizontal = false
                         )
-                        PetHeadLocalizer.localizeFromTokens(
+                        val multiHeads = PetHeadLocalizer.localizeMultipleHeadsFromTokens(
                             allTokens = rawToks,
                             numTokens = dinoRes.view0NumTokens,
                             dim = dinoRes.tokenDim,
@@ -1203,8 +1203,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                             contentLeftNorm = bodyPrep.dx / w.toFloat(),
                             contentTopNorm = bodyPrep.dy / h.toFloat(),
                             contentRightNorm = (bodyPrep.dx + bodyPrep.dw) / w.toFloat(),
-                            contentBottomNorm = (bodyPrep.dy + bodyPrep.dh) / h.toFloat()
+                            contentBottomNorm = (bodyPrep.dy + bodyPrep.dh) / h.toFloat(),
+                            maxHeads = 2
                         )
+                        multiHeads.firstOrNull()
                     }
                         val wantHeadCrop = petCrop.width >= 96 && petCrop.height >= 96 &&
                             (probedHead != null || isUpright)

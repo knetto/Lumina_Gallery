@@ -3342,8 +3342,13 @@ internal class SemanticSearchEngine(private val context: Context) {
         }
         return bestNonMimicWildCos.isFinite() &&
             bestNonMimicWildCos >= 0.095f &&
-            (!maxContrastCos.isFinite() || (bestNonMimicWildCos - maxContrastCos) >= 0.010f) &&
-            (!bestDomesticCos.isFinite() || (bestNonMimicWildCos - bestDomesticCos) >= 0.008f)
+            (
+                ((!maxContrastCos.isFinite() || (bestNonMimicWildCos - maxContrastCos) >= 0.010f) &&
+                    (!bestDomesticCos.isFinite() || (bestNonMimicWildCos - bestDomesticCos) >= 0.008f)) ||
+                    (bestDomesticCos.isFinite() &&
+                        (bestNonMimicWildCos - bestDomesticCos) >= 0.018f &&
+                        (!maxContrastCos.isFinite() || bestNonMimicWildCos >= maxContrastCos - 0.012f))
+                )
     }
 
     private fun taggerLabelsForClaimedPet(species: PetRecognitionEngine.PetSpecies): Set<String> = when (species) {
@@ -3465,17 +3470,48 @@ internal class SemanticSearchEngine(private val context: Context) {
             isOnPrintSurface = isOnPrintSurface,
             isDepthFlatPlane = isDepthFlatPlane
         )
-        return SubjectVerificationJury.judgePet(
+        // Atomic statue/plush/toy contrast guard reusing already-encoded tight/wide vectors
+        // against ANIMAL_TAGGER_CONTRAST_PROMPTS.last() ("stuffed plush teddy bear, toy figurine,
+        // statue, drawing, or cartoon") so Efteling/zoo pig statues & piggy banks never leak through.
+        val contrastToyVec = cachedAnimalTaggerContrastVecs?.lastOrNull()
+        val taggerVecs = cachedAnimalTaggerVecs
+        val isStatueOrToyByTaggerContrast = if (contrastToyVec != null && !taggerVecs.isNullOrEmpty() && !strongDualDetectorConfirmation) {
+            val claimedTag = when (claimedSpecies) {
+                PetRecognitionEngine.PetSpecies.DOG -> "Dog"
+                PetRecognitionEngine.PetSpecies.CAT -> "Cat"
+                PetRecognitionEngine.PetSpecies.RABBIT -> "Rabbit"
+                PetRecognitionEngine.PetSpecies.GUINEA_PIG -> "Guinea Pig"
+                PetRecognitionEngine.PetSpecies.BIRD -> "Parrot"
+                PetRecognitionEngine.PetSpecies.HORSE -> "Horse"
+                else -> null
+            }
+            val claimedTagVec = claimedTag?.let { name -> taggerVecs.firstOrNull { it.first.equals(name, ignoreCase = true) }?.second }
+            if (claimedTagVec != null) {
+                val tightToyCos = tightVec?.let { FaceClusteringEngine.cosineSimilarity(it, contrastToyVec) } ?: -1f
+                val wideToyCos = wideVec?.let { FaceClusteringEngine.cosineSimilarity(it, contrastToyVec) } ?: -1f
+                val tightDomCos = tightVec?.let { FaceClusteringEngine.cosineSimilarity(it, claimedTagVec) } ?: -1f
+                val wideDomCos = wideVec?.let { FaceClusteringEngine.cosineSimilarity(it, claimedTagVec) } ?: -1f
+                val tightWins = tightVec != null && tightToyCos >= 0.14f && tightToyCos >= tightDomCos + 0.035f
+                val wideWins = wideVec != null && wideToyCos >= 0.14f && wideToyCos >= wideDomCos + 0.035f
+                (tightWins && (wideVec == null || wideToyCos >= wideDomCos - 0.01f)) || (wideWins && tightToyCos >= tightDomCos - 0.01f)
+            } else false
+        } else false
+        val verdict = SubjectVerificationJury.judgePet(
             tightScores = tightScores,
             wideScores = wideScores,
             claimed = claimedConcept,
             hasLivestockOrZooInScene = hasLivestockOrZooInScene,
             temperature = temp,
             strongDualDetectorConfirmation = strongDualDetectorConfirmation,
-            isPrintedOrScreenDepiction = isPrintedOrScreenDepiction,
+            isPrintedOrScreenDepiction = isPrintedOrScreenDepiction || isStatueOrToyByTaggerContrast,
             isDepthFlatPlane = isDepthFlatPlane,
             wildRival = wildRival
         )
+        return if (isStatueOrToyByTaggerContrast && !isPrintedOrScreenDepiction && verdict.reject && verdict.reason.contains("printed", ignoreCase = true)) {
+            verdict.copy(reason = "tagger-statue-or-toy")
+        } else {
+            verdict
+        }
     }
 
     /**
@@ -3691,7 +3727,11 @@ internal class SemanticSearchEngine(private val context: Context) {
             SubjectVerificationJury.FaceConcept.POSTER_PRINT.ordinal,
             SubjectVerificationJury.FaceConcept.SCREEN.ordinal,
             SubjectVerificationJury.FaceConcept.ILLUSTRATION.ordinal,
-            SubjectVerificationJury.FaceConcept.CARTOON.ordinal
+            SubjectVerificationJury.FaceConcept.CARTOON.ordinal,
+            SubjectVerificationJury.FaceConcept.STATUE.ordinal,
+            SubjectVerificationJury.FaceConcept.THEME_PARK_FIGURE.ordinal,
+            SubjectVerificationJury.FaceConcept.DOLL_MANNEQUIN.ordinal,
+            SubjectVerificationJury.FaceConcept.CARDBOARD_CUTOUT.ordinal
         )
         fun maxDepictionCos(vec: FloatArray?): Float {
             if (vec == null) return -1f
@@ -4840,10 +4880,26 @@ internal class SemanticSearchEngine(private val context: Context) {
         val cx = faceBox.centerX * imgW
         val cy = faceBox.centerY * imgH
         val half = maxOf(bw, bh) * padHalfMultiplier
-        val left = (cx - half).toInt().coerceIn(0, imgW - 2)
-        val top = (cy - half).toInt().coerceIn(0, imgH - 2)
-        val right = (cx + half).toInt().coerceIn(left + 2, imgW)
-        val bottom = (cy + half).toInt().coerceIn(top + 2, imgH)
+        val rawLeft = (cx - half).toInt()
+        val rawTop = (cy - half).toInt()
+        val rawRight = (cx + half).toInt()
+        val rawBottom = (cy + half).toInt()
+        // Mirror-reflect horizontal overhangs on border-clipped faces so SigLIP 2 sees a centered
+        // symmetrical face instead of an off-center crop filled with neighbor/water clutter!
+        if ((rawLeft < 0 || rawRight > imgW) && (faceBox.left <= 0.03f || faceBox.right >= 0.97f) &&
+            (rawRight - rawLeft).coerceAtLeast(1).toLong() * (rawBottom - rawTop).coerceAtLeast(1).toLong() <= 4_000_000L
+        ) {
+            val mirrored = BorderReflectionHelper.extractMirrorPaddedRoi(source, rawLeft, rawTop, rawRight, rawBottom)
+            return try {
+                encodeRectCropFloat(mirrored, Rect(0, 0, mirrored.width, mirrored.height), rollDegrees = rollDegrees)
+            } finally {
+                mirrored.recycle()
+            }
+        }
+        val left = rawLeft.coerceIn(0, imgW - 2)
+        val top = rawTop.coerceIn(0, imgH - 2)
+        val right = rawRight.coerceIn(left + 2, imgW)
+        val bottom = rawBottom.coerceIn(top + 2, imgH)
         return encodeRectCropFloat(source, Rect(left, top, right, bottom), rollDegrees = rollDegrees)
     }
 
@@ -5159,8 +5215,8 @@ internal class SemanticSearchEngine(private val context: Context) {
                 "this is a photo of a pigeon, seagull, sparrow, crow, duck, goose, swan, heron, owl, eagle, or chicken"
             ),
             SubjectVerificationJury.PetConcept.PIG_BOAR to listOf(
-                "this is a photo of a farm pig, hog, swine, or piglet",
-                "this is a photo of a large pig, sow, or wild boar"
+                "this is a photo of a pig, piglet, pot-bellied pig, miniature pig, hog, or swine",
+                "this is a photo of a farm pig, sow, wild boar, or warthog"
             ),
             SubjectVerificationJury.PetConcept.BEAR_WILD to listOf(
                 "this is a photo of a wild brown bear, grizzly bear, black bear, or polar bear",
@@ -5186,8 +5242,8 @@ internal class SemanticSearchEngine(private val context: Context) {
                 "this is a photo of a wild animal inside a zoo wire mesh cage, fence enclosure, glass exhibit, or wildlife park"
             ),
             SubjectVerificationJury.PetConcept.TOY_OR_STATUE to listOf(
-                "this is a photo of a stuffed plush teddy bear or plush dog or cat toy",
-                "this is a photo of a bronze or stone animal statue figurine",
+                "this is a photo of a stuffed plush animal toy, teddy bear, or plush pig, dog, or cat",
+                "this is a photo of a ceramic piggy bank, bronze, stone, wooden, plastic, or painted animal statue figurine",
                 "this is a photo of a person wearing a Halloween wolf mask, animal costume mask, or fursuit head"
             ),
             SubjectVerificationJury.PetConcept.PERSON to listOf(
@@ -5379,7 +5435,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             "Pelican" to "this is a photo of a pelican bird",
             "Ostrich" to "this is a photo of an ostrich bird",
             "Chicken" to "this is a photo of a chicken, hen, or rooster",
-            "Pig" to "this is a photo of a pig, hog, piglet, or wild boar",
+            "Pig" to "this is a photo of a pig, hog, swine, piglet, pot-bellied pig, wild boar, or warthog",
             "Cow" to "this is a photo of a cow, bull, calf, or dairy cattle",
             "Sheep" to "this is a photo of a sheep or lamb",
             "Goat" to "this is a photo of a goat",

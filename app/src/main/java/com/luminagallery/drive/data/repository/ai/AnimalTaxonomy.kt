@@ -313,7 +313,11 @@ object AnimalTaxonomy {
         /** Summed probability across ImageNet sports/motorcycle helmet classes (`518`, `560`). */
         val sportsHelmetMass: Float = 0f,
         /** Specific subgroup label inside [dominant] when that subgroup holds >= 55% of group mass. */
-        val dominantSubLabel: String? = null
+        val dominantSubLabel: String? = null,
+        /** Raw ImageNet probability for class 719 (`piggy bank`). */
+        val piggyBankProb: Float = 0f,
+        /** Summed ImageNet probability across statue/figurine/toy classes (`458, 562, 708, 719, 850, 863, 865`). */
+        val statueOrToyMass: Float = 0f
     ) {
         fun massOf(group: Group): Float = masses[group] ?: 0f
         val primateMass: Float get() = massOf(Group.PRIMATE)
@@ -349,6 +353,9 @@ object AnimalTaxonomy {
         for (i in FAKE_FACE_INDICES) if (i < probs.size) fake += probs[i]
         val sportsHelmet = (if (518 < probs.size) probs[518].coerceAtLeast(0f) else 0f) +
             (if (560 < probs.size) probs[560].coerceAtLeast(0f) else 0f)
+        val piggyBank = if (719 < probs.size) probs[719].coerceAtLeast(0f) else 0f
+        var statueOrToy = 0f
+        for (i in STATUE_OR_TOY_INDICES) if (i < probs.size) statueOrToy += probs[i].coerceAtLeast(0f)
         var infant = 0f
         for (i in INFANT_CUE_INDICES) if (i < probs.size) infant += probs[i]
 
@@ -392,7 +399,9 @@ object AnimalTaxonomy {
             dominantTopIndex = domGroup?.let { bestIndex[it] } ?: -1,
             infantCueMass = infant,
             sportsHelmetMass = sportsHelmet,
-            dominantSubLabel = bestSubLabel
+            dominantSubLabel = bestSubLabel,
+            piggyBankProb = piggyBank,
+            statueOrToyMass = statueOrToy
         )
     }
 
@@ -404,7 +413,13 @@ object AnimalTaxonomy {
     fun confidentGroup(a: Analysis, minMass: Float = 0.40f, minLeadRatio: Float = 1.5f): Group? {
         val g = a.dominant ?: return null
         if (a.dominantMass < minMass) return null
-        if (a.runnerUpMass > 0f && a.dominantMass < a.runnerUpMass * minLeadRatio) return null
+        // 118 ImageNet dog breeds vs only 3 pig classes: require a stronger lead when pig/livestock mass is present.
+        val effectiveLead = if (g == Group.DOG && (a.pigMass >= 0.12f || a.hoofedOrPigMass >= 0.18f)) {
+            maxOf(minLeadRatio, 2.5f)
+        } else {
+            minLeadRatio
+        }
+        if (a.runnerUpMass > 0f && a.dominantMass < a.runnerUpMass * effectiveLead) return null
         return g
     }
 
@@ -572,9 +587,11 @@ object AnimalTaxonomy {
         "horse", "pony" -> Group.HORSE
         "zebra" -> Group.ZEBRA
         "elephant" -> Group.ELEPHANT
-        "pig", "hog", "swine", "boar", "wild boar", "warthog", "piglet" -> Group.PIG
+        "pig", "hog", "swine", "boar", "wild boar", "warthog", "piglet",
+        "sow", "suidae", "peccary", "miniature pig", "pot-bellied pig", "feral pig" -> Group.PIG
         "cow", "cattle", "bull", "ox", "sheep", "lamb", "goat", "deer", "antelope", "bison",
-        "buffalo", "camel", "llama", "alpaca", "hippo", "hippopotamus" -> Group.HOOFED
+        "buffalo", "camel", "llama", "alpaca", "hippo", "hippopotamus",
+        "donkey", "mule", "bovine", "dairy cow", "calf" -> Group.HOOFED
         "fish", "shark", "goldfish", "stingray" -> Group.FISH
         "whale", "dolphin", "seal", "sea lion" -> Group.MARINE_MAMMAL
         "crab", "lobster", "jellyfish", "starfish", "snail", "coral", "octopus" -> Group.SEA_LIFE
@@ -589,6 +606,8 @@ object AnimalTaxonomy {
         "turtle", "tortoise", "reptile", "lizard", "iguana", "gecko", "chameleon", "crocodile", "alligator", "snake" -> Group.REPTILE
         else -> null
     }
+
+    private val STATUE_OR_TOY_INDICES = intArrayOf(458, 562, 708, 719, 850, 863, 865)
 
     /** Generic ML Kit animal labels that need *some* animal evidence from ImageNet. */
     val GENERIC_ANIMAL_LABELS: Set<String> = setOf("pet", "animal", "wildlife", "mammal", "zoo", "vertebrate")

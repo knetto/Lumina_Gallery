@@ -280,7 +280,25 @@ object FaceClusteringEngine {
         val scenePrintedDepictionProb: Float = 0f,
         val expectsOpticalBokeh: Boolean = false,
         val isLowLightOrSlowShutter: Boolean = false,
-        val isHardwarePortraitMode: Boolean = false
+        val isHardwarePortraitMode: Boolean = false,
+        val bodyOrientationToGroup: Float = 0f,
+        val localBokehRatio: Float = 1f,
+        val meshEyeAspectRatio: Float = -1f,
+        val meshMouthApertureRatio: Float = -1f,
+        val effectiveFocal35mm: Float = -1f,
+        val subjectDistanceRange: Int = -1,
+        val flashFired: Boolean = false,
+        val cameraGazePitchDeg: Float = Float.NaN,
+        val sharedAttentionScore: Float = 0f,
+        val soloDownwardDisengaged: Boolean = false,
+        val physicalContactDegree: Int = 0,
+        val inDominantContactComponent: Boolean = false,
+        val depthDisjointOccluderOverlap: Boolean = false,
+        val touchingKnownAnchor: Boolean = false,
+        val lightingLumaDelta: Float = 0f,
+        val lightingColorTempDelta: Float = 0f,
+        val leftRightShadeAsym: Float = 0f,
+        val isBacklitScreenCue: Boolean = false
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1304,12 +1322,15 @@ object FaceClusteringEngine {
         isConfirmedLargeGroup: Boolean = false,
         isCorroborated: Boolean = false,
         yoloPersonScore: Float = -1f,
-        isConfirmedLargePosedGroupPeer: Boolean = false
+        isConfirmedLargePosedGroupPeer: Boolean = false,
+        isBorderClippedFace: Boolean = false
     ): Boolean {
         val sc = scrfdConfidence ?: return false
-        if (sc < 0.56f || imageWidthPx <= 0f) return false
+        if (sc < 0.54f || imageWidthPx <= 0f) return false
         val relWidth = faceWidthPx / imageWidthPx
         val maxDim = max(faceWidthPx, faceHeightPx)
+        val borderClippedProfile = isBorderClippedFace &&
+            sc >= 0.54f && faceHeightPx >= 40f && relWidth >= 0.045f
         val standardProfile = sc >= 0.60f && maxDim >= 48f && faceWidthPx >= 40f && faceHeightPx >= 44f &&
             (relWidth >= 0.060f || (isCorroborated && relWidth >= 0.048f))
         val strongGroupProfile = sc >= 0.65f && maxDim >= 36f && faceWidthPx >= 28f && faceHeightPx >= 32f && relWidth >= 0.040f
@@ -1323,7 +1344,7 @@ object FaceClusteringEngine {
             faceWidthPx >= 20f &&
             faceHeightPx >= 24f &&
             relWidth >= 0.012f
-        return standardProfile || strongGroupProfile || hiResCrispProfile ||
+        return borderClippedProfile || standardProfile || strongGroupProfile || hiResCrispProfile ||
             crispCompactGroupProfile || confirmedLargePosedGroupPeerProfile
     }
 
@@ -1436,7 +1457,8 @@ object FaceClusteringEngine {
         val allowEdgeCroppedSingleEye = allowPartialForegroundLandmarks &&
             touchesHorizontalBorder &&
             ((isGiantCloseup && (hasClassification || w >= 180f)) ||
-                (relWidth >= 0.15f && w >= 120f && hasClassification))
+                (relWidth >= 0.15f && w >= 120f && hasClassification) ||
+                ((isGroupPhoto || isLargeForeground) && h >= 64f && (imageHeightPx <= 0f || h >= imageHeightPx * 0.10f)))
         if (presentEyeCount < 2 && !(allowEdgeCroppedSingleEye && presentEyeCount == 1 && nose != null && mouth != null)) {
             return false
         }
@@ -1454,8 +1476,9 @@ object FaceClusteringEngine {
         val clippedRight = allowClippedBorder && imageWidthPx > 0f && bboxRight >= imageWidthPx * 0.98f
         val clippedTop = allowClippedBorder && imageHeightPx > 0f && bboxTop <= imageHeightPx * 0.02f
         val clippedBottom = allowClippedBorder && imageHeightPx > 0f && bboxBottom >= imageHeightPx * 0.98f
-        val marginLeft = w * if (clippedLeft) 0.62f else 0.14f
-        val marginRight = w * if (clippedRight) 0.62f else 0.14f
+        val effectiveFullW = if (touchesHorizontalBorder) max(w, h * 0.72f) else w
+        val marginLeft = if (clippedLeft) effectiveFullW * 0.48f else w * 0.14f
+        val marginRight = if (clippedRight) effectiveFullW * 0.48f else w * 0.14f
         val marginTop = h * if (clippedTop) (if (isSidewaysBox) 0.62f else 0.30f) else 0.14f
         val marginBottom = h * if (clippedBottom) (if (isSidewaysBox) 0.62f else 0.30f) else 0.14f
         fun inBox(p: Point2D): Boolean =
@@ -2552,8 +2575,16 @@ object FaceClusteringEngine {
         hasClassification: Boolean = true,
         isMessengerMedia: Boolean = false,
         isFullBodyPrimarySubject: Boolean = false,
-        aiSubjectSaliency: Float = -1f
+        aiSubjectSaliency: Float = -1f,
+        isBorderClippedForeground: Boolean = false
     ): Boolean {
+        if (isBorderClippedForeground &&
+            rawFeatureNorm.isFinite() && rawFeatureNorm >= 14.2f &&
+            (scrfdConfidence ?: 0f) >= 0.54f &&
+            faceHeightPx >= 64f
+        ) {
+            return false
+        }
         val minSidePx = min(faceWidthPx, faceHeightPx)
         val relWidth = if (imageWidthPx > 0f) faceWidthPx / imageWidthPx else 0f
 
@@ -4028,9 +4059,9 @@ object FaceClusteringEngine {
                 faces.size >= 4 && coherentForegroundMembers >= 4 &&
                 coherentForegroundMembers.toFloat() / faces.size.toFloat() >= 0.50f) ||
             run {
-                // Close 4-face foreground group selfie resilience (e.g. border-clipped friend + sunglasses):
-                // compare vertical face heights so clipped width doesn't break the 4-face COHERENT_GROUP check!
-                if (crowdBlocksWeakGroup || faces.size != 4) return@run false
+                // Close 2..6-face foreground group selfie resilience (e.g. border-clipped friend + sunglasses):
+                // compare vertical face heights so clipped width doesn't break the COHERENT_GROUP check!
+                if (crowdBlocksWeakGroup || faces.size !in 2..6) return@run false
                 val fgFaces = faces.filter { f ->
                     f.inForegroundDepthPlane &&
                         (f.aiDepthScore < 0f || f.aiDepthScore >= 0.45f || f.aiSubjectSaliency >= 0.48f) &&
@@ -4398,12 +4429,11 @@ object FaceClusteringEngine {
                 f.aiDepthScore in 0f..0.48f &&
                 (sceneForegroundDepth - f.aiDepthScore) >= 0.26f
             val isLargeBorderClippedForegroundCompanion =
-                (f.box.left <= 0.015f || f.box.right >= 0.985f) &&
-                    relH >= 0.15f &&
-                    f.yoloPersonScore >= 0.85f &&
-                    f.matchedPersonHeight >= 0.38f &&
-                    f.absEulerY <= 24f &&
-                    (f.sharpnessScore <= 0f || f.sharpnessScore >= 18f)
+                (f.box.left <= 0.025f || f.box.right >= 0.975f) &&
+                    relH >= 0.10f &&
+                    ((f.rawFeatureNorm >= 15.0f || f.aiSubjectSaliency >= 0.45f) && faces.size in 2..8 ||
+                        (relH >= 0.15f && f.yoloPersonScore >= 0.85f && f.matchedPersonHeight >= 0.38f &&
+                            f.absEulerY <= 24f && (f.sharpnessScore <= 0f || f.sharpnessScore >= 18f)))
             val nonFaceDeepCorroboratedBystander = isNonFaceMainSubjectScene &&
                 !isLargeBorderClippedForegroundCompanion &&
                 !f.inCameraSubjectArea &&
@@ -4899,7 +4929,9 @@ object FaceClusteringEngine {
             //     true foreground subjects, even when a distant bystander sits in crisp focus or bright light!
             //     Matched named friends STILL attach immediately; unmatched readable background faces are
             //     silently remembered in `background_face_memory` until they get a name!
-            val aiBackgroundCrowd = !depthConfirmedForeground && !isSamePlaneForegroundPeer && !isFullBodyForeground &&
+            val aiBackgroundCrowd = !isLargeBorderClippedForegroundCompanion &&
+                !f.inDominantContactComponent &&
+                !depthConfirmedForeground && !isSamePlaneForegroundPeer && !isFullBodyForeground &&
                 maxPhotoSaliency >= 0.58f &&
                 f.aiSubjectSaliency in 0f..0.24f && (
                     (relW < 0.095f && relW < maxRelWidth * 0.78f) ||
@@ -5000,7 +5032,8 @@ object FaceClusteringEngine {
                 relW < maxRelWidth * 0.44f &&
                 relW < 0.062f &&
                 !aiConfirmedForegroundSubject
-            val corroboratedDwarfedBackground = !aiConfirmedForegroundSubject &&
+            val corroboratedDwarfedBackground = !isLargeBorderClippedForegroundCompanion &&
+                !aiConfirmedForegroundSubject &&
                 maxRelWidth >= 0.085f &&
                 relW < maxRelWidth * 0.62f &&
                 relW < 0.064f && (
@@ -5028,6 +5061,7 @@ object FaceClusteringEngine {
                 )
             val bokehBlurredBackground = !aiConfirmedForegroundSubject &&
                 !sharpPosedBackRowProtection &&
+                !f.isLowLightOrSlowShutter &&
                 maxForegroundSharpness >= 16f &&
                 relW < maxRelWidth * 0.65f &&
                 relW < 0.085f &&
@@ -5078,6 +5112,12 @@ object FaceClusteringEngine {
                     )
             }
 
+            val peripheralDisengagedBystander = !aiConfirmedForegroundSubject &&
+                !f.inDominantContactComponent &&
+                !f.isFrontCameraSelfie &&
+                (f.soloDownwardDisengaged ||
+                    (f.isBacklitScreenCue && relW < 0.14f) ||
+                    (f.depthDisjointOccluderOverlap && f.aiSubjectSaliency in 0f..0.22f && relW < 0.090f))
             val aiOrCrowdPasserby = aiBackgroundCrowd ||
                 aiDepthBackgroundBystander ||
                 aiBackgroundWithNonFaceSubject ||
@@ -5085,7 +5125,8 @@ object FaceClusteringEngine {
                 smallLowSaliencyCrowd ||
                 wideDenseCrowdNoSubject ||
                 pureCrowdZeroSubject ||
-                edgeTurnedSilhouette ||
+                peripheralDisengagedBystander ||
+                (!isLargeBorderClippedForegroundCompanion && edgeTurnedSilhouette) ||
                 dwarfedByForeground
             val tier = if (distantBystander || (!smallChildInGroup && !isPosedGroupMember && aiOrCrowdPasserby) ||
                 (!protectedPrivateHomeMember && !isUniformSoleSubjectProfileRow && (bokehBlurredBackground || largeMotionBlurredPasserby || tinyStrayInNonGroup))
@@ -5719,13 +5760,13 @@ object FaceClusteringEngine {
         val fullW = unpaddedRight - unpaddedLeft
         if (fullW < 40f || imageWidth <= 0f) return null
         return if (isLeftBorder) {
-            if (unpaddedLeft >= 0f || unpaddedRight < 28f) return null
-            if (unpaddedRight < fullW * 0.42f) return null
+            if (unpaddedLeft > 4f || unpaddedRight < 28f) return null
+            if (unpaddedRight < fullW * 0.34f) return null
             0f to min(imageWidth, unpaddedRight)
         } else {
-            if (unpaddedRight <= imageWidth || unpaddedLeft > imageWidth - 28f) return null
+            if (unpaddedRight < imageWidth - 4f || unpaddedLeft > imageWidth - 28f) return null
             val visibleW = imageWidth - unpaddedLeft
-            if (visibleW < fullW * 0.42f) return null
+            if (visibleW < fullW * 0.34f) return null
             max(0f, unpaddedLeft) to imageWidth
         }
     }
@@ -7059,6 +7100,78 @@ object FaceClusteringEngine {
             meanSpeedNormPerSec = meanSpeed,
             directionConsistency = consistency
         )
+    }
+
+    /**
+     * Pan-compensated Motion Photo temporal parallax classifier:
+     * estimates global camera pan median `(dx, dy)` across matched faces in `t ± 550ms` frames,
+     * then classifies each face's residual velocity:
+     *   - `+1`: steady posing subject moving with the camera
+     *   - `-1`: walking passerby drifting strongly relative to the group
+     *   - `0`: ambiguous / unmatched
+     */
+    fun classifyMotionPhotoParallax(
+        baseFaceBoxes: List<PersonMemoryEngine.FaceBox>,
+        altFrameFaceBoxesList: List<List<PersonMemoryEngine.FaceBox>>
+    ): IntArray {
+        val n = baseFaceBoxes.size
+        val out = IntArray(n)
+        if (n == 0 || altFrameFaceBoxesList.isEmpty()) return out
+        val residuals = FloatArray(n)
+        val counts = IntArray(n)
+        for (altBoxes in altFrameFaceBoxesList) {
+            if (altBoxes.isEmpty()) continue
+            val dxs = ArrayList<Float>(n)
+            val dys = ArrayList<Float>(n)
+            val matches = arrayOfNulls<Pair<Float, Float>>(n)
+            for (i in 0 until n) {
+                val base = baseFaceBoxes[i]
+                var bestDist = 0.14f
+                var bestDx = 0f
+                var bestDy = 0f
+                var found = false
+                for (alt in altBoxes) {
+                    val scaleR = alt.width / base.width.coerceAtLeast(1e-4f)
+                    if (scaleR !in 0.60f..1.65f) continue
+                    val dx = alt.centerX - base.centerX
+                    val dy = alt.centerY - base.centerY
+                    val d = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestDx = dx
+                        bestDy = dy
+                        found = true
+                    }
+                }
+                if (found) {
+                    matches[i] = bestDx to bestDy
+                    dxs.add(bestDx)
+                    dys.add(bestDy)
+                }
+            }
+            if (dxs.size < 2) continue
+            dxs.sort()
+            dys.sort()
+            val medDx = dxs[dxs.size / 2]
+            val medDy = dys[dys.size / 2]
+            for (i in 0 until n) {
+                val m = matches[i] ?: continue
+                val res = hypot((m.first - medDx).toDouble(), (m.second - medDy).toDouble()).toFloat()
+                residuals[i] += res
+                counts[i]++
+            }
+        }
+        for (i in 0 until n) {
+            if (counts[i] == 0) continue
+            val meanRes = residuals[i] / counts[i].toFloat()
+            val w = baseFaceBoxes[i].width
+            out[i] = when {
+                w < 0.14f && meanRes >= 0.032f -> -1
+                meanRes <= 0.012f -> 1
+                else -> 0
+            }
+        }
+        return out
     }
 
     fun updateRunningCentroid(
@@ -17410,13 +17523,26 @@ object FaceClusteringEngine {
             "thumbnails" in pathSegments
         if (isRejectedMediaSource) return false
         val isSnapchatPhotoCapture = nameLower.contains("snapchat")
-        val maxScreenshotScore = if (isSnapchatPhotoCapture) 0.106f else 0.095f
-        if (screenshotSceneScore !in 0.0001f..maxScreenshotScore) return false
+        val hasMultipleLivingFacesHint = wholePhotoMlLabels.count { (lbl, c) ->
+            c >= 0.55f && lbl.trim().lowercase() in setOf("selfie", "smile", "crowd", "team", "community", "vacation", "fun")
+        } >= 1
+        val maxScreenshotScore = when {
+            isSnapchatPhotoCapture -> 0.135f
+            hasMultipleLivingFacesHint -> 0.125f
+            else -> 0.110f
+        }
+        // Negative/zero SigLIP screenshot cosine means the photo does NOT look like a screenshot at all!
+        if (screenshotSceneScore.isFinite() && screenshotSceneScore > maxScreenshotScore) return false
         val hasUiDocOrArtworkLabel = wholePhotoMlLabels.any { (label, confidence) ->
             val lo = label.trim().lowercase()
-            // Snapchat photo captures often include a single-line caption or "Reply to..." bar
-            // at the bottom over a full real camera photo; still reject all UI/doc/cartoon labels!
-            if (isSnapchatPhotoCapture && (lo == "text" || lo == "font")) return@any false
+            // Snapchat/messenger photo captures often include a single-line caption, "Reply to..." bar,
+            // or OS "Screenshot" tag over a full real camera photo; still reject all UI/doc/cartoon labels!
+            if ((isSnapchatPhotoCapture || hasMultipleLivingFacesHint) &&
+                (lo == "text" || lo == "font" || lo == "screenshot")
+            ) return@any false
+            if (lo == "poster" && isSnapchatPhotoCapture && hasMultipleLivingFacesHint &&
+                !isPrintedPortraitLayout && !hasPosterCue
+            ) return@any false
             confidence >= 0.60f && lo in NON_PHOTO_SCREENSHOT_ML_LABELS
         }
         return !hasUiDocOrArtworkLabel
@@ -18359,15 +18485,17 @@ object FaceClusteringEngine {
         }
         if (c.photoActiveFaceCount < 3) return false
         val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
+        val relH = (c.bboxBottom - c.bboxTop).coerceAtLeast(0f)
         val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
-        val isSmallBorderSliver = borderClipped &&
-            relW < 0.085f &&
+        val isTallBorderCompanion = borderClipped && relH >= 0.10f && c.qualityScore >= 0.44f
+        val isSmallBorderSliver = borderClipped && !isTallBorderCompanion &&
+            relW < 0.065f && relH < 0.095f &&
             (c.photoMaxFaceRelWidth <= 0f || relW < c.photoMaxFaceRelWidth * 0.65f || c.qualityScore < 0.50f)
         if (isSmallBorderSliver) return false
         if (c.photoActiveFaceCount == 3) {
-            if (c.isCrowdOrStageOrVenueScene || c.isDegradedNoDrift || borderClipped) return false
-            if (c.qualityScore < 0.55f || relW < 0.028f) return false
-            if (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.40f) return false
+            if (c.isCrowdOrStageOrVenueScene || (c.isDegradedNoDrift && !isTallBorderCompanion)) return false
+            if (c.qualityScore < (if (isTallBorderCompanion) 0.44f else 0.55f) || relW < 0.028f) return false
+            if (c.photoMaxFaceRelWidth > 0f && max(relW, relH * 0.72f) < c.photoMaxFaceRelWidth * 0.40f) return false
             return true
         }
         if (c.isCrowdOrStageOrVenueScene) {
@@ -18427,9 +18555,12 @@ object FaceClusteringEngine {
                 !c.isVlmRescuedSubject &&
                 !c.ageBand.isYouth
             val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
+            val relH = (c.bboxBottom - c.bboxTop).coerceAtLeast(0f)
             val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
-            val isSmallBorderSliver = borderClipped && (
-                relW < 0.095f || c.qualityScore < 0.60f ||
+            val isTallBorderCompanion = borderClipped && relH >= 0.10f && c.qualityScore >= 0.48f
+            val isSmallBorderSliver = borderClipped && !isTallBorderCompanion &&
+                relW < 0.065f && relH < 0.095f && (
+                c.qualityScore < 0.60f ||
                     (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.60f)
                 )
             val isCrispForegroundGroupPeer = !c.isDegradedNoDrift &&

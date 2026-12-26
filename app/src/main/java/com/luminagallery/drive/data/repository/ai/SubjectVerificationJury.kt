@@ -124,7 +124,8 @@ internal object SubjectVerificationJury {
         val wideTopDomesticConcept: PetConcept? = null,
         val domesticConceptProbs: Map<PetConcept, Float> = emptyMap(),
         val rawTightMaxWildProb: Float = 0f,
-        val rawTightToyProb: Float = 0f
+        val rawTightToyProb: Float = 0f,
+        val rawTightSumWildProb: Float = 0f
     ) {
         fun probOf(concept: PetConcept): Float? = domesticConceptProbs[concept]
 
@@ -138,6 +139,7 @@ internal object SubjectVerificationJury {
             get() = reject &&
                 (reason == "clear-PERSON" || reason == "clear-NO_ANIMAL" || reason == "low-domestic") &&
                 rawTightMaxWildProb < 0.12f &&
+                rawTightSumWildProb < 0.15f &&
                 rawTightToyProb < 0.12f
 
         /**
@@ -151,6 +153,7 @@ internal object SubjectVerificationJury {
             get() = reject &&
                 (reason == "clear-PERSON" || reason == "clear-NO_ANIMAL" || reason == "low-domestic") &&
                 rawTightMaxWildProb < 0.12f &&
+                rawTightSumWildProb < 0.15f &&
                 rawTightToyProb < 0.22f
     }
 
@@ -890,29 +893,39 @@ internal object SubjectVerificationJury {
         val wildBirdVeto = (claimed == PetConcept.PET_BIRD || topDom == PetConcept.PET_BIRD) &&
             (tightWildBirdBeatsPet || wideWildBirdBeatsPet || fusedWildBirdThreat)
         val pigBoarP = p[PetConcept.PIG_BOAR.ordinal]
+        val farmP = p[PetConcept.FARM_ANIMAL.ordinal]
+        val pigAndFarmP = pigBoarP + farmP
         val tightPigWin = pTight != null &&
-            pTight[PetConcept.PIG_BOAR.ordinal] >= 0.38f &&
-            pTight[PetConcept.PIG_BOAR.ordinal] >= pTight[claimed.ordinal] * 1.25f
-        val widePigWin = pWide != null &&
-            pWide[PetConcept.PIG_BOAR.ordinal] >= 0.42f &&
-            pWide[PetConcept.PIG_BOAR.ordinal] >= pWide[claimed.ordinal] * 1.25f
-        val pigBoarVeto = (pigBoarP >= 0.25f && pigBoarP >= claimedP * 0.90f) || tightPigWin || widePigWin
-        // Combined non-pet animal mass veto: catches farm/zoo/wild animals (sheep, goats, deer,
-        // boars, ducks, bears, alpacas) whose probability splits across two non-pet animal concepts
-        // (e.g. FARM_ANIMAL 0.22 + PIG_BOAR 0.18 = 0.40) without any single concept hitting 0.30.
+            pTight[PetConcept.PIG_BOAR.ordinal] >= 0.30f &&
+            pTight[PetConcept.PIG_BOAR.ordinal] >= pTight[claimed.ordinal] * 0.90f
+        val widePigWin = pWide != null && (
+            (pWide[PetConcept.PIG_BOAR.ordinal] >= 0.32f &&
+                pWide[PetConcept.PIG_BOAR.ordinal] >= pWide[claimed.ordinal] * 0.95f) ||
+                ((pWide[PetConcept.PIG_BOAR.ordinal] + pWide[PetConcept.FARM_ANIMAL.ordinal]) >= 0.38f &&
+                    (pWide[PetConcept.PIG_BOAR.ordinal] + pWide[PetConcept.FARM_ANIMAL.ordinal]) >= pWide[claimed.ordinal] * 1.10f)
+            )
+        val pigBoarVeto = (pigBoarP >= 0.20f && pigBoarP >= claimedP * 0.55f) ||
+            (pigAndFarmP >= 0.28f && pigAndFarmP >= claimedP * 0.80f) ||
+            tightPigWin ||
+            widePigWin
+        // Combined non-pet animal + statue/toy threat mass veto: catches farm/zoo/wild animals
+        // (sheep, goats, deer, boars, ducks, bears, alpacas) AND pig/animal statues splitting mass
+        // across PIG_BOAR + TOY_OR_STATUE or PIG_BOAR + FARM_ANIMAL without one hitting 0.30.
         val nonPetAnimalProb = p[PetConcept.WILD_BIRD.ordinal] +
             p[PetConcept.PIG_BOAR.ordinal] +
             p[PetConcept.BEAR_WILD.ordinal] +
             p[PetConcept.MONKEY.ordinal] +
             p[PetConcept.FARM_ANIMAL.ordinal] +
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        val combinedNonPetThreatProb = nonPetAnimalProb + p[PetConcept.TOY_OR_STATUE.ordinal]
         val primateAndWildZooProb = p[PetConcept.MONKEY.ordinal] + p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         val widePrimateAndWildZoo = pWide?.let {
             it[PetConcept.MONKEY.ordinal] + it[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         } ?: 0f
         val primateZooSplitVeto = (primateAndWildZooProb >= 0.26f && primateAndWildZooProb >= claimedP * 0.85f) ||
             (pWide != null && widePrimateAndWildZoo >= 0.34f && widePrimateAndWildZoo >= pWide[claimed.ordinal] * 1.10f)
-        val combinedWildAnimalVeto = nonPetAnimalProb >= 0.36f && nonPetAnimalProb >= domestic * 0.85f
+        val combinedWildAnimalVeto = (nonPetAnimalProb >= 0.36f && nonPetAnimalProb >= domestic * 0.85f) ||
+            (combinedNonPetThreatProb >= 0.36f && combinedNonPetThreatProb >= domestic * 0.85f)
         val lowDomestic = domestic < minDomestic
         val flatUnsure = isDepthFlatPlane && domestic < 0.72f
         var reject = clearNonPet || primateOrWild || wildBirdVeto || pigBoarVeto || primateZooSplitVeto || combinedWildAnimalVeto || lowDomestic || flatUnsure
@@ -1034,6 +1047,15 @@ internal object SubjectVerificationJury {
                 pr[PetConcept.WILD_ZOO_ANIMAL.ordinal]
             )
         } ?: 0f
+        fun sumNonToyWildIn(probs: FloatArray?): Float = probs?.let { pr ->
+            pr[PetConcept.WILD_BIRD.ordinal] +
+                pr[PetConcept.PIG_BOAR.ordinal] +
+                pr[PetConcept.BEAR_WILD.ordinal] +
+                pr[PetConcept.MONKEY.ordinal] +
+                pr[PetConcept.FARM_ANIMAL.ordinal] +
+                pr[PetConcept.WILD_ZOO_ANIMAL.ordinal]
+        } ?: 0f
+        val rawTightSumWildProb = max(sumNonToyWildIn(pTight), sumNonToyWildIn(pWide) * 0.85f)
         val rawTightToyProb = max(
             pTight?.get(PetConcept.TOY_OR_STATUE.ordinal) ?: 0f,
             (pWide?.get(PetConcept.TOY_OR_STATUE.ordinal) ?: 0f) * 0.85f
@@ -1059,7 +1081,8 @@ internal object SubjectVerificationJury {
             wideTopDomesticConcept = wideTopDom,
             domesticConceptProbs = domProbMap,
             rawTightMaxWildProb = rawTightMaxWildProb,
-            rawTightToyProb = rawTightToyProb
+            rawTightToyProb = rawTightToyProb,
+            rawTightSumWildProb = rawTightSumWildProb
         )
     }
 
@@ -1152,7 +1175,11 @@ internal object SubjectVerificationJury {
             p[PetConcept.MONKEY.ordinal] +
             p[PetConcept.FARM_ANIMAL.ordinal] +
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
-        val combinedWildAnimalVeto = nonPetAnimalProb >= 0.36f && nonPetAnimalProb >= domestic * 0.85f
+        val maskedToyProb = p[PetConcept.TOY_OR_STATUE.ordinal]
+        val rawToyClean = rawVerdict.rawTightToyProb < 0.05f && rawVerdict.rawTightMaxWildProb < 0.06f
+        val pigBoarVeto = p[PetConcept.PIG_BOAR.ordinal] >= 0.18f && p[PetConcept.PIG_BOAR.ordinal] >= claimedP * 0.55f
+        val combinedThreat = if (!rawToyClean) nonPetAnimalProb + maskedToyProb else nonPetAnimalProb
+        val combinedWildAnimalVeto = combinedThreat >= 0.36f && combinedThreat >= domestic * 0.85f
         val lowDomestic = domestic < PET_MIN_DOMESTIC_PROB
         val minCosine = if (temperature >= 80f) PET_DUAL_CLUTTER_DOG_CAT_MIN_SIGLIP_COSINE else 0.18f
         val maxNonToyWild = maxOf(
@@ -1163,17 +1190,16 @@ internal object SubjectVerificationJury {
             p[PetConcept.FARM_ANIMAL.ordinal],
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         )
-        val rawToyClean = rawVerdict.rawTightToyProb < 0.05f && rawVerdict.rawTightMaxWildProb < 0.06f
-        val maskedToyProb = p[PetConcept.TOY_OR_STATUE.ordinal]
         val directToyVeto = maskedToyProb >= (if (rawToyClean) 0.30f else 0.15f)
         val directWildVeto = maxNonToyWild >= 0.18f
         val directSpeciesMismatch = topDom != claimed && claimedP < topDomP * 0.70f
 
-        var reject = clearNonPet || primateOrWild || combinedWildAnimalVeto || lowDomestic ||
+        var reject = clearNonPet || primateOrWild || pigBoarVeto || combinedWildAnimalVeto || lowDomestic ||
             claimedRaw < minCosine || directToyVeto || directWildVeto || directSpeciesMismatch
         var reason = when {
             clearNonPet -> "masked-clear-${top?.name}"
             primateOrWild -> "masked-wild-${top.name}"
+            pigBoarVeto -> "masked-wild-PIG_BOAR"
             combinedWildAnimalVeto -> "masked-comb-wild"
             directToyVeto -> "masked-wild-TOY_OR_STATUE"
             directWildVeto -> "masked-wild-NON_PET_ANIMAL"
@@ -1620,15 +1646,20 @@ internal object SubjectVerificationJury {
     }
 
     private val NON_PET_WILD_REJECTION_PREFIXES = listOf(
-        "wild-PIG_BOAR", "clear-PIG_BOAR",
-        "wild-WILD_BIRD", "clear-WILD_BIRD",
-        "wild-BEAR_WILD", "clear-BEAR_WILD",
-        "wild-FARM_ANIMAL", "clear-FARM_ANIMAL",
-        "wild-WILD_ZOO_ANIMAL", "clear-WILD_ZOO_ANIMAL",
-        "wild-MONKEY", "clear-MONKEY",
-        "wild-TOY_OR_STATUE", "clear-TOY_OR_STATUE",
+        "wild-PIG_BOAR", "clear-PIG_BOAR", "masked-clear-PIG_BOAR",
+        "wild-WILD_BIRD", "clear-WILD_BIRD", "masked-clear-WILD_BIRD",
+        "wild-BEAR_WILD", "clear-BEAR_WILD", "masked-clear-BEAR_WILD",
+        "wild-FARM_ANIMAL", "clear-FARM_ANIMAL", "masked-clear-FARM_ANIMAL",
+        "wild-WILD_ZOO_ANIMAL", "clear-WILD_ZOO_ANIMAL", "masked-clear-WILD_ZOO_ANIMAL",
+        "wild-MONKEY", "clear-MONKEY", "masked-clear-MONKEY",
+        "wild-TOY_OR_STATUE", "clear-TOY_OR_STATUE", "masked-clear-TOY_OR_STATUE",
         "wild-NON_PET_ANIMAL",
-        "wild-rival-"
+        "wild-rival-",
+        "masked-wild-",
+        "masked-comb-wild",
+        "printed-or-screen",
+        "tagger-statue-or-toy",
+        "flat-depiction"
     )
 
     // ---------------------------------------------------------------------------------------------

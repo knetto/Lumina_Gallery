@@ -646,11 +646,27 @@ fun ExifMetadataBottomSheet(
             if (!item.isRaw) {
             val photoPersons = remember(detectedFaces, allPersons) {
                 val byId = allPersons.associateBy { it.personId }
-                detectedFaces.mapNotNull { face ->
+                val linked = detectedFaces.mapNotNull { face ->
                     val pid = face.personId ?: return@mapNotNull null
                     val person = byId[pid] ?: return@mapNotNull null
                     if (person.isHidden) null else Triple(person, face.faceId, face.cropPath ?: person.coverCropPath)
                 }.distinctBy { it.first.personId }
+                val unlinked = detectedFaces.filter { it.personId == null && !it.isExcludedByUser }
+                    .map { face ->
+                        val placeholder = PersonClusterEntity(
+                            personId = "",
+                            name = "Unnamed",
+                            isHidden = false,
+                            isFavorite = false,
+                            coverCropPath = face.cropPath,
+                            coverPhotoId = face.itemId,
+                            centroidBlob = ByteArray(0),
+                            sampleCount = 0,
+                            updatedAtEpochMs = 0L
+                        )
+                        Triple(placeholder, face.faceId, face.cropPath)
+                    }
+                linked + unlinked
             }
             val aiSceneTags = remember(smartIndex?.semanticEmbeddingBlob) {
                 container.smartRecognitionManager.classifyPhotoScenes(
@@ -744,7 +760,7 @@ fun ExifMetadataBottomSheet(
 
                     if (photoPersons.isNotEmpty()) {
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            items(photoPersons, key = { it.first.personId }) { (person, faceId, crop) ->
+                            items(photoPersons, key = { it.second.ifEmpty { it.first.personId } }) { (person, faceId, crop) ->
                                 val fallbackLabel = if (person.isPet) {
                                     PetRecognitionEngine.PetSpecies.labelForEntityKind(person.entityKind)
                                 } else {
@@ -1185,7 +1201,7 @@ fun ExifMetadataBottomSheet(
             title = { Text(displayTitle, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (onOpenPerson != null) {
+                    if (personId.isNotEmpty() && onOpenPerson != null) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1202,21 +1218,23 @@ fun ExifMetadataBottomSheet(
                             Text("View all photos", style = MaterialTheme.typography.bodyLarge)
                         }
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                actionTargetFace = null
-                                quickRenamePersonId = personId
-                                quickRenameInitial = currentName
-                            }
-                            .padding(horizontal = 8.dp, vertical = 10.dp)
-                    ) {
-                        Icon(Icons.Rounded.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface)
-                        Text(if (currentName.isNotBlank()) "Rename" else "Add name", style = MaterialTheme.typography.bodyLarge)
+                    if (personId.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    actionTargetFace = null
+                                    quickRenamePersonId = personId
+                                    quickRenameInitial = currentName
+                                }
+                                .padding(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface)
+                            Text(if (currentName.isNotBlank()) "Rename" else "Add name", style = MaterialTheme.typography.bodyLarge)
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -1231,25 +1249,27 @@ fun ExifMetadataBottomSheet(
                             .padding(horizontal = 8.dp, vertical = 10.dp)
                     ) {
                         Icon(Icons.Rounded.SwapHoriz, contentDescription = null, tint = MaterialTheme.colorScheme.onSurface)
-                        Text("Move to another $kindWord…", style = MaterialTheme.typography.bodyLarge)
+                        Text(if (personId.isEmpty()) "Assign to a $kindWord…" else "Move to another $kindWord…", style = MaterialTheme.typography.bodyLarge)
                     }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable {
-                                actionTargetFace = null
-                                scope.launch {
-                                    container.smartRecognitionManager.removePhotosFromPerson(personId, listOf(item.id))
-                                    onCopiedMessage("Removed from $displayTitle")
+                    if (personId.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    actionTargetFace = null
+                                    scope.launch {
+                                        container.smartRecognitionManager.removePhotosFromPerson(personId, listOf(item.id))
+                                        onCopiedMessage("Removed from $displayTitle")
+                                    }
                                 }
-                            }
-                            .padding(horizontal = 8.dp, vertical = 10.dp)
-                    ) {
-                        Icon(Icons.Rounded.PersonRemove, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                        Text("Not this $kindWord", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
+                                .padding(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(Icons.Rounded.PersonRemove, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                            Text("Not this $kindWord", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.error)
+                        }
                     }
                 }
             },

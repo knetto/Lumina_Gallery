@@ -28,6 +28,11 @@ internal data class PhotoExifSignals(
     val isoSpeed: Int = -1,
     val exposureTimeSec: Float = -1f,
     val subjectDistanceMeters: Float = -1f,
+    val subjectDistanceRange: Int = -1,
+    val exposureProgram: Int = -1,
+    val meteringMode: Int = -1,
+    val whiteBalance: Int = -1,
+    val lightSource: Int = -1,
     val sceneCaptureType: Int = -1,
     val flashFired: Boolean = false,
     val digitalZoomRatio: Float = -1f,
@@ -38,6 +43,12 @@ internal data class PhotoExifSignals(
     val subjectAreaBox: PersonMemoryEngine.FaceBox? = null,
     val hardwareDepthMap: DepthSubjectEngine.DepthMap? = null
 ) {
+    /** Effective 35mm focal length accounting for digital zoom (> 1.0x). */
+    val effectiveFocal35mm: Float
+        get() = if (focalLength35mm > 0) {
+            focalLength35mm.toFloat() * (if (digitalZoomRatio > 1f) digitalZoomRatio else 1f)
+        } else -1f
+
     /** Wide-aperture or telephoto optical setup where real background blur is physically expected. */
     val expectsOpticalBokeh: Boolean
         get() = (fNumber in 0.7f..2.2f && focalLength35mm >= 45) ||
@@ -85,7 +96,7 @@ internal object PhotoExifSignalExtractor {
 
     private const val FAST_EXIF_HEADER_BYTES = 64 * 1024
     private const val MAX_XMP_SCAN_BYTES = 512 * 1024
-    private const val MAX_TAIL_SCAN_BYTES = 128 * 1024
+    private const val MAX_TAIL_SCAN_BYTES = 512 * 1024
     private const val MAX_GDEPTH_DECODE_DIM = 192
 
     private val fastHeaderBuf = ThreadLocal.withInitial { ByteArray(FAST_EXIF_HEADER_BYTES) }
@@ -104,9 +115,9 @@ internal object PhotoExifSignalExtractor {
             val signals = file.inputStream().use { input ->
                 extractFromStreamSinglePass(input, extractGDepth)
             }
-            if (signals.hardwareDepthMap == null && !signals.isHardwarePortraitMode && file.length() > MAX_XMP_SCAN_BYTES) {
-                val tailPortrait = detectPortraitMarkerInFileTail(file)
-                if (tailPortrait) signals.copy(isHardwarePortraitMode = true) else signals
+            if (signals.hardwareDepthMap == null && file.length() > MAX_XMP_SCAN_BYTES) {
+                val tailInfo = scanTailForDepthAndPortrait(file, signals)
+                tailInfo
             } else signals
         }.getOrNull() ?: PhotoExifSignals()
     }
@@ -115,6 +126,136 @@ internal object PhotoExifSignalExtractor {
      * Strictly bounded tail scan (`<= 128 KB`) detecting Android Dynamic Depth Format (DDF)
      * `Container:Directory` trailers or OEM Portrait markers without ever reading the whole file.
      */
+    /**
+     * Strictly bounded tail scan (`<= 512 KB`) detecting & decoding Android Dynamic Depth Format
+     * (DDF), Samsung SEFT `DepthMap_Data`, or Xiaomi `DepthMap` embedded grayscale JPEG/PNG trailers
+     * without ever reading the whole file.
+     */
+    private fun scanTailForDepthAndPortrait(file: File, base: PhotoExifSignals): PhotoExifSignals {
+        val len = file.length()
+        if (len < 32L) return base
+        val readSize = minOf(len, MAX_TAIL_SCAN_BYTES.toLong()).toInt()
+        val buf = ByteArray(readSize)
+        return runCatching {
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                raf.seek(len - readSize)
+                raf.readFully(buf)
+            }
+            val hasMarker = containsDynamicDepthOrPortraitMarker(buf, readSize)
+            val trailerDepth = if (hasMarker) {
+                extractTrailerDepthMapFromBytes(buf, readSize)
+            } else null
+            when {
+                trailerDepth != null -> base.copy(hardwareDepthMap = trailerDepth, isHardwarePortraitMode = true)
+                hasMarker && !base.isHardwarePortraitMode -> base.copy(isHardwarePortraitMode = true)
+                else -> base
+            }
+        }.getOrDefault(base)
+    }
+
+    /**
+     * Pure, unit-testable bounded byte-slice finder for embedded trailer depth maps
+     * (Android DDF secondary JPEG/PNG after marker, Samsung SEFT `DepthMap_Data`, Xiaomi `DepthMap`).
+     * Returns byte offset `(start, length)` of the embedded depth image, or `null` if absent.
+     */
+    internal fun findEmbeddedTrailerDepthImageRange(tail: ByteArray, length: Int): IntRange? {
+        val bounded = length.coerceIn(0, tail.size)
+        if (bounded < 64) return null
+        val markerPos = listOf(
+            indexOfAsciiBytes(tail, bounded, DDF_DEPTH_SEMANTIC_MARKER, 0),
+            indexOfAsciiBytes(tail, bounded, SAMSUNG_DEPTHMAP_DATA_MARKER, 0),
+            indexOfAsciiBytes(tail, bounded, DEPTHMAP_MARKER, 0),
+            indexOfAsciiBytes(tail, bounded, OEM_PORTRAIT_MARKER, 0)
+        ).filter { it >= 0 }.minOrNull() ?: return null
+
+        // Scan forward from the depth marker for an embedded JPEG (FF D8 FF) or PNG (89 50 4E 47) payload
+        var i = markerPos
+        while (i < bounded - 16) {
+            // Embedded JPEG SOI (FF D8 FF) .. EOI (FF D9)
+            if ((tail[i].toInt() and 0xFF) == 0xFF &&
+                (tail[i + 1].toInt() and 0xFF) == 0xD8 &&
+                (tail[i + 2].toInt() and 0xFF) == 0xFF
+            ) {
+                var j = i + 4
+                while (j < bounded - 1) {
+                    if ((tail[j].toInt() and 0xFF) == 0xFF && (tail[j + 1].toInt() and 0xFF) == 0xD9) {
+                        val end = j + 2
+                        if (end - i >= 64) return i until end
+                        break
+                    }
+                    j++
+                }
+            }
+            // Embedded PNG signature .. IEND (49 45 4E 44 AE 42 60 82)
+            if ((tail[i].toInt() and 0xFF) == 0x89 &&
+                tail[i + 1] == 0x50.toByte() &&
+                tail[i + 2] == 0x4E.toByte() &&
+                tail[i + 3] == 0x47.toByte()
+            ) {
+                val iendPos = indexOfAsciiBytes(tail, bounded, PNG_IEND_BYTES, i + 8)
+                if (iendPos > i && iendPos + 8 <= bounded) {
+                    val end = iendPos + 8
+                    if (end - i >= 64) return i until end
+                }
+            }
+            i++
+        }
+        return null
+    }
+
+    internal fun extractTrailerDepthMapFromBytes(
+        tail: ByteArray,
+        length: Int,
+        rotationDegrees: Int = 0,
+        isFlipped: Boolean = false
+    ): DepthSubjectEngine.DepthMap? {
+        val range = findEmbeddedTrailerDepthImageRange(tail, length) ?: return null
+        val subLen = range.last - range.first + 1
+        if (subLen < 64) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(tail, range.first, subLen, bounds)
+        if (bounds.outWidth < 16 || bounds.outHeight < 16) return null
+        var sample = 1
+        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= MAX_GDEPTH_DECODE_DIM) {
+            sample *= 2
+        }
+        val decoded = BitmapFactory.decodeByteArray(
+            tail,
+            range.first,
+            subLen,
+            BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+        ) ?: return null
+        val bmp = if (rotationDegrees != 0 || isFlipped) {
+            val m = Matrix().apply {
+                if (isFlipped) postScale(-1f, 1f)
+                if (rotationDegrees != 0) postRotate(rotationDegrees.toFloat())
+            }
+            val oriented = runCatching {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
+            }.getOrNull()
+            if (oriented != null && oriented !== decoded) {
+                decoded.recycle()
+                oriented
+            } else decoded
+        } else decoded
+        return try {
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            val depth = FloatArray(w * h) { idx ->
+                ((pixels[idx] shr 16) and 0xFF) / 255f
+            }
+            if (!DepthSubjectScorer.normalizeDepthMapInPlace(depth)) return null
+            DepthSubjectEngine.DepthMap(values = depth, width = w, height = h, isHardwareDepth = true)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
     internal fun detectPortraitMarkerInFileTail(file: File): Boolean {
         val len = file.length()
         if (len < 32L) return false
@@ -213,6 +354,11 @@ internal object PhotoExifSignalExtractor {
             .takeIf { it > 0.0 }?.toFloat() ?: -1f
         val subjectDist = exif.getAttributeDouble(ExifInterface.TAG_SUBJECT_DISTANCE, -1.0)
             .takeIf { it > 0.0 }?.toFloat() ?: -1f
+        val subjectDistRange = exif.getAttributeInt(ExifInterface.TAG_SUBJECT_DISTANCE_RANGE, -1)
+        val exposureProgram = exif.getAttributeInt(ExifInterface.TAG_EXPOSURE_PROGRAM, -1)
+        val meteringMode = exif.getAttributeInt(ExifInterface.TAG_METERING_MODE, -1)
+        val whiteBalance = exif.getAttributeInt(ExifInterface.TAG_WHITE_BALANCE, -1)
+        val lightSource = exif.getAttributeInt(ExifInterface.TAG_LIGHT_SOURCE, -1)
         val sceneCaptureType = exif.getAttributeInt(ExifInterface.TAG_SCENE_CAPTURE_TYPE, -1)
         val flashAttr = exif.getAttributeInt(ExifInterface.TAG_FLASH, 0)
         val flashFired = (flashAttr and 1) != 0
@@ -250,6 +396,11 @@ internal object PhotoExifSignalExtractor {
             isoSpeed = iso,
             exposureTimeSec = exposure,
             subjectDistanceMeters = subjectDist,
+            subjectDistanceRange = subjectDistRange,
+            exposureProgram = exposureProgram,
+            meteringMode = meteringMode,
+            whiteBalance = whiteBalance,
+            lightSource = lightSource,
             sceneCaptureType = sceneCaptureType,
             flashFired = flashFired,
             digitalZoomRatio = digitalZoom,
@@ -393,35 +544,40 @@ internal object PhotoExifSignalExtractor {
                 if (isLinearRange) 1f - lum else lum
             }
             if (!DepthSubjectScorer.normalizeDepthMapInPlace(depth)) return null
-            DepthSubjectEngine.DepthMap(values = depth, width = w, height = h)
+            DepthSubjectEngine.DepthMap(values = depth, width = w, height = h, isHardwareDepth = true)
         } finally {
             bmp.recycle()
         }
     }
 
-    private fun containsAsciiBytes(buf: ByteArray, len: Int, needle: ByteArray): Boolean {
-        if (needle.isEmpty() || len < needle.size) return false
+    private fun indexOfAsciiBytes(buf: ByteArray, len: Int, needle: ByteArray, startIdx: Int): Int {
+        if (needle.isEmpty() || len < needle.size || startIdx >= len) return -1
         val limit = len - needle.size
         val first = needle[0]
-        var i = 0
+        var i = startIdx.coerceAtLeast(0)
         while (i <= limit) {
             if (buf[i] == first) {
                 var j = 1
                 while (j < needle.size && buf[i + j] == needle[j]) j++
-                if (j == needle.size) return true
+                if (j == needle.size) return i
             }
             i++
         }
-        return false
+        return -1
     }
+
+    private fun containsAsciiBytes(buf: ByteArray, len: Int, needle: ByteArray): Boolean =
+        indexOfAsciiBytes(buf, len, needle, 0) >= 0
 
     private val XMP_NS_MARKER = "http://ns.adobe.com/xap/".toByteArray(Charsets.US_ASCII)
     private val GDEPTH_SHORT_MARKER = "GDepth".toByteArray(Charsets.US_ASCII)
     private val DEPTHMAP_MARKER = "DepthMap".toByteArray(Charsets.US_ASCII)
+    private val SAMSUNG_DEPTHMAP_DATA_MARKER = "DepthMap_Data".toByteArray(Charsets.US_ASCII)
     private val DDF_DEPTH_SEMANTIC_MARKER = "Semantic=\"Depth\"".toByteArray(Charsets.US_ASCII)
     private val OEM_PORTRAIT_MARKER = "PortraitDepth".toByteArray(Charsets.US_ASCII)
     private val SAMSUNG_LIVEFOCUS_MARKER = "LiveFocus".toByteArray(Charsets.US_ASCII)
     private val SAMSUNG_BOKEH_MARKER = "BokehCapture".toByteArray(Charsets.US_ASCII)
+    private val PNG_IEND_BYTES = byteArrayOf(0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())
     private val GDEPTH_MARKER = "GDepth:Data".toByteArray(Charsets.US_ASCII)
     private val GDEPTH_DATA_REGEX = Regex("""GDepth:Data\s*=\s*"([A-Za-z0-9+/=\s]+)""")
 }

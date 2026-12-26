@@ -586,36 +586,52 @@ class FaceEmbeddingEngine(private val context: Context) {
                         if (sy > maxSy) maxSy = sy
                     }
                     val pad = 16
-                    val x0 = floor(minSx).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
-                    val y0 = floor(minSy).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
-                    val x1 = ceil(maxSx).toInt().let { (it + pad).coerceAtMost(source.width) }
-                    val y1 = ceil(maxSy).toInt().let { (it + pad).coerceAtMost(source.height) }
+                    val crossesHorizBorder = minSx < 0f || maxSx > source.width.toFloat()
+                    val x0 = if (crossesHorizBorder) floor(minSx).toInt() - pad else floor(minSx).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val y0 = if (crossesHorizBorder) floor(minSy).toInt() - pad else floor(minSy).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val x1 = if (crossesHorizBorder) ceil(maxSx).toInt() + pad else ceil(maxSx).toInt().let { (it + pad).coerceAtMost(source.width) }
+                    val y1 = if (crossesHorizBorder) ceil(maxSy).toInt() + pad else ceil(maxSy).toInt().let { (it + pad).coerceAtMost(source.height) }
                     val roiW = x1 - x0
                     val roiH = y1 - y0
                     if (roiW >= 16 && roiH >= 16 && roiW.toLong() * roiH.toLong() <= 4_000_000L) {
-                        var curPx = IntArray(roiW * roiH)
-                        source.getPixels(curPx, 0, roiW, x0, y0, roiW, roiH)
-                        var curW = roiW
-                        var curH = roiH
-                        var factor = 1
-                        while (scale * factor < 0.5f && curW >= 32 && curH >= 32 && factor < 16) {
-                            val (nextPx, nextW, nextH) = halvePixelsBox2x2(curPx, curW, curH)
-                            curPx = nextPx
-                            curW = nextW
-                            curH = nextH
-                            factor *= 2
-                        }
-                        if (factor > 1) {
-                            val halvedBmp = Bitmap.createBitmap(curW, curH, Bitmap.Config.ARGB_8888)
-                            try {
-                                halvedBmp.setPixels(curPx, 0, curW, 0, 0, curW, curH)
-                                val adjusted = adjustTransformForBoxHalvedRoi(transform, x0, y0, factor)
-                                val matrix = Matrix().apply { setValues(adjusted.toMatrixValues()) }
-                                canvas.drawBitmap(halvedBmp, matrix, paint)
-                                warpedViaBoxPyramid = true
-                            } finally {
-                                halvedBmp.recycle()
+                        var mirrorRoiBmp: Bitmap? = null
+                        try {
+                            var curPx = IntArray(roiW * roiH)
+                            if (crossesHorizBorder) {
+                                mirrorRoiBmp = BorderReflectionHelper.extractMirrorPaddedRoi(source, x0, y0, x1, y1)
+                                mirrorRoiBmp.getPixels(curPx, 0, roiW, 0, 0, roiW, roiH)
+                            } else {
+                                source.getPixels(curPx, 0, roiW, x0, y0, roiW, roiH)
                             }
+                            var curW = roiW
+                            var curH = roiH
+                            var factor = 1
+                            while (scale * factor < 0.5f && curW >= 32 && curH >= 32 && factor < 16) {
+                                val (nextPx, nextW, nextH) = halvePixelsBox2x2(curPx, curW, curH)
+                                curPx = nextPx
+                                curW = nextW
+                                curH = nextH
+                                factor *= 2
+                            }
+                            if (factor > 1 || crossesHorizBorder) {
+                                val halvedBmp = if (factor == 1 && mirrorRoiBmp != null) {
+                                    mirrorRoiBmp
+                                } else {
+                                    Bitmap.createBitmap(curW, curH, Bitmap.Config.ARGB_8888).also {
+                                        it.setPixels(curPx, 0, curW, 0, 0, curW, curH)
+                                    }
+                                }
+                                try {
+                                    val adjusted = adjustTransformForBoxHalvedRoi(transform, x0, y0, factor)
+                                    val matrix = Matrix().apply { setValues(adjusted.toMatrixValues()) }
+                                    canvas.drawBitmap(halvedBmp, matrix, paint)
+                                    warpedViaBoxPyramid = true
+                                } finally {
+                                    if (halvedBmp !== mirrorRoiBmp) halvedBmp.recycle()
+                                }
+                            }
+                        } finally {
+                            mirrorRoiBmp?.recycle()
                         }
                     }
                 }
@@ -693,6 +709,24 @@ class FaceEmbeddingEngine(private val context: Context) {
             postTranslate(outputSize * 0.5f, outputSize * 0.5f)
         }
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val halfSpan = cropSpan * 0.65f
+        val touchesHorizEdge = (cx - halfSpan < 0f) || (cx + halfSpan > source.width.toFloat())
+        if (touchesHorizEdge && source.width >= 32 && source.height >= 32) {
+            val rL = floor(cx - halfSpan).toInt()
+            val rT = floor(cy - halfSpan).toInt()
+            val rR = ceil(cx + halfSpan).toInt()
+            val rB = ceil(cy + halfSpan).toInt()
+            if ((rR - rL).toLong() * (rB - rT).toLong() <= 4_000_000L) {
+                val mirrored = BorderReflectionHelper.extractMirrorPaddedRoi(source, rL, rT, rR, rB)
+                try {
+                    val mShift = Matrix(matrix).apply { preTranslate(rL.toFloat(), rT.toFloat()) }
+                    canvas.drawBitmap(mirrored, mShift, paint)
+                    return@runCatching out
+                } finally {
+                    mirrored.recycle()
+                }
+            }
+        }
         canvas.drawBitmap(source, matrix, paint)
         out
     }.getOrNull()

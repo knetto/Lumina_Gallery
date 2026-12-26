@@ -420,18 +420,19 @@ class SubjectBystanderV2UpgradesTest {
     }
 
     @Test
-    fun `SRS3 Kotlin forwardEnsembleLogits matches PyTorch reference within 1e-3`() {
-        val fixtureFile = java.io.File("build/eval/srs3_parity_fixture.json")
+    fun `SRS4 Kotlin forwardEnsembleLogits matches PyTorch reference within 1e-3`() {
+        val fixtureFile = java.io.File("build/eval/srs4_parity_fixture.json")
             .takeIf { it.isFile }
-            ?: java.io.File("../build/eval/srs3_parity_fixture.json").takeIf { it.isFile }
+            ?: java.io.File("../build/eval/srs4_parity_fixture.json").takeIf { it.isFile }
             ?: return
         val bytes = SceneRoleSetTransformer::class.java
-            .getResourceAsStream("/lumina/scene_role_set_transformer_v3.bin")!!.use { it.readBytes() }
+            .getResourceAsStream("/lumina/scene_role_set_transformer_v4.bin")!!.use { it.readBytes() }
         val w = SceneRoleSetTransformer.decodeWeights(bytes)!!
         val doc = kotlinx.serialization.json.Json.parseToJsonElement(fixtureFile.readText())
             as kotlinx.serialization.json.JsonObject
         val xFaceRows = doc["X_face"] as kotlinx.serialization.json.JsonArray
         val xSceneRow = doc["X_scene"] as kotlinx.serialization.json.JsonArray
+        val eEdgeRows = doc["E_edge"] as kotlinx.serialization.json.JsonArray
         val expectedLogits = (doc["logits"] as kotlinx.serialization.json.JsonArray).map {
             (it as kotlinx.serialization.json.JsonPrimitive).content.toFloat()
         }
@@ -446,13 +447,24 @@ class SubjectBystanderV2UpgradesTest {
         val sceneVec = FloatArray(w.dScene) { c ->
             (xSceneRow[c] as kotlinx.serialization.json.JsonPrimitive).content.toFloat()
         }
-        val actualLogits = SceneRoleSetTransformer.forwardEnsembleLogits(w, flatFace, sceneVec, nFaces)
+        val flatEdge = FloatArray(nFaces * nFaces * w.dEdge)
+        for (i in 0 until nFaces) {
+            val rowI = eEdgeRows[i] as kotlinx.serialization.json.JsonArray
+            for (j in 0 until nFaces) {
+                val vecIJ = rowI[j] as kotlinx.serialization.json.JsonArray
+                val off = (i * nFaces + j) * w.dEdge
+                for (d in 0 until w.dEdge) {
+                    flatEdge[off + d] = (vecIJ[d] as kotlinx.serialization.json.JsonPrimitive).content.toFloat()
+                }
+            }
+        }
+        val actualLogits = SceneRoleSetTransformer.forwardEnsembleLogits(w, flatFace, sceneVec, flatEdge, nFaces)
         var maxDiff = 0f
         for (i in 0 until nFaces) {
             val diff = abs(actualLogits[i] - expectedLogits[i])
             if (diff > maxDiff) maxDiff = diff
         }
-        assertTrue("PyTorch vs Kotlin SRS3 logit maxDiff=$maxDiff exceeded 1e-3!", maxDiff < 1e-3f)
+        assertTrue("PyTorch vs Kotlin SRS4 logit maxDiff=$maxDiff exceeded 1e-3!", maxDiff < 1e-3f)
     }
 
     @Test

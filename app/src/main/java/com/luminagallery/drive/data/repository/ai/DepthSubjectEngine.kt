@@ -268,6 +268,76 @@ internal object DepthSubjectScorer {
      * sharpness grid with Depth Anything V2 inverse depth to locate `zFocus` (`0..1`) and a
      * sharpness-depth consistency `confidence` (`0..1`).
      */
+    /**
+     * Computes native optical bokeh sharpness ratio for a single face `[0..4]` comparing mean
+     * Laplacian energy inside `faceBox` vs its surrounding `1.8×` background ring (excluding pixels
+     * at similar 3D depth `|d - faceD| < 0.12` when `depthMap != null`).
+     *
+     * - Ratio `> 1.35f` proves a crisp in-focus subject against real optical bokeh.
+     * - Ratio `< 0.65f` proves a soft out-of-focus background face behind sharper foreground planes.
+     */
+    fun computeFaceLocalBokehRatio(
+        lumaGrid: FloatArray,
+        gridW: Int,
+        gridH: Int,
+        faceBox: PersonMemoryEngine.FaceBox,
+        depthValues: FloatArray? = null,
+        depthWidth: Int = 0,
+        depthHeight: Int = 0
+    ): Float {
+        if (gridW < 8 || gridH < 8 || lumaGrid.size < gridW * gridH || !faceBox.isValidBox) return 1f
+        val hasDepth = depthValues != null && depthWidth >= 4 && depthHeight >= 4 && depthValues.size >= depthWidth * depthHeight
+        val faceD = if (hasDepth && depthValues != null) {
+            quantileInRect(depthValues, depthWidth, depthHeight, faceBox.left, faceBox.top, faceBox.right, faceBox.bottom, 0.65f)
+        } else -1f
+
+        val ix0 = (faceBox.left * gridW).toInt().coerceIn(1, gridW - 2)
+        val iy0 = (faceBox.top * gridH).toInt().coerceIn(1, gridH - 2)
+        val ix1 = (faceBox.right * gridW).toInt().coerceIn(ix0, gridW - 2)
+        val iy1 = (faceBox.bottom * gridH).toInt().coerceIn(iy0, gridH - 2)
+
+        val padW = (faceBox.width * 0.45f * gridW).toInt().coerceAtLeast(3)
+        val padH = (faceBox.height * 0.45f * gridH).toInt().coerceAtLeast(3)
+        val ox0 = (ix0 - padW).coerceIn(1, gridW - 2)
+        val oy0 = (iy0 - padH).coerceIn(1, gridH - 2)
+        val ox1 = (ix1 + padW).coerceIn(ox0, gridW - 2)
+        val oy1 = (iy1 + padH).coerceIn(oy0, gridH - 2)
+
+        var innerSum = 0.0
+        var innerN = 0
+        var ringSum = 0.0
+        var ringN = 0
+        for (y in oy0..oy1) {
+            val row = y * gridW
+            val dy = if (hasDepth) (y * depthHeight / gridH).coerceIn(0, depthHeight - 1) else 0
+            val dRow = dy * depthWidth
+            for (x in ox0..ox1) {
+                val c = lumaGrid[row + x]
+                val lap = kotlin.math.abs(
+                    4f * c - lumaGrid[row + x - 1] - lumaGrid[row + x + 1] -
+                        lumaGrid[row - gridW + x] - lumaGrid[row + gridW + x]
+                )
+                if (x in ix0..ix1 && y in iy0..iy1) {
+                    innerSum += lap.toDouble()
+                    innerN++
+                } else {
+                    if (hasDepth && depthValues != null && faceD in 0f..1f) {
+                        val dx = (x * depthWidth / gridW).coerceIn(0, depthWidth - 1)
+                        val d = depthValues[dRow + dx]
+                        if (d.isFinite() && kotlin.math.abs(d - faceD) < 0.12f) continue
+                    }
+                    ringSum += lap.toDouble()
+                    ringN++
+                }
+            }
+        }
+        if (innerN < 4 || ringN < 8) return 1f
+        val innerMean = innerSum / innerN.toDouble()
+        val ringMean = ringSum / ringN.toDouble()
+        if (ringMean < 0.5) return if (innerMean >= 2.0) 2.5f else 1f
+        return (innerMean / ringMean).toFloat().coerceIn(0.2f, 4.0f)
+    }
+
     data class OpticalFocusPlane(
         val zFocus: Float,
         val confidence: Float
@@ -768,7 +838,8 @@ internal class DepthSubjectEngine(private val context: Context) {
     data class DepthMap(
         val values: FloatArray,
         val width: Int,
-        val height: Int
+        val height: Int,
+        val isHardwareDepth: Boolean = false
     ) {
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             DepthSubjectScorer.scoreFaceDepth(values, width, height, box)

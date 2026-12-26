@@ -136,6 +136,81 @@ internal object FaceGazeScorer {
     }
 
     /**
+     * Computes 2D/3D gaze convergence & peripheral downward-disengagement:
+     * - `sharedAttentionScore in 0..1`: high when 2+ foreground faces have `(yaw, pitch)` rays
+     *   converging onto a common focal point/object within `0.18` normalized radius (rescues candid
+     *   shared-activity groups like painting, watching a cake, or sports!).
+     * - `soloDownwardDisengaged`: true when a peripheral face (`!inForegroundDepthPlane || relW < maxRelW * 0.65f`)
+     *   looks sharply downward (`gazePitchDeg < -22°`, `gazeConf >= 0.40f`) at a phone/ground while
+     *   `>= 2` peers look directly into the lens (`cameraEyeContactScore >= 0.55f`).
+     */
+    fun computeSharedAttentionAndDisengagement(
+        faceIdx: Int,
+        box: PersonMemoryEngine.FaceBox,
+        gazeYawDeg: Float,
+        gazePitchDeg: Float,
+        gazeConfidence: Float,
+        allFaces: List<FaceClusteringEngine.FaceSalienceInput>,
+        foregroundObjectBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+    ): Pair<Float, Boolean> {
+        if (!gazeYawDeg.isFinite()) return 0f to false
+        val confWeight = if (gazeConfidence in 0f..1f) (0.4f + 0.6f * gazeConfidence) else 0.70f
+        val dirX = -kotlin.math.sin(Math.toRadians(gazeYawDeg.toDouble())).toFloat()
+        val hasPitch = gazePitchDeg.isFinite()
+        val dirY = if (hasPitch) -kotlin.math.sin(Math.toRadians(gazePitchDeg.toDouble())).toFloat() else 0f
+        val rayLen = hypot(dirX.toDouble(), dirY.toDouble()).toFloat()
+
+        var bestShared = 0f
+        if (rayLen >= 0.14f) {
+            val ux = dirX / rayLen
+            val uy = dirY / rayLen
+            val cx = box.centerX
+            val cy = box.centerY
+            for (peer in allFaces) {
+                if (peer.index == faceIdx || !peer.cameraGazeYawDeg.isFinite()) continue
+                val pDx = -kotlin.math.sin(Math.toRadians(peer.cameraGazeYawDeg.toDouble())).toFloat()
+                val pDy = if (peer.cameraGazePitchDeg.isFinite()) {
+                    -kotlin.math.sin(Math.toRadians(peer.cameraGazePitchDeg.toDouble())).toFloat()
+                } else 0f
+                val pLen = hypot(pDx.toDouble(), pDy.toDouble()).toFloat()
+                if (pLen < 0.14f) continue
+                val vx = pDx / pLen
+                val vy = pDy / pLen
+                // 2D ray intersection: (cx, cy) + t*(ux, uy) == (px, py) + s*(vx, vy)
+                val det = ux * vy - uy * vx
+                if (abs(det) < 0.12f) continue
+                val wx = peer.box.centerX - cx
+                val wy = peer.box.centerY - cy
+                val t = (wx * vy - wy * vx) / det
+                val s = (wx * uy - wy * ux) / det
+                if (t in 0.04f..0.85f && s in 0.04f..0.85f) {
+                    val ix = (cx + t * ux).coerceIn(0f, 1f)
+                    val iy = (cy + t * uy).coerceIn(0f, 1f)
+                    val hitsObject = foregroundObjectBoxes.any { obj ->
+                        hypot((obj.centerX - ix).toDouble(), (obj.centerY - iy).toDouble()) <= 0.22
+                    }
+                    val proximity = (1f - (maxOf(t, s) / 0.90f)).coerceIn(0.25f, 1f)
+                    val score = (if (hitsObject) 0.95f else 0.72f) * proximity * confWeight
+                    if (score > bestShared) bestShared = score
+                }
+            }
+        }
+
+        val maxRelW = allFaces.maxOfOrNull { it.box.width } ?: box.width
+        val selfInput = allFaces.firstOrNull { it.index == faceIdx }
+        val isPeripheral = (selfInput != null && !selfInput.inForegroundDepthPlane) ||
+            (maxRelW > 0f && box.width < maxRelW * 0.65f)
+        val cameraPeers = allFaces.count { it.index != faceIdx && it.cameraEyeContactScore >= 0.55f }
+        val soloDownward = hasPitch &&
+            isPeripheral &&
+            gazePitchDeg < -22f &&
+            (gazeConfidence < 0f || gazeConfidence >= 0.40f) &&
+            cameraPeers >= 2
+
+        return bestShared.coerceIn(0f, 1f) to soloDownward
+    }
+
+    /**
      * Computes a padded square pixel crop `[x0, y0, x1, y1]` centered on [box] using `1.20×`
      * (`half = max(w, h) * 0.60`) of the larger face dimension, clamped within image bounds.
      */
@@ -159,6 +234,8 @@ internal object FaceGazeScorer {
     /**
      * Scores how closely a MobileOne-S0 `(gazeYawDeg, gazePitchDeg)` prediction aligns with the
      * camera lens optical axis for a face positioned at `(centerX, centerY)`.
+     * Uses true EXIF `effectiveFocal35mm` horizontal/vertical FOV calibration when available
+     * (telephoto 85mm vs ultrawide 14mm) instead of a fixed `36°` approximation.
      * Returns `Pair(cameraEyeContactScore in 0..1, angleOffLensDeg)`.
      */
     fun scoreCameraEyeContact(
@@ -167,11 +244,17 @@ internal object FaceGazeScorer {
         centerX: Float,
         centerY: Float,
         eyeOpenProb: Float = -1f,
-        absHeadYawDeg: Float = Float.NaN
+        absHeadYawDeg: Float = Float.NaN,
+        effectiveFocal35mm: Float = -1f
     ): Pair<Float, Float> {
         if (!gazeYawDeg.isFinite() || !gazePitchDeg.isFinite()) return -1f to Float.NaN
-        val lensTargetYaw = (centerX - 0.5f) * 36f
-        val lensTargetPitch = (centerY - 0.5f) * 24f
+        val fovScaleX = if (effectiveFocal35mm.isFinite() && effectiveFocal35mm >= 10f) {
+            (2.0 * kotlin.math.atan(18.0 / effectiveFocal35mm.toDouble()) * (180.0 / Math.PI))
+                .toFloat().coerceIn(18f, 58f)
+        } else 36f
+        val fovScaleY = fovScaleX * 0.67f
+        val lensTargetYaw = (centerX - 0.5f) * fovScaleX
+        val lensTargetPitch = (centerY - 0.5f) * fovScaleY
         val angleOffLens = hypot(
             (gazeYawDeg - lensTargetYaw).toDouble(),
             ((gazePitchDeg - lensTargetPitch) * 1.15f).toDouble()

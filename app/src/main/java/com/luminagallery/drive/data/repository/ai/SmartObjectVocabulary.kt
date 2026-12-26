@@ -1828,6 +1828,8 @@ object SmartObjectVocabulary {
             for (word in lower.split(' ')) {
                 if (word.length >= 3) {
                     tokens.add(word)
+                    // Never expand single-word "pig" synonyms when the full label is "guinea pig" (rodent/cavia).
+                    if (word == "pig" && lower.contains("guinea pig")) continue
                     SYNONYM_MAP[word]?.forEach { tokens.add(it) }
                 }
             }

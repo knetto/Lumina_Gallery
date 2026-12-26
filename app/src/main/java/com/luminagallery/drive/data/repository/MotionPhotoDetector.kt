@@ -1,6 +1,8 @@
 package com.luminagallery.drive.data.repository
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.compose.runtime.Immutable
 import com.luminagallery.drive.domain.model.MediaItem
@@ -126,6 +128,55 @@ class MotionPhotoDetector(private val context: Context) {
             throw ce
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    /**
+     * Bounded Motion Photo frame extractor returning up to 2 frames at `t ± 550ms` for temporal
+     * parallax subject-vs-passerby disambiguation. Caller owns recycling returned bitmaps.
+     */
+    fun extractTemporalOffsets(file: File, info: MotionPhotoInfo, offsetMs: Long = 550L): List<Bitmap> {
+        if (!file.isFile || info.embeddedVideoOffset < 0L || info.embeddedVideoLength < 4096L) {
+            return emptyList()
+        }
+        val retriever = MediaMetadataRetriever()
+        val out = ArrayList<Bitmap>(2)
+        return try {
+            FileInputStream(file).use { fis ->
+                retriever.setDataSource(fis.fd, info.embeddedVideoOffset, info.embeddedVideoLength)
+            }
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            if (durationMs < 400L) return emptyList()
+            val midMs = durationMs / 2L
+            val targets = listOf(
+                (midMs - offsetMs).coerceAtLeast(0L),
+                (midMs + offsetMs).coerceAtMost((durationMs - 50L).coerceAtLeast(0L))
+            ).distinct()
+            for (tMs in targets) {
+                val frame = runCatching {
+                    retriever.getFrameAtTime(tMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                }.getOrNull() ?: continue
+                if (maxOf(frame.width, frame.height) > 960) {
+                    val sc = 960f / maxOf(frame.width, frame.height).toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        frame,
+                        (frame.width * sc).toInt().coerceAtLeast(64),
+                        (frame.height * sc).toInt().coerceAtLeast(64),
+                        true
+                    )
+                    if (scaled !== frame) frame.recycle()
+                    out.add(scaled)
+                } else {
+                    out.add(frame)
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            out.forEach { if (!it.isRecycled) it.recycle() }
+            emptyList()
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 
