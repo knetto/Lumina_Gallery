@@ -67,10 +67,20 @@ internal class FaceOutlineDetector(private val context: Context) {
     ): FaceMesh3DMetrics? {
         if (unavailable || !box.isValidBox) return null
         val padding = if (normalizeContrast) 1.35f else 1.5f
-        val span = maxOf(box.width * source.width, box.height * source.height) * padding
+        val touchesHorizBorderEarly = box.left <= 0.035f || box.right >= 0.965f
+        val bwPx = box.width * source.width
+        val bhPx = box.height * source.height
+        val effWidthPx = if (touchesHorizBorderEarly) maxOf(bwPx, bhPx * 0.75f) else bwPx
+        val span = maxOf(effWidthPx, bhPx) * padding
         if (span < 12f) return null
+        val targetCx = when {
+            box.left <= 0.035f && source.width >= 32 -> (box.right * source.width - effWidthPx * 0.5f)
+            box.right >= 0.965f && source.width >= 32 -> (box.left * source.width + effWidthPx * 0.5f)
+            else -> box.centerX * source.width
+        }
+        val targetCy = box.centerY * source.height
         val matrix = Matrix().apply {
-            postTranslate(-box.centerX * source.width, -box.centerY * source.height)
+            postTranslate(-targetCx, -targetCy)
             postRotate(rotation)
             postScale(SIZE / span, SIZE / span)
             postTranslate(SIZE / 2f, SIZE / 2f)
@@ -97,13 +107,13 @@ internal class FaceOutlineDetector(private val context: Context) {
                 }
             }
             crop.eraseColor(Color.BLACK)
-            val touchesHorizBorder = box.left <= 0.03f || box.right >= 0.97f
+            val touchesHorizBorder = box.left <= 0.035f || box.right >= 0.965f
             if (touchesHorizBorder && source.width >= 32 && source.height >= 32) {
                 val half = span * 0.65f
-                val rL = kotlin.math.floor(box.centerX * source.width - half).toInt()
-                val rT = kotlin.math.floor(box.centerY * source.height - half).toInt()
-                val rR = kotlin.math.ceil(box.centerX * source.width + half).toInt()
-                val rB = kotlin.math.ceil(box.centerY * source.height + half).toInt()
+                val rL = kotlin.math.floor(targetCx - half).toInt()
+                val rT = kotlin.math.floor(targetCy - half).toInt()
+                val rR = kotlin.math.ceil(targetCx + half).toInt()
+                val rB = kotlin.math.ceil(targetCy + half).toInt()
                 if ((rR - rL).toLong() * (rB - rT).toLong() <= 4_000_000L) {
                     val mirrored = BorderReflectionHelper.extractMirrorPaddedRoi(source, rL, rT, rR, rB)
                     try {

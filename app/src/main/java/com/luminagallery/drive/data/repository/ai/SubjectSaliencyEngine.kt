@@ -251,15 +251,35 @@ internal object SubjectSaliencyScorer {
         )
         val localContrast = (faceOnly - outerMean).coerceIn(-1f, 1f)
 
+        val isLeftBorder = box.left <= 0.055f
+        val isRightBorder = box.right >= 0.945f
+        val isBorderZone = isLeftBorder || isRightBorder || box.top <= 0.045f
+        val verifiedMaskOwner = isBorderZone &&
+            person != null &&
+            person.mask != null &&
+            person.maskWidth >= 4 &&
+            person.maskHeight >= 4 &&
+            person.maskCoverageInBox(box) >= 0.35f &&
+            ((isLeftBorder && person.box.left <= 0.055f) || (isRightBorder && person.box.right >= 0.945f) || box.top <= 0.045f)
+        // Phase 3: Fix self-erasing depth cutoff! On a border-clipped face with verified 1-to-1
+        // YOLO mask ownership, anchor depth compatibility on the interior eroded torso plane
+        // instead of the corrupted column-0 face depth patch!
+        val bodyAnchorDepth = if (verifiedMaskOwner && hasDepth && depthMap != null && person != null) {
+            DepthSubjectScorer.scoreFaceDepthWithMask(depthMap, depthWidth, depthHeight, box, person)
+                .takeIf { it in 0f..1f } ?: faceDepth
+        } else faceDepth
+
         val torsoMean = if (person != null && person.mask != null && person.maskWidth >= 4 && person.maskHeight >= 4) {
             val pMask = person.mask
             val pmW = person.maskWidth
             val pmH = person.maskHeight
             val pBox = person.box
-            val depthCutoff = faceDepth + 0.08f
+            val depthCutoff = bodyAnchorDepth + 0.08f
             val invDepthRamp = 1f / 0.10f
             var sum = 0.0
             var wSum = 0.0
+            var interiorSum = 0.0
+            var interiorWSum = 0.0
             val torsoMaxY = (box.bottom + bh * 2.6f).coerceAtMost(1f)
             for (my in 0 until pmH) {
                 val ny = pBox.top + ((my + 0.5f) / pmH) * pBox.height
@@ -275,16 +295,31 @@ internal object SubjectSaliencyScorer {
                     val nx = pBox.left + ((mx + 0.5f) / pmW) * pBox.width
                     if (blockers.isNotEmpty() && isBlockedByCloserObject(nx, ny)) continue
                     val sx = (nx * maskWidth).toInt().coerceIn(0, maskWidth - 1)
-                    val compat = if (hasDepth && depthMap != null && faceDepth >= 0f) {
+                    val compat = if (hasDepth && depthMap != null && bodyAnchorDepth >= 0f) {
                         val dx = (nx * depthWidth).toInt().coerceIn(0, depthWidth - 1)
                         val pxD = depthMap[dRow + dx]
                         if (pxD.isFinite()) 1f - ((pxD - depthCutoff) * invDepthRamp).coerceIn(0f, 1f) else 1f
                     } else 1f
-                    sum += mask[sRow + sx].toDouble() * prob.toDouble() * compat.toDouble()
+                    val sv = mask[sRow + sx].toDouble() * prob.toDouble() * compat.toDouble()
+                    sum += sv
                     wSum += prob.toDouble()
+                    if (verifiedMaskOwner && mx in 1 until (pmW - 1) && my in 1 until (pmH - 1)) {
+                        val awayFromClipped = (!isLeftBorder || nx >= 0.055f) && (!isRightBorder || nx <= 0.945f)
+                        if (awayFromClipped && prob >= 0.50f &&
+                            pMask[mRow + mx - 1] >= 0.40f && pMask[mRow + mx + 1] >= 0.40f &&
+                            pMask[mRow - pmW + mx] >= 0.40f && pMask[mRow + pmW + mx] >= 0.40f
+                        ) {
+                            interiorSum += sv
+                            interiorWSum += prob.toDouble()
+                        }
+                    }
                 }
             }
-            if (wSum >= 3.0) (sum / wSum).toFloat() else faceOnly
+            if (verifiedMaskOwner && interiorWSum >= 3.0) {
+                (interiorSum / interiorWSum).toFloat()
+            } else if (wSum >= 3.0) {
+                (sum / wSum).toFloat()
+            } else faceOnly
         } else {
             val torsoTop = box.bottom
             val torsoBottom = (box.bottom + bh * 2.2f).coerceAtMost(1f)
@@ -298,7 +333,7 @@ internal object SubjectSaliencyScorer {
             } else faceOnly
         }
 
-        val torsoContribution = if (faceOnly >= 0.22f) {
+        val torsoContribution = if (faceOnly >= 0.22f || verifiedMaskOwner) {
             torsoMean * 0.92f
         } else {
             kotlin.math.min(torsoMean * 0.45f, faceOnly * 2.0f + 0.08f)
@@ -493,6 +528,50 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 foregroundObjects = foregroundObjects,
                 foregroundObjectDepths = foregroundObjectDepths
             )
+
+        companion object {
+            /**
+             * Box-averages a high-resolution `[0..1]` BRIA RMBG-1.4 alpha matte (`768×768` or
+             * `1024×1024`) down to a compact `targetSize × targetSize` `SaliencyMap` (`< 2 ms` CPU).
+             */
+            fun fromHighResMatte(
+                alpha: FloatArray,
+                width: Int,
+                height: Int,
+                targetSize: Int = 256
+            ): SaliencyMap {
+                val tw = targetSize.coerceIn(16, width.coerceAtLeast(16))
+                val th = targetSize.coerceIn(16, height.coerceAtLeast(16))
+                val out = FloatArray(tw * th)
+                if (width <= 0 || height <= 0 || alpha.size < width * height) {
+                    return SaliencyMap(out, tw, th, 0f, hasNoForegroundSubject = true)
+                }
+                for (ty in 0 until th) {
+                    val sy0 = (ty * height) / th
+                    val sy1 = (((ty + 1) * height) / th).coerceAtLeast(sy0 + 1).coerceAtMost(height)
+                    val outRow = ty * tw
+                    for (tx in 0 until tw) {
+                        val sx0 = (tx * width) / tw
+                        val sx1 = (((tx + 1) * width) / tw).coerceAtLeast(sx0 + 1).coerceAtMost(width)
+                        var sum = 0.0
+                        var cnt = 0
+                        for (sy in sy0 until sy1) {
+                            val sRow = sy * width
+                            for (sx in sx0 until sx1) {
+                                val v = alpha[sRow + sx]
+                                if (v.isFinite()) {
+                                    sum += v.coerceIn(0f, 1f).toDouble()
+                                    cnt++
+                                }
+                            }
+                        }
+                        out[outRow + tx] = if (cnt > 0) (sum / cnt.toDouble()).toFloat() else 0f
+                    }
+                }
+                val cov = SubjectSaliencyScorer.foregroundCoverageFraction(out)
+                return SaliencyMap(out, tw, th, cov, hasNoForegroundSubject = cov < 0.004f)
+            }
+        }
     }
 
     private val env get() = OrtEnvironment.getEnvironment()

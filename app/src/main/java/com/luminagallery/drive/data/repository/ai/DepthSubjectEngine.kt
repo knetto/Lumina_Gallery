@@ -138,9 +138,18 @@ internal object DepthSubjectScorer {
         val pmW = person.maskWidth
         val pmH = person.maskHeight
         val pBox = person.box
+        val isLeftBorder = box.left <= 0.055f
+        val isRightBorder = box.right >= 0.945f
+        val isBorderZone = isLeftBorder || isRightBorder || box.top <= 0.045f
         val samples = FloatArray(pmW * pmH)
         var count = 0
-        val torsoMaxY = (box.bottom + box.height * 2.2f).coerceAtMost(1f)
+        val interiorSamples = if (isBorderZone) FloatArray(pmW * pmH) else null
+        var interiorCount = 0
+        val torsoMaxY = if (isBorderZone) {
+            (box.bottom + box.height * 2.4f).coerceAtMost(pBox.bottom.coerceAtMost(1f))
+        } else {
+            (box.bottom + box.height * 2.2f).coerceAtMost(1f)
+        }
         for (my in 0 until pmH) {
             val ny = pBox.top + ((my + 0.5f) / pmH) * pBox.height
             if (ny < box.bottom || ny > torsoMaxY) continue
@@ -152,7 +161,19 @@ internal object DepthSubjectScorer {
                 val nx = pBox.left + ((mx + 0.5f) / pmW) * pBox.width
                 val dx = (nx * mapWidth).toInt().coerceIn(0, mapWidth - 1)
                 val v = depthMap[dRow + dx]
-                if (v.isFinite()) samples[count++] = v
+                if (!v.isFinite()) continue
+                samples[count++] = v
+                // Phase 3: interior-eroded torso sample strictly away from the clipped edge
+                // (bypassing ViT-S/14 column-0 border blending!) when mask ownership is verified.
+                if (interiorSamples != null && mx in 1 until (pmW - 1) && my in 1 until (pmH - 1)) {
+                    val awayFromClipped = (!isLeftBorder || nx >= 0.055f) && (!isRightBorder || nx <= 0.945f)
+                    if (awayFromClipped && pMask[mRow + mx] >= 0.50f &&
+                        pMask[mRow + mx - 1] >= 0.40f && pMask[mRow + mx + 1] >= 0.40f &&
+                        pMask[mRow - pmW + mx] >= 0.40f && pMask[mRow + pmW + mx] >= 0.40f
+                    ) {
+                        interiorSamples[interiorCount++] = v
+                    }
+                }
             }
         }
         val torsoDepth = if (count >= 4) {
@@ -160,6 +181,13 @@ internal object DepthSubjectScorer {
             samples[((count - 1) * 0.65f).toInt().coerceIn(0, count - 1)]
         } else {
             faceDepth
+        }
+        val verifiedMaskOwner = isBorderZone && person.maskCoverageInBox(box) >= 0.35f &&
+            ((isLeftBorder && pBox.left <= 0.055f) || (isRightBorder && pBox.right >= 0.945f) || box.top <= 0.045f)
+        if (verifiedMaskOwner && interiorSamples != null && interiorCount >= 4) {
+            interiorSamples.sort(0, interiorCount)
+            val bodyDepth = interiorSamples[((interiorCount - 1) * 0.55f).toInt().coerceIn(0, interiorCount - 1)]
+            return maxOf(faceDepth, bodyDepth).coerceIn(0f, 1f)
         }
         return maxOf(faceDepth, minOf(torsoDepth, faceDepth + 0.12f)).coerceIn(0f, 1f)
     }
@@ -245,7 +273,14 @@ internal object DepthSubjectScorer {
         val meanFg = ((totalSum - bgSum) / (validCount - bestSplitIdx - 1).toDouble()).toFloat()
         val gap = (meanFg - meanBg).coerceAtLeast(0f)
         val splitTh = 0.5f * (sorted[bestSplitIdx] + sorted[bestSplitIdx + 1])
-        val bimodal = gap >= 0.18f && (sorted[bestSplitIdx + 1] - sorted[bestSplitIdx]) >= 0.05f
+        // For 2-person selfies, two foreground faces at arm's length routinely differ by 0.20..0.28;
+        // require a genuine foreground/background separation (`gap >= 0.32f && minD <= 0.42f`) so
+        // the slightly farther selfie friend isn't falsely dropped from the foreground plane!
+        val bimodal = if (validCount == 2) {
+            gap >= 0.32f && minD <= 0.42f
+        } else {
+            gap >= 0.18f && (sorted[bestSplitIdx + 1] - sorted[bestSplitIdx]) >= 0.05f
+        }
         if (bimodal) {
             for (i in 0 until n) {
                 val d = faceDepths[i]

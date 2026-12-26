@@ -2689,8 +2689,13 @@ class SemanticSegmentationEngine(private val context: Context) {
                     if (!faceMatchesPersonHeadZone(faceBox, p.box, isUpsideDown)) continue
                     val pw = p.box.width.coerceAtLeast(1e-4f)
                     val ph = p.box.height.coerceAtLeast(1e-4f)
+                    val touchesHorizBorder = faceBox.left <= 0.035f || faceBox.right >= 0.965f
+                    val sameBorderTouch = (faceBox.left <= 0.035f && p.box.left <= 0.035f) ||
+                        (faceBox.right >= 0.965f && p.box.right >= 0.965f)
+                    val estFaceW = if (touchesHorizBorder) max(faceW, faceH * 0.78f) else faceW
                     val maskCov = p.maskCoverageInBox(faceBox)
-                    if (maskCov in 0f..0.18f) continue
+                    val minMaskCov = if (touchesHorizBorder && sameBorderTouch) 0.10f else 0.18f
+                    if (maskCov in 0f..minMaskCov) continue
 
                     val isHorizontalBody = pw > ph * 1.15f
                     val heightRatio = ph / faceH
@@ -2699,7 +2704,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     // the head (maskCov >= 0.45); keep unmasked/weak-mask boxes tighter at 11.5x!
                     val maxHeightRatio = if (maskCov >= 0.45f) 14.5f else 11.5f
                     if (!isHorizontalBody && heightRatio > maxHeightRatio) continue
-                    val widthRatio = pw / faceW
+                    val widthRatio = pw / estFaceW
                     if (!isHorizontalBody && widthRatio > 9.5f) continue
 
                     val pDepth = personDepths?.get(pIdx) ?: -1f
@@ -2708,19 +2713,32 @@ class SemanticSegmentationEngine(private val context: Context) {
                         val depthGap = abs(fDepth - pDepth)
                         // A background face peeking behind a foreground torso (weak/absent mask fit)
                         // cannot own that closer torso; when the person's own pixel mask strongly
-                        // covers the face (maskCov >= 0.45), allow extended arms/foreground legs
-                        // without hard-dropping the person's own body!
-                        if (maskCov < 0.45f && depthGap > 0.28f && pDepth > fDepth + 0.22f) continue
+                        // covers the face (maskCov >= 0.45) OR a border-clipped face shares the
+                        // same outer edge with continuous torso mask ownership, keep the owner!
+                        val hasBorderTorsoContinuity = touchesHorizBorder && sameBorderTouch &&
+                            p.maskCoverageInBox(
+                                PersonMemoryEngine.FaceBox(
+                                    left = faceBox.left,
+                                    top = faceBox.bottom.coerceIn(0f, 1f),
+                                    right = faceBox.right.coerceIn(0f, 1f),
+                                    bottom = (faceBox.bottom + faceH * 1.5f).coerceIn(0f, 1f)
+                                )
+                            ) >= 0.40f
+                        if (!hasBorderTorsoContinuity && maskCov < 0.45f && depthGap > 0.28f && pDepth > fDepth + 0.22f) continue
                         depthFactor = when {
                             depthGap <= 0.10f -> 1.10f
                             depthGap <= 0.20f -> 0.95f
+                            hasBorderTorsoContinuity -> 0.92f
                             else -> 0.72f
                         }
                     }
 
                     val dxNorm = abs(faceBox.centerX - p.box.centerX) / pw
-                    val xFit = if (faceBox.centerX !in p.box.left..p.box.right) 0.25f
-                        else (1f - dxNorm * 1.15f).coerceIn(0.35f, 1.0f)
+                    val xFit = when {
+                        touchesHorizBorder && sameBorderTouch && faceBox.centerX in p.box.left..p.box.right -> 0.92f
+                        faceBox.centerX !in p.box.left..p.box.right -> 0.25f
+                        else -> (1f - dxNorm * 1.15f).coerceIn(0.35f, 1.0f)
+                    }
                     val yFit = if (isHorizontalBody || isUpsideDown || heightRatio <= 3.5f) {
                         1.0f
                     } else {
@@ -2893,9 +2911,12 @@ class SemanticSegmentationEngine(private val context: Context) {
                     // peeking behind someone's shoulder in a dark bar) so 3x head-rescue zoom
                     // never hallucinates a face on pure hair!
                     val isDisembodiedSmallFragment = p.box.height < 0.14f && p.score < 0.60f
+                    val touchesBorder = p.box.left <= 0.035f || p.box.right >= 0.965f
                     !isDisembodiedSmallFragment &&
                         p.score >= 0.40f &&
-                        (minorDim >= 0.055f || (p.box.height >= 0.22f && p.score >= 0.50f && minorDim >= 0.038f)) &&
+                        (minorDim >= 0.055f ||
+                            (touchesBorder && p.box.height >= 0.20f && p.score >= 0.45f && minorDim >= 0.035f) ||
+                            (p.box.height >= 0.22f && p.score >= 0.50f && minorDim >= 0.038f)) &&
                         majorDim >= 0.09f &&
                         (majorDim >= maxPersonDim * 0.32f || p.box.width >= 0.09f)
                 }
@@ -2931,8 +2952,8 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val pw = pb.width
                 val ph = pb.height
                 val isHorizontalPerson = pw > ph * 1.15f
-                val touchesOuterLeft = pb.left <= 0.025f
-                val touchesOuterRight = pb.right >= 0.975f
+                val touchesOuterLeft = pb.left <= 0.035f
+                val touchesOuterRight = pb.right >= 0.965f
                 val touchesOuterBorder = touchesOuterLeft || touchesOuterRight
                 val headT = if (isHorizontalPerson) {
                     (pb.top - max(ph * 0.24f, pw * 0.14f)).coerceIn(0f, 1f)

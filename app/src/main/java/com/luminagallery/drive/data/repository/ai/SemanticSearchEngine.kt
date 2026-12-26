@@ -3126,6 +3126,56 @@ internal class SemanticSearchEngine(private val context: Context) {
      * scored directly from the already-computed [semanticBlob], wiring `QwenRoleReasonerCore.isPosterCue`
      * with real semantic evidence instead of ML Kit labels alone.
      */
+    @Volatile private var cachedOrigin5WayVecs: Array<FloatArray>? = null
+
+    /**
+     * Phase 4: Zero-filename-hack 5-way contrastive SigLIP 2 origin classifier (`T = 100f`).
+     * Distinguishes real camera photos (even when saved as screenshots with thin OS/caption bars)
+     * from app UI/chat threads, printed posters/flyers, receipts/documents, and comics/memes.
+     */
+    fun classifyPhotoViewportOriginFromBlob(semanticBlob: ByteArray): MediaViewportPhotoClassifier.OriginProbabilities? {
+        if (!isAvailable || !isSigLip2Active || semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return null
+        }
+        val vecs = cachedOrigin5WayVecs ?: synchronized(this) {
+            cachedOrigin5WayVecs ?: run {
+                val prompts = listOf(
+                    "a real candid camera photograph of real people or outdoor scenery",
+                    "a mobile app user interface screenshot, chat conversation thread, social media feed, or webpage",
+                    "a printed movie poster, advertising flyer, magazine cover, or book cover with large typography",
+                    "a scanned paper document, receipt, invoice, form, or text slide",
+                    "a comic strip, anime drawing, cartoon illustration, or meme template"
+                )
+                encodePromptGroupVectors(prompts)?.takeIf { it.size == 5 }?.toTypedArray()?.also {
+                    cachedOrigin5WayVecs = it
+                }
+            }
+        } ?: return null
+        return MediaViewportPhotoClassifier.OriginProbabilities.fromCosines(
+            realCameraCos = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vecs[0], semanticBlob),
+            appUiCos = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vecs[1], semanticBlob),
+            printedPosterCos = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vecs[2], semanticBlob),
+            documentCos = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vecs[3], semanticBlob),
+            comicArtCos = SemanticEmbeddingCodec.scoreQueryAgainstInt8(vecs[4], semanticBlob)
+        )
+    }
+
+    /** Encodes a trimmed photographic viewport crop once for screenshot-saved real photos. */
+    fun encodeNormalizedViewportToBlob(
+        source: Bitmap,
+        rect: MediaViewportPhotoClassifier.NormalizedRect
+    ): ByteArray? {
+        if (!isAvailable || !isSigLip2Active) return null
+        val l = (rect.left * source.width).toInt().coerceIn(0, (source.width - 16).coerceAtLeast(0))
+        val t = (rect.top * source.height).toInt().coerceIn(0, (source.height - 16).coerceAtLeast(0))
+        val r = (rect.right * source.width).toInt().coerceIn(l + 16, source.width)
+        val b = (rect.bottom * source.height).toInt().coerceIn(t + 16, source.height)
+        val vec = encodeRectCropFloat(source, Rect(l, t, r, b)) ?: return null
+        return SemanticEmbeddingCodec.encodeInt8(vec)
+    }
+
     fun isPrintedDepictionSceneFromBlob(semanticBlob: ByteArray): Boolean {
         if (!isAvailable || !isSigLip2Active || semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
             semanticBlob.size != embeddingDim
@@ -4877,6 +4927,31 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (imgW < 32 || imgH < 32) return null
         val bw = faceBox.width * imgW
         val bh = faceBox.height * imgH
+        val isLeftClipped = faceBox.left <= 0.045f
+        val isRightClipped = !isLeftClipped && faceBox.right >= 0.955f
+        val isTightCrop = padHalfMultiplier <= 1.25f
+        if ((isLeftClipped || isRightClipped) && isTightCrop) {
+            // Center tight SigLIP Jury crops on the unclipped midline-completed face (instead of
+            // grabbing 76% mirrored adjacent people/background).
+            val effW = maxOf(bw, bh * 0.78f)
+            val ucx = if (isLeftClipped) faceBox.right * imgW - effW * 0.5f else faceBox.left * imgW + effW * 0.5f
+            val ucy = faceBox.centerY * imgH
+            val half = maxOf(effW, bh) * 0.80f
+            val rawLeft = (ucx - half).toInt()
+            val rawTop = (ucy - half).toInt()
+            val rawRight = (ucx + half).toInt()
+            val rawBottom = (ucy + half).toInt()
+            if ((rawLeft < 0 || rawRight > imgW) &&
+                (rawRight - rawLeft).coerceAtLeast(1).toLong() * (rawBottom - rawTop).coerceAtLeast(1).toLong() <= 4_000_000L
+            ) {
+                val mirrored = BorderReflectionHelper.extractMirrorPaddedRoi(source, rawLeft, rawTop, rawRight, rawBottom)
+                return try {
+                    encodeRectCropFloat(mirrored, Rect(0, 0, mirrored.width, mirrored.height), rollDegrees = rollDegrees)
+                } finally {
+                    mirrored.recycle()
+                }
+            }
+        }
         val cx = faceBox.centerX * imgW
         val cy = faceBox.centerY * imgH
         val half = maxOf(bw, bh) * padHalfMultiplier
@@ -4884,18 +4959,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         val rawTop = (cy - half).toInt()
         val rawRight = (cx + half).toInt()
         val rawBottom = (cy + half).toInt()
-        // Mirror-reflect horizontal overhangs on border-clipped faces so SigLIP 2 sees a centered
-        // symmetrical face instead of an off-center crop filled with neighbor/water clutter!
-        if ((rawLeft < 0 || rawRight > imgW) && (faceBox.left <= 0.03f || faceBox.right >= 0.97f) &&
-            (rawRight - rawLeft).coerceAtLeast(1).toLong() * (rawBottom - rawTop).coerceAtLeast(1).toLong() <= 4_000_000L
-        ) {
-            val mirrored = BorderReflectionHelper.extractMirrorPaddedRoi(source, rawLeft, rawTop, rawRight, rawBottom)
-            return try {
-                encodeRectCropFloat(mirrored, Rect(0, 0, mirrored.width, mirrored.height), rollDegrees = rollDegrees)
-            } finally {
-                mirrored.recycle()
-            }
-        }
+        // For wide context crops (> 1.25x), clamp cleanly in-bounds rather than mirror-reflecting
+        // wide backgrounds (which causes kaleidoscope wallpaper symmetry -> false POSTER_PRINT/ART!).
         val left = rawLeft.coerceIn(0, imgW - 2)
         val top = rawTop.coerceIn(0, imgH - 2)
         val right = rawRight.coerceIn(left + 2, imgW)

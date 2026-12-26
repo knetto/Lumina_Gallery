@@ -299,7 +299,13 @@ internal object SceneRoleSetTransformer {
 
         val cxs = FloatArray(n) { inputs[it].box.centerX }
         val cys = FloatArray(n) { inputs[it].box.centerY }
-        val rws = FloatArray(n) { max(1e-4f, inputs[it].box.width) }
+        // Use true physical unclipped width from seam-mirrored border detection when available
+        // (leaves all unclipped faces 100% bit-identical to SRS4 training!).
+        val rws = FloatArray(n) { i ->
+            val rawW = max(1e-4f, inputs[i].box.width)
+            val uW = inputs[i].unclippedRelWidth
+            if (uW > rawW * 1.12f) uW else rawW
+        }
         val rhs = FloatArray(n) { max(1e-4f, inputs[it].box.height) }
         val ars = FloatArray(n) { rws[it] / rhs[it] }
         val sortedRws = rws.sortedArray()
@@ -417,7 +423,12 @@ internal object SceneRoleSetTransformer {
             val torsoE = if (hasP > 0.5f && inp.torsoEngagementScore >= 0f) inp.torsoEngagementScore else 0.5f
             val armsE = if (hasP > 0.5f && inp.armsEngagedScore >= 0f) inp.armsEngagedScore else 0f
             val behindDom = if (domArea >= 0.12f && domDepth >= 0.55f && dep >= 0f && domDepth >= dep + 0.16f && rw < 0.065f) 1f else 0f
-            val borderClip = if (inp.box.left <= 0.015f || inp.box.right >= 0.985f) 1f else 0f
+            val isVerifiedMirroredFgBorder = inp.unclippedRelWidth > max(1e-4f, inp.box.width) * 1.12f &&
+                inp.yoloPersonScore >= 0.45f &&
+                inp.aiSubjectSaliency >= 0.45f &&
+                inp.inForegroundDepthPlane &&
+                rh >= 0.085f
+            val borderClip = if (!isVerifiedMirroredFgBorder && (inp.box.left <= 0.015f || inp.box.right >= 0.985f)) 1f else 0f
             val sharpNorm = sharps[i] / 30f
             val edgeNorm = edges[i] / 40f
             val rn = (if (inp.rawFeatureNorm > 0f) inp.rawFeatureNorm else 20f).coerceIn(0f, 35f) / 25f

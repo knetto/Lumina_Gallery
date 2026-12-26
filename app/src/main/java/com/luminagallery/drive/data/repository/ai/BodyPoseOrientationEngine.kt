@@ -248,6 +248,64 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Fast MoveNet anatomical gate (~5 ms) on an exact-border mirror-completed upper-body tile.
+     * Returns `true` ONLY when MoveNet confidently detects a body/arm/back-of-head with NO visible
+     * head/face keypoints above the shoulders — blocking symmetric butterfly pareidolia on elbows,
+     * knees, hips, and backs-of-heads before SCRFD runs on the mirror crop.
+     */
+    @Synchronized
+    fun isLikelyNonFaceBorderFragment(mirrorUpperBodyCrop: Bitmap): Boolean {
+        if (mirrorUpperBodyCrop.width < 24 || mirrorUpperBodyCrop.height < 24) return false
+        val interp = ensureInterpreter() ?: return false
+        return try {
+            val bmp = workBitmap?.takeIf { !it.isRecycled } ?: Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888).also {
+                workBitmap = it
+                workCanvas = Canvas(it)
+            }
+            val canvas = workCanvas ?: Canvas(bmp).also { workCanvas = it }
+            canvas.drawColor(Color.BLACK)
+            val cw = mirrorUpperBodyCrop.width
+            val ch = mirrorUpperBodyCrop.height
+            val side = maxOf(cw, ch).toFloat()
+            val dl = (side - cw) * 0.5f
+            val dt = (side - ch) * 0.5f
+            srcRect.set(0, 0, cw, ch)
+            dstRect.set(dl * SIZE / side, dt * SIZE / side, (dl + cw) * SIZE / side, (dt + ch) * SIZE / side)
+            canvas.drawBitmap(mirrorUpperBodyCrop, srcRect, dstRect, workPaint)
+            bmp.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
+            inputBuffer.rewind()
+            for (px in pixels) {
+                inputBuffer.put(((px ushr 16) and 0xFF).toByte())
+                inputBuffer.put(((px ushr 8) and 0xFF).toByte())
+                inputBuffer.put((px and 0xFF).toByte())
+            }
+            inputBuffer.rewind()
+            interp.run(inputBuffer, outputTensor)
+            val kps = outputTensor[0][0]
+            val noseC = kps[0][2]
+            val leC = kps[1][2]
+            val reC = kps[2][2]
+            val lEarC = kps[3][2]
+            val rEarC = kps[4][2]
+            val maxFaceKp = maxOf(noseC, leC, reC)
+            val maxHeadKp = maxOf(maxFaceKp, lEarC, rEarC)
+            val ls = kps[BodyPoseOrientationScorer.KP_LEFT_SHOULDER]
+            val rs = kps[BodyPoseOrientationScorer.KP_RIGHT_SHOULDER]
+            val bodyKpsConf = (5 until BodyPoseOrientationScorer.NUM_KEYPOINTS).count { kps[it][2] >= 0.35f }
+            // Pure arm/elbow/hip fragment: confident lower/limb body points, zero head keypoints.
+            if (bodyKpsConf >= 3 && maxHeadKp < 0.18f) return true
+            // Confident back-turned shoulders with no nose/eye visibility.
+            if (ls[2] >= 0.35f && rs[2] >= 0.35f && (ls[1] - rs[1]).let { kotlin.math.abs(it) < 0.35f }) {
+                val signedSpan = ls[0] - rs[0]
+                if (signedSpan < -0.22f && maxFaceKp < 0.18f) return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     @Synchronized
     fun estimateUpperBodyPose(
         source: Bitmap,

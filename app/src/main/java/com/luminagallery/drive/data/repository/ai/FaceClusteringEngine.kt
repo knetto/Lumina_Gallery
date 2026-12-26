@@ -281,6 +281,7 @@ object FaceClusteringEngine {
         val expectsOpticalBokeh: Boolean = false,
         val isLowLightOrSlowShutter: Boolean = false,
         val isHardwarePortraitMode: Boolean = false,
+        val unclippedRelWidth: Float = 0f,
         val bodyOrientationToGroup: Float = 0f,
         val localBokehRatio: Float = 1f,
         val meshEyeAspectRatio: Float = -1f,
@@ -1375,21 +1376,28 @@ object FaceClusteringEngine {
         allowLargeRoll: Boolean = false,
         imageHeightPx: Float = 0f,
         minRelSizeOverride: Float? = null,
-        allowNeuralProfileGeometry: Boolean = false
+        allowNeuralProfileGeometry: Boolean = false,
+        unclippedWidthPx: Float = 0f,
+        mouthLeft: Point2D? = null,
+        mouthRight: Point2D? = null
     ): Boolean {
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
+        val touchesHorizontalBorder = imageWidthPx > 0f &&
+            (bboxLeft <= imageWidthPx * 0.035f || bboxRight >= imageWidthPx * 0.965f)
+        val touchesVerticalBorder = imageHeightPx > 0f &&
+            (bboxTop <= imageHeightPx * 0.035f || bboxBottom >= imageHeightPx * 0.965f)
+        val effectiveFullWidthPx = if (touchesHorizontalBorder) {
+            max(w, if (unclippedWidthPx > 0f) unclippedWidthPx else h * 0.72f)
+        } else w
         val relWidth = if (imageWidthPx > 0f) w / imageWidthPx else 0f
+        val relEffWidth = if (imageWidthPx > 0f) effectiveFullWidthPx / imageWidthPx else relWidth
         val maxImageDim = if (imageHeightPx > 0f) max(imageWidthPx, imageHeightPx) else imageWidthPx
         val relMaxDim = if (maxImageDim > 0f) ((w + h) * 0.5f) / maxImageDim else relWidth
         val isLargeForeground = relWidth >= FOREGROUND_FACE_REL_WIDTH &&
             (w >= 64f || (imageWidthPx in 1f..640f && relWidth >= 0.12f && w >= 36f))
         val isGiantCloseup = relWidth >= 0.24f &&
             (w >= 120f || (imageWidthPx in 1f..640f && w >= 72f))
-        val touchesHorizontalBorder = imageWidthPx > 0f &&
-            (bboxLeft <= imageWidthPx * 0.035f || bboxRight >= imageWidthPx * 0.965f)
-        val touchesVerticalBorder = imageHeightPx > 0f &&
-            (bboxTop <= imageHeightPx * 0.035f || bboxBottom >= imageHeightPx * 0.965f)
         val effectiveMinPx = minFacePx
         val effectiveMinRel = minRelSizeOverride
             ?: if (isGroupPhoto) GROUP_MIN_RELATIVE_FACE_SIZE else MIN_RELATIVE_FACE_SIZE
@@ -1412,9 +1420,11 @@ object FaceClusteringEngine {
         if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
         if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
         val hasAllFourLandmarks = eyeA != null && eyeB != null && nose != null && mouth != null
-        val borderClippedFace = touchesHorizontalBorder && h >= 48f && hasAllFourLandmarks && (
+        val hasClippedThreeLandmarks = (if (eyeA != null) 1 else 0) + (if (eyeB != null) 1 else 0) >= 1 &&
+            nose != null && (mouth != null || mouthLeft != null || mouthRight != null)
+        val borderClippedFace = touchesHorizontalBorder && h >= 48f && (hasAllFourLandmarks || (hasClippedThreeLandmarks && allowNeuralProfileGeometry)) && (
             isGiantCloseup || isGroupPhoto ||
-                (allowNeuralProfileGeometry && (relWidth >= 0.085f || (imageHeightPx > 0f && h >= imageHeightPx * 0.14f)) && w >= 36f)
+                (allowNeuralProfileGeometry && (relEffWidth >= 0.085f || (imageHeightPx > 0f && h >= imageHeightPx * 0.10f)) && w >= 28f)
             )
         val aspect = w / h.coerceAtLeast(1f)
         val baseMinAspect = when {
@@ -1493,7 +1503,9 @@ object FaceClusteringEngine {
                 (imageWidthPx <= 0f || p.x in 0f..imageWidthPx) &&
                 (imageHeightPx <= 0f || p.y in 0f..imageHeightPx)
             if (!inFrame(eyeA) && !inFrame(eyeB)) return false
-            if (!inFrame(nose) && !inFrame(mouth)) return false
+            // Check individual mouth corners too: on a 40-48% midline-cut half-face, the averaged
+            // mouth center & nose can sit just past x=0 while the visible mouth corner is inside!
+            if (!inFrame(nose) && !inFrame(mouth) && !inFrame(mouthLeft) && !inFrame(mouthRight)) return false
         }
         // Reject top-edge cropped chin/mouth faces whose eyes are sliced off at the upper photo border
         // (while keeping normal close-up portraits whose hair/forehead touches y=0 with visible eyes).
@@ -1554,12 +1566,14 @@ object FaceClusteringEngine {
         val ux = ex / eyeDist
         val uy = ey / eyeDist
         val touchesEyeAxisBorder = if (isSidewaysBox) touchesVerticalBorder else touchesHorizontalBorder
+        val eyeSpanRef = if (borderClippedFace && !isSidewaysBox) max(boxSpanAlongEyes, effectiveFullWidthPx) else boxSpanAlongEyes
         val maxEyeDistRatio = when {
-            borderClippedFace || (isSidewaysBox && touchesVerticalBorder && isGiantCloseup && hasAllFourLandmarks) -> 1.15f
+            borderClippedFace && !isSidewaysBox -> 0.78f
+            isSidewaysBox && touchesVerticalBorder && isGiantCloseup && hasAllFourLandmarks -> 1.15f
             isGiantCloseup && touchesEyeAxisBorder -> 0.80f
             else -> 0.68f
         }
-        if (eyeDist < boxSpanAlongEyes * 0.19f || eyeDist > boxSpanAlongEyes * maxEyeDistRatio) return false
+        if (eyeDist < boxSpanAlongEyes * 0.19f || eyeDist > eyeSpanRef * maxEyeDistRatio) return false
 
         // Orthonormal basis aligned with the face: u = left->right across eyes, v = downward perpendicular
         val vx = -uy
@@ -17495,7 +17509,9 @@ object FaceClusteringEngine {
         wholePhotoMlLabels: List<Pair<String, Float>>,
         hasLivingForegroundFace: Boolean,
         isPrintedPortraitLayout: Boolean = false,
-        hasPosterCue: Boolean = false
+        hasPosterCue: Boolean = false,
+        viewportPhotoCanvasOk: Boolean? = null,
+        originRealCameraOk: Boolean? = null
     ): Boolean {
         if (isPrintedPortraitLayout || hasPosterCue || !hasLivingForegroundFace) return false
         val nameLower = fileName.lowercase()
@@ -17522,26 +17538,24 @@ object FaceClusteringEngine {
             "9gag" in pathSegments ||
             "thumbnails" in pathSegments
         if (isRejectedMediaSource) return false
-        val isSnapchatPhotoCapture = nameLower.contains("snapchat")
-        val hasMultipleLivingFacesHint = wholePhotoMlLabels.count { (lbl, c) ->
-            c >= 0.55f && lbl.trim().lowercase() in setOf("selfie", "smile", "crowd", "team", "community", "vacation", "fun")
-        } >= 1
-        val maxScreenshotScore = when {
-            isSnapchatPhotoCapture -> 0.135f
-            hasMultipleLivingFacesHint -> 0.125f
-            else -> 0.110f
+        // Phase 4: Filename-agnostic pixel viewport + 5-way contrastive SigLIP 2 origin path!
+        if (originRealCameraOk != null) {
+            return (viewportPhotoCanvasOk != false) && originRealCameraOk
         }
-        // Negative/zero SigLIP screenshot cosine means the photo does NOT look like a screenshot at all!
+        if (viewportPhotoCanvasOk == false) return false
+        val hasMultipleLivingFacesHint = wholePhotoMlLabels.count { (lbl, c) ->
+            c >= 0.55f && lbl.trim().lowercase() in setOf(
+                "selfie", "smile", "crowd", "team", "community", "vacation", "fun",
+                "boat", "lake", "beach", "river", "person"
+            )
+        } >= 1
+        val maxScreenshotScore = if (hasMultipleLivingFacesHint) 0.135f else 0.115f
         if (screenshotSceneScore.isFinite() && screenshotSceneScore > maxScreenshotScore) return false
         val hasUiDocOrArtworkLabel = wholePhotoMlLabels.any { (label, confidence) ->
             val lo = label.trim().lowercase()
-            // Snapchat/messenger photo captures often include a single-line caption, "Reply to..." bar,
-            // or OS "Screenshot" tag over a full real camera photo; still reject all UI/doc/cartoon labels!
-            if ((isSnapchatPhotoCapture || hasMultipleLivingFacesHint) &&
-                (lo == "text" || lo == "font" || lo == "screenshot")
-            ) return@any false
-            if (lo == "poster" && isSnapchatPhotoCapture && hasMultipleLivingFacesHint &&
-                !isPrintedPortraitLayout && !hasPosterCue
+            if (hasMultipleLivingFacesHint &&
+                (lo == "text" || lo == "font" || lo == "screenshot" ||
+                    (lo == "poster" && !isPrintedPortraitLayout && !hasPosterCue))
             ) return@any false
             confidence >= 0.60f && lo in NON_PHOTO_SCREENSHOT_ML_LABELS
         }

@@ -125,7 +125,9 @@ object QwenRoleReasonerCore {
         val burstMotionState: Int = 0,
         /** Calibrated live Pass-1 SRS2 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
         val setTransformerProb: Float = -1f
-    )
+    ) {
+        val isEdgeClipped: Boolean get() = left <= 0.03f || right >= 0.97f
+    }
 
     /**
      * Personal-gallery prior computed right before calling Qwen (never persisted stale) so the VLM
@@ -301,8 +303,10 @@ object QwenRoleReasonerCore {
     ): Int {
         if (posterCue || faces.isEmpty()) return VERIFIED_MAX_EDGE
         val uncertain = faces.filter { it.gate == VlmFaceGate.UNCERTAIN.name }.ifEmpty { faces }
+        val hasEdgeClipped = uncertain.any { it.isEdgeClipped }
         val minRelW = uncertain.minOf { it.relW }
         return when {
+            hasEdgeClipped -> maxOf(640, VERIFIED_MAX_EDGE)
             minRelW >= LARGE_FACE_FAST_MIN_REL_WIDTH -> LARGE_FACE_FAST_MAX_EDGE // 512px
             minRelW >= 0.055f -> 640 // 31% fewer ViT tokens than 768px
             minRelW in 0.018f..0.036f -> HIGH_DETAIL_MAX_EDGE // 1024px for tiny faces
@@ -729,10 +733,14 @@ object QwenRoleReasonerCore {
             val shiftedProb = applyPriorShiftToProb(probability, galleryPrior, correctionStats)
             return reviewDecision(face, shiftedProb)
         }
-        // When calibrated SRS3 probability is present, blend SRS3 logit with clamped, prompt-aware Qwen logit
-        // (downweighting Qwen on tiny unreadable <0.025 faces where SRS3 has native-resolution signals!).
+        // When calibrated SRS probability is present, blend SRS logit with clamped, prompt-aware Qwen logit
+        // (downweighting Qwen on tiny unreadable <0.025 faces where SRS has native-resolution signals!).
+        // Never allow an outlier SRS score to mathematically veto a beforePrimary face when Qwen itself
+        // strongly votes Subject (`qp >= 0.78f`), and clamp edge-clipped SRS outliers to [0.15..0.95].
         if (face.setTransformerProb in 0f..1f) {
-            val sp = face.setTransformerProb.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+            if (face.beforePrimary && probability >= 0.78f) return VlmRoleDecision.KEEP
+            val spRaw = if (face.isEdgeClipped) face.setTransformerProb.coerceIn(0.15f, 0.95f) else face.setTransformerProb
+            val sp = spRaw.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
             val qp = probability.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
             val sLogit = kotlin.math.ln(sp / (1.0 - sp))
             val qLogitRaw = kotlin.math.ln(qp / (1.0 - qp))

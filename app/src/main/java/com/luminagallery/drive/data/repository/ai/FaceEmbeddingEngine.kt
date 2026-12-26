@@ -308,7 +308,10 @@ class FaceEmbeddingEngine(private val context: Context) {
         val yuNetConfidence: Float? = null,
         val scrfdConfidence: Float? = null,
         val meshConfirmed: Boolean = false,
-        val hasScrfdGeometry: Boolean = scrfdConfidence != null
+        val hasScrfdGeometry: Boolean = scrfdConfidence != null,
+        val unclippedWidthPx: Float = 0f,
+        val clippedEdge: Int = 0, // 0=NONE, 1=LEFT, 2=RIGHT, 3=TOP
+        val visibleWidthFrac: Float = 1f
     ) {
         val width: Float get() = (right - left).coerceAtLeast(0f)
         val height: Float get() = (bottom - top).coerceAtLeast(0f)
@@ -467,7 +470,10 @@ class FaceEmbeddingEngine(private val context: Context) {
                 nose = nose.scale(),
                 mouthLeft = mouthLeft.scale(),
                 mouthRight = mouthRight.scale(),
-                mouthBottom = mouthBottom.scale()
+                mouthBottom = mouthBottom.scale(),
+                unclippedWidthPx = if (unclippedWidthPx > 0f) unclippedWidthPx * scaleX else 0f,
+                clippedEdge = clippedEdge,
+                visibleWidthFrac = visibleWidthFrac
             )
         }
 
@@ -559,22 +565,18 @@ class FaceEmbeddingEngine(private val context: Context) {
                 val out = Bitmap.createBitmap(outputSize, outputSize, Bitmap.Config.ARGB_8888)
                 val canvas = Canvas(out)
                 val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                // Android Skia FILTER_BITMAP_FLAG uses single-tap 2x2 bilinear without mipmaps;
-                // when shrinking large portraits (>224px face, scale < 0.5f), box-filter halve the
-                // tight face ROI first to eliminate high-frequency skin/glasses aliasing!
-                var warpedViaBoxPyramid = false
-                if (scale in 1e-4f..0.499f && source.width >= 32 && source.height >= 32) {
-                    val det = transform.a * transform.a + transform.b * transform.b
-                    val corners = arrayOf(
-                        0f to 0f,
-                        outputSize.toFloat() to 0f,
-                        0f to outputSize.toFloat(),
-                        outputSize.toFloat() to outputSize.toFloat()
-                    )
-                    var minSx = Float.POSITIVE_INFINITY
-                    var minSy = Float.POSITIVE_INFINITY
-                    var maxSx = Float.NEGATIVE_INFINITY
-                    var maxSy = Float.NEGATIVE_INFINITY
+                val det = transform.a * transform.a + transform.b * transform.b
+                val corners = arrayOf(
+                    0f to 0f,
+                    outputSize.toFloat() to 0f,
+                    0f to outputSize.toFloat(),
+                    outputSize.toFloat() to outputSize.toFloat()
+                )
+                var minSx = Float.POSITIVE_INFINITY
+                var minSy = Float.POSITIVE_INFINITY
+                var maxSx = Float.NEGATIVE_INFINITY
+                var maxSy = Float.NEGATIVE_INFINITY
+                if (det > 1e-8f) {
                     for ((dx, dy) in corners) {
                         val rx = dx - transform.tx
                         val ry = dy - transform.ty
@@ -585,53 +587,87 @@ class FaceEmbeddingEngine(private val context: Context) {
                         if (sy < minSy) minSy = sy
                         if (sy > maxSy) maxSy = sy
                     }
+                }
+                val crossesAnyBorder = det > 1e-8f && (
+                    minSx < -1f || maxSx > source.width.toFloat() + 1f ||
+                        minSy < -1f || maxSy > source.height.toFloat() + 1f
+                    )
+                // Phase 2: Canonical-Space Bilateral Completion (u -> outputSize-1-u) handles
+                // border-clipped faces at EVERY scale (fixing the old `scale <= 0.499f` bug that
+                // fed a 50% black -1.0f slab into AdaFace/GlintR100 for all faces <= 224px!).
+                if (crossesAnyBorder && source.width >= 24 && source.height >= 24) {
+                    val pad = 8
+                    val x0 = floor(minSx).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val y0 = floor(minSy).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val x1 = ceil(maxSx).toInt().let { (it + pad).coerceAtMost(source.width) }
+                    val y1 = ceil(maxSy).toInt().let { (it + pad).coerceAtMost(source.height) }
+                    val roiW = x1 - x0
+                    val roiH = y1 - y0
+                    if (roiW >= 8 && roiH >= 8 && roiW.toLong() * roiH.toLong() <= 4_000_000L) {
+                        var curPx = IntArray(roiW * roiH)
+                        source.getPixels(curPx, 0, roiW, x0, y0, roiW, roiH)
+                        var curW = roiW
+                        var curH = roiH
+                        var factor = 1
+                        while (scale * factor < 0.5f && curW >= 32 && curH >= 32 && factor < 16) {
+                            val (nextPx, nextW, nextH) = halvePixelsBox2x2(curPx, curW, curH)
+                            curPx = nextPx
+                            curW = nextW
+                            curH = nextH
+                            factor *= 2
+                        }
+                        val adj = adjustTransformForBoxHalvedRoi(transform, x0, y0, factor)
+                        val adjDet = adj.a * adj.a + adj.b * adj.b
+                        val completed = canonicalBilateralCompletePixels(
+                            srcPx = curPx,
+                            srcW = curW,
+                            srcH = curH,
+                            outSize = outputSize,
+                            adjA = adj.a,
+                            adjB = adj.b,
+                            adjTx = adj.tx,
+                            adjTy = adj.ty,
+                            adjDet = adjDet
+                        )
+                        out.setPixels(completed, 0, outputSize, 0, 0, outputSize, outputSize)
+                        return@runCatching out
+                    }
+                }
+                // Non-border interior large portraits (>224px face, scale < 0.5f): 2x2 box-filter pyramid.
+                var warpedViaBoxPyramid = false
+                if (scale in 1e-4f..0.499f && source.width >= 32 && source.height >= 32 && det > 1e-8f) {
                     val pad = 16
-                    val crossesHorizBorder = minSx < 0f || maxSx > source.width.toFloat()
-                    val x0 = if (crossesHorizBorder) floor(minSx).toInt() - pad else floor(minSx).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
-                    val y0 = if (crossesHorizBorder) floor(minSy).toInt() - pad else floor(minSy).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
-                    val x1 = if (crossesHorizBorder) ceil(maxSx).toInt() + pad else ceil(maxSx).toInt().let { (it + pad).coerceAtMost(source.width) }
-                    val y1 = if (crossesHorizBorder) ceil(maxSy).toInt() + pad else ceil(maxSy).toInt().let { (it + pad).coerceAtMost(source.height) }
+                    val x0 = floor(minSx).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val y0 = floor(minSy).toInt().coerceAtLeast(0).let { (it - pad).coerceAtLeast(0) }
+                    val x1 = ceil(maxSx).toInt().let { (it + pad).coerceAtMost(source.width) }
+                    val y1 = ceil(maxSy).toInt().let { (it + pad).coerceAtMost(source.height) }
                     val roiW = x1 - x0
                     val roiH = y1 - y0
                     if (roiW >= 16 && roiH >= 16 && roiW.toLong() * roiH.toLong() <= 4_000_000L) {
-                        var mirrorRoiBmp: Bitmap? = null
-                        try {
-                            var curPx = IntArray(roiW * roiH)
-                            if (crossesHorizBorder) {
-                                mirrorRoiBmp = BorderReflectionHelper.extractMirrorPaddedRoi(source, x0, y0, x1, y1)
-                                mirrorRoiBmp.getPixels(curPx, 0, roiW, 0, 0, roiW, roiH)
-                            } else {
-                                source.getPixels(curPx, 0, roiW, x0, y0, roiW, roiH)
+                        var curPx = IntArray(roiW * roiH)
+                        source.getPixels(curPx, 0, roiW, x0, y0, roiW, roiH)
+                        var curW = roiW
+                        var curH = roiH
+                        var factor = 1
+                        while (scale * factor < 0.5f && curW >= 32 && curH >= 32 && factor < 16) {
+                            val (nextPx, nextW, nextH) = halvePixelsBox2x2(curPx, curW, curH)
+                            curPx = nextPx
+                            curW = nextW
+                            curH = nextH
+                            factor *= 2
+                        }
+                        if (factor > 1) {
+                            val halvedBmp = Bitmap.createBitmap(curW, curH, Bitmap.Config.ARGB_8888).also {
+                                it.setPixels(curPx, 0, curW, 0, 0, curW, curH)
                             }
-                            var curW = roiW
-                            var curH = roiH
-                            var factor = 1
-                            while (scale * factor < 0.5f && curW >= 32 && curH >= 32 && factor < 16) {
-                                val (nextPx, nextW, nextH) = halvePixelsBox2x2(curPx, curW, curH)
-                                curPx = nextPx
-                                curW = nextW
-                                curH = nextH
-                                factor *= 2
+                            try {
+                                val adjusted = adjustTransformForBoxHalvedRoi(transform, x0, y0, factor)
+                                val matrix = Matrix().apply { setValues(adjusted.toMatrixValues()) }
+                                canvas.drawBitmap(halvedBmp, matrix, paint)
+                                warpedViaBoxPyramid = true
+                            } finally {
+                                halvedBmp.recycle()
                             }
-                            if (factor > 1 || crossesHorizBorder) {
-                                val halvedBmp = if (factor == 1 && mirrorRoiBmp != null) {
-                                    mirrorRoiBmp
-                                } else {
-                                    Bitmap.createBitmap(curW, curH, Bitmap.Config.ARGB_8888).also {
-                                        it.setPixels(curPx, 0, curW, 0, 0, curW, curH)
-                                    }
-                                }
-                                try {
-                                    val adjusted = adjustTransformForBoxHalvedRoi(transform, x0, y0, factor)
-                                    val matrix = Matrix().apply { setValues(adjusted.toMatrixValues()) }
-                                    canvas.drawBitmap(halvedBmp, matrix, paint)
-                                    warpedViaBoxPyramid = true
-                                } finally {
-                                    if (halvedBmp !== mirrorRoiBmp) halvedBmp.recycle()
-                                }
-                            }
-                        } finally {
-                            mirrorRoiBmp?.recycle()
                         }
                     }
                 }
@@ -674,9 +710,18 @@ class FaceEmbeddingEngine(private val context: Context) {
         paddingFactor: Float = AVATAR_PADDING_FACTOR,
         outputSize: Int = AVATAR_SIZE_PX
     ): Bitmap? = runCatching {
-        val cx = candidate.centerX
+        val effWidth = if (candidate.clippedEdge != 0 && candidate.unclippedWidthPx > candidate.width) {
+            candidate.unclippedWidthPx
+        } else {
+            candidate.width
+        }
+        val cx = when (candidate.clippedEdge) {
+            1 -> candidate.right - effWidth * 0.5f
+            2 -> candidate.left + effWidth * 0.5f
+            else -> candidate.centerX
+        }
         val cy = candidate.centerY
-        val baseSize = max(candidate.width, candidate.height).coerceAtLeast(16f)
+        val baseSize = max(effWidth, candidate.height).coerceAtLeast(16f)
         val cropSpan = baseSize * paddingFactor
 
         val eye1 = candidate.leftEye
@@ -1428,6 +1473,135 @@ class FaceEmbeddingEngine(private val context: Context) {
                 tx = transform.a * x0f - transform.b * y0f + transform.tx,
                 ty = transform.b * x0f + transform.a * y0f + transform.ty
             )
+        }
+
+        /**
+         * Phase 2: Canonical-Space Bilateral Completion (`u -> outSize - 1 - u`).
+         *
+         * Warps ONLY real in-bounds source pixels into `[outSize x outSize]` using inverse
+         * similarity transform `(adjA, adjB, adjTx, adjTy)` via bilinear sampling, then completes
+         * every out-of-bounds pixel from its canonical bilateral mirror `(outSize - 1 - u, v)`
+         * with a 3-pixel linear feather ramp across the validity seam (and edge-clamp fallback
+         * for non-symmetric clips like a cropped forehead).
+         */
+        internal fun canonicalBilateralCompletePixels(
+            srcPx: IntArray,
+            srcW: Int,
+            srcH: Int,
+            outSize: Int,
+            adjA: Float,
+            adjB: Float,
+            adjTx: Float,
+            adjTy: Float,
+            adjDet: Float
+        ): IntArray {
+            val n = outSize * outSize
+            val out = IntArray(n)
+            val valid = BooleanArray(n)
+            if (srcW < 2 || srcH < 2 || adjDet <= 1e-8f) return out
+            val maxX = (srcW - 1).toFloat()
+            val maxY = (srcH - 1).toFloat()
+
+            for (v in 0 until outSize) {
+                val ry = v.toFloat() - adjTy
+                val rowOff = v * outSize
+                for (u in 0 until outSize) {
+                    val rx = u.toFloat() - adjTx
+                    val sx = (adjA * rx + adjB * ry) / adjDet
+                    val sy = (-adjB * rx + adjA * ry) / adjDet
+                    if (sx in 0f..maxX && sy in 0f..maxY) {
+                        val ix0 = sx.toInt().coerceIn(0, srcW - 1)
+                        val iy0 = sy.toInt().coerceIn(0, srcH - 1)
+                        val ix1 = (ix0 + 1).coerceAtMost(srcW - 1)
+                        val iy1 = (iy0 + 1).coerceAtMost(srcH - 1)
+                        val fx = (sx - ix0).coerceIn(0f, 1f)
+                        val fy = (sy - iy0).coerceIn(0f, 1f)
+                        val c00 = srcPx[iy0 * srcW + ix0]
+                        val c10 = srcPx[iy0 * srcW + ix1]
+                        val c01 = srcPx[iy1 * srcW + ix0]
+                        val c11 = srcPx[iy1 * srcW + ix1]
+                        val w00 = (1f - fx) * (1f - fy)
+                        val w10 = fx * (1f - fy)
+                        val w01 = (1f - fx) * fy
+                        val w11 = fx * fy
+                        val r = (w00 * ((c00 ushr 16) and 0xFF) + w10 * ((c10 ushr 16) and 0xFF) +
+                            w01 * ((c01 ushr 16) and 0xFF) + w11 * ((c11 ushr 16) and 0xFF)).toInt().coerceIn(0, 255)
+                        val g = (w00 * ((c00 ushr 8) and 0xFF) + w10 * ((c10 ushr 8) and 0xFF) +
+                            w01 * ((c01 ushr 8) and 0xFF) + w11 * ((c11 ushr 8) and 0xFF)).toInt().coerceIn(0, 255)
+                        val b = (w00 * (c00 and 0xFF) + w10 * (c10 and 0xFF) +
+                            w01 * (c01 and 0xFF) + w11 * (c11 and 0xFF)).toInt().coerceIn(0, 255)
+                        out[rowOff + u] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        valid[rowOff + u] = true
+                    }
+                }
+            }
+
+            // Fill missing horizontal border pixels via canonical bilateral mirror (u -> outSize - 1 - u)
+            // with 3-pixel linear feather ramp across the validity seam.
+            for (v in 0 until outSize) {
+                val rowOff = v * outSize
+                for (u in 0 until outSize) {
+                    if (valid[rowOff + u]) continue
+                    val mu = (outSize - 1) - u
+                    if (valid[rowOff + mu]) {
+                        val mp = out[rowOff + mu]
+                        var nearestDist = 999
+                        var nearestPx = mp
+                        for (d in 1..3) {
+                            if (u - d >= 0 && valid[rowOff + u - d]) {
+                                nearestDist = d; nearestPx = out[rowOff + u - d]; break
+                            }
+                            if (u + d < outSize && valid[rowOff + u + d]) {
+                                nearestDist = d; nearestPx = out[rowOff + u + d]; break
+                            }
+                        }
+                        out[rowOff + u] = if (nearestDist <= 3) {
+                            val t = nearestDist / 4f
+                            val r = (((nearestPx ushr 16) and 0xFF) * (1f - t) + ((mp ushr 16) and 0xFF) * t).toInt().coerceIn(0, 255)
+                            val g = (((nearestPx ushr 8) and 0xFF) * (1f - t) + ((mp ushr 8) and 0xFF) * t).toInt().coerceIn(0, 255)
+                            val b = ((nearestPx and 0xFF) * (1f - t) + (mp and 0xFF) * t).toInt().coerceIn(0, 255)
+                            (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                        } else mp
+                        valid[rowOff + u] = true
+                    }
+                }
+            }
+
+            // Edge-clamp fallback for any remaining invalid pixels (e.g., top-clipped forehead).
+            var firstValidRow = -1
+            for (v in 0 until outSize) {
+                val rowOff = v * outSize
+                var firstValid = -1
+                for (u in 0 until outSize) {
+                    if (valid[rowOff + u]) { firstValid = u; break }
+                }
+                if (firstValid >= 0) {
+                    if (firstValidRow < 0) firstValidRow = v
+                    val fillL = out[rowOff + firstValid]
+                    for (u in 0 until firstValid) { out[rowOff + u] = fillL; valid[rowOff + u] = true }
+                    var cur = fillL
+                    for (u in firstValid until outSize) {
+                        if (valid[rowOff + u]) cur = out[rowOff + u] else { out[rowOff + u] = cur; valid[rowOff + u] = true }
+                    }
+                }
+            }
+            if (firstValidRow > 0) {
+                val srcOff = firstValidRow * outSize
+                for (v in 0 until firstValidRow) {
+                    System.arraycopy(out, srcOff, out, v * outSize, outSize)
+                }
+            }
+            if (firstValidRow >= 0) {
+                var lastValidRow = firstValidRow
+                for (v in outSize - 1 downTo firstValidRow) {
+                    if (valid[v * outSize]) { lastValidRow = v; break }
+                }
+                val srcOff = lastValidRow * outSize
+                for (v in (lastValidRow + 1) until outSize) {
+                    System.arraycopy(out, srcOff, out, v * outSize, outSize)
+                }
+            }
+            return out
         }
 
         private val DARK_NEON_GAMMA_LUT: IntArray = IntArray(256) { i ->
