@@ -473,7 +473,7 @@ object AnimalTaxonomy {
         val deferGroupAnimalToJury = deferAmbiguousToJury &&
             isConfirmedHumanGroupScene &&
             wholePhotoIsNonAnimal &&
-            (yoloPersonScore >= 0.24f || (neuralFaceConfidence >= 0.70f && crop.dominantMass < 0.45f))
+            (yoloPersonScore >= 0.24f || neuralFaceConfidence >= 0.64f)
         val groupPrimateConflictWithoutJury = !deferAmbiguousToJury &&
             isConfirmedHumanGroupScene &&
             wholePhoto != null &&
@@ -487,7 +487,7 @@ object AnimalTaxonomy {
 
         val minPrimateVeto = when {
             deferAmbiguousToJury && yoloPersonScore >= 0.65f && neuralFaceConfidence >= 0.72f -> 0.65f
-            deferGroupAnimalToJury -> 0.40f
+            deferGroupAnimalToJury -> 0.78f
             groupPrimateConflictWithoutJury -> 0.78f
             else -> 0.10f
         }

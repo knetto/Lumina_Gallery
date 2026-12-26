@@ -177,7 +177,7 @@ class ScanSpeedOptimizationTest {
                 isFlagshipR50 = true,
                 rawFeatureNorm = 23f,
                 isSideProfileOnly = false,
-                faceRelWidth = 0.08f
+                faceRelWidth = 0.095f
             )
         )
         // Tiny sharp frontal background speck skips DINOv2 ViT
@@ -286,7 +286,7 @@ class ScanSpeedOptimizationTest {
                 deferredInsideAnimalVeto = false
             )
         )
-        // Medium 14% portrait without depth relief must run wide crop (prevents framed paintings slipping through)
+        // Small 9% portrait without depth relief must run wide crop (prevents framed paintings slipping through)
         assertFalse(
             SmartRecognitionManager.shouldAllowSiglipTightFastPath(
                 hasStrongLivingCorroboration = true,
@@ -295,7 +295,7 @@ class ScanSpeedOptimizationTest {
                 hasDepthMap = false,
                 isDepthFlatPlane = false,
                 isFlushOrRecessedInWall = false,
-                faceRelWidth = 0.14f,
+                faceRelWidth = 0.09f,
                 deferredDepictedVeto = false,
                 hasPrintCue = false,
                 deferredLocalToyVeto = false,
@@ -330,7 +330,7 @@ class ScanSpeedOptimizationTest {
                 hasDepthMap = false,
                 isDepthFlatPlane = false,
                 isFlushOrRecessedInWall = false,
-                faceRelWidth = 0.08f,
+                faceRelWidth = 0.095f,
                 deferredDepictedVeto = false,
                 hasPrintCue = false,
                 deferredLocalToyVeto = false,
@@ -887,7 +887,7 @@ class ScanSpeedOptimizationTest {
                 isSemanticOnGpu = true,
                 detectedMlFaceCount = 1,
                 isVideo = false,
-                thermalStatus = 1,
+                thermalStatus = 2,
                 batteryTempC = 34.0f
             )
         )
@@ -897,7 +897,7 @@ class ScanSpeedOptimizationTest {
                 detectedMlFaceCount = 1,
                 isVideo = false,
                 thermalStatus = 0,
-                batteryTempC = 38.0f
+                batteryTempC = 38.6f
             )
         )
         assertFalse(

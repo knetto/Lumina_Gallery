@@ -2666,7 +2666,8 @@ object FaceClusteringEngine {
         val isDistantBystander: Boolean = false,
         val sceneType: PhotoSceneType = PhotoSceneType.STANDARD_OR_CROWD,
         val isAnonymousCrowd: Boolean = false,
-        val roleProb: Float = -1f
+        val roleProb: Float = -1f,
+        val rawRoleProb: Float = -1f
     )
 
     internal enum class SemanticGroupRoleAction {
@@ -18418,7 +18419,8 @@ object FaceClusteringEngine {
             if (c.isNamedOrFavorited || c.isUserConfirmed) continue
             if (c.ageBand == FaceAgeBand.INFANT_OR_TODDLER) continue
             if (!isArcFace512(c.embedding.size)) continue
-            // Protect high-confidence Pass-1 / SRS2 subjects while allowing demotion of lone low-roleProb leaks.
+            // Protect explicit Qwen Pass-2 rescues (unless in a crowd/stage venue) and high-confidence Pass-1 subjects.
+            if (c.isVlmRescuedSubject && !c.isCrowdOrStageOrVenueScene) continue
             if (c.roleProb >= 0.72f && !c.isDegradedNoDrift) continue
             val loneLowRoleProbLeak = c.photoActiveFaceCount == 1 &&
                 c.roleProb in 0f..0.42f &&
@@ -18447,7 +18449,7 @@ object FaceClusteringEngine {
                         (c.photoActiveFaceCount >= 8 && relW < 0.085f)
                 // Degraded no-drift singletons (blur, hair crop, neon cast, border-clipped, low-norm)
                 // that never matched a second photo anywhere in the library!
-                c.isDegradedNoDrift && (relW < 0.24f || c.qualityScore < 0.72f) -> true
+                !c.isVlmRescuedSubject && c.isDegradedNoDrift && (relW < 0.24f || c.qualityScore < 0.72f) -> true
                 c.isCrowdOrStageOrVenueScene ->
                     loneLowRoleProbLeak ||
                         (c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || isSmallBorderSliver))

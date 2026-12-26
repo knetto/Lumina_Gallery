@@ -137,7 +137,7 @@ class QwenReplayTest {
     @Test fun burstPlannerTiming() {
         for (size in listOf(64, 4096)) {
             val payload = Core.VlmPhotoReviewPayload("test", 0, 0, false, false, emptyList())
-            val items = List(size) { Core.BurstReviewCandidate("p$it", "a", (it + 1) * 20000L, 123L, payload) }
+            val items = List(size) { Core.BurstReviewCandidate("p$it", "a", (it + 1) * 60000L, 123L, payload) }
             val timings = List(15) {
                 kotlin.system.measureNanoTime { check(Core.selectBurstKeyframesAndSiblings(items).keyframeItemIds.size == size) }
             }.drop(5).sorted()

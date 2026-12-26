@@ -361,16 +361,32 @@ internal object SubjectVerificationJury {
         if (seatedGroupBodyClearFace) return true
         // Branch 4: clear full back-row faces in a confirmed large posed group photo whose bodies
         // are completely occluded behind front rows (yoloPersonScore == 0.00).
-        return isConfirmedLargePosedGroupPeer &&
+        if (isConfirmedLargePosedGroupPeer &&
             scrfdConfidence >= 0.74f &&
             realHumanProb >= 0.76f &&
             topNonHumanProb <= 0.10f &&
             tightRealHumanScore >= 0.072f &&
             ((clearFaceOccProb >= 0.60f && clearFaceOccProb >= dominantOccProb * 2.5f) ||
+                (scrfdConfidence >= 0.82f &&
+                    realHumanProb >= 0.82f &&
+                    dominantOccProb <= 0.25f &&
+                    clearFaceOccProb >= dominantOccProb * 2.0f) ||
                 (dualDetectorCorroborated &&
                     clearFaceOccProb >= 0.48f &&
                     dominantOccProb <= 0.36f &&
                     clearFaceOccProb >= dominantOccProb * 1.50f))
+        ) {
+            return true
+        }
+        // Branch 5: high-certainty neural face in a confirmed human group scene with landslide
+        // SigLIP-2 consensus and OOD-safe occlusion ratio (fixes tiny group faces where closed-world
+        // OOD null mass depresses raw clearFaceOccProb below 0.60 even when dominantOccProb is low).
+        return confirmedHumanGroupScene &&
+            scrfdConfidence >= 0.84f &&
+            realHumanProb >= 0.80f &&
+            topNonHumanProb <= 0.10f &&
+            dominantOccProb <= 0.30f &&
+            clearFaceOccProb >= dominantOccProb * 1.5f
     }
 
     /**

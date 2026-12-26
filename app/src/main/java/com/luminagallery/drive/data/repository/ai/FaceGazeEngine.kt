@@ -324,10 +324,10 @@ internal class FaceGazeEngine(private val context: Context) {
                 isQuantizedInt8 = false,
                 hasStaticShape = true,
                 minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
-                enableWebGpu = false,
+                enableWebGpu = true,
                 context = context,
                 modelKey = MODEL_ASSET_NAME,
-                enableQnnHtp = false
+                enableQnnHtp = true
             )
             inputName = created.inputNames.firstOrNull() ?: "input"
             session = created

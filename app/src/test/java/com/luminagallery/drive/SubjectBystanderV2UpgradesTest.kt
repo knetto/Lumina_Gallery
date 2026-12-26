@@ -366,8 +366,8 @@ class SubjectBystanderV2UpgradesTest {
     }
 
     @Test
-    fun `SRS2 binary loads cleanly, is permutation equivariant, and reacts to foreground car anchor`() {
-        assertTrue("Packaged /lumina/scene_role_set_transformer_v2.bin must load!", SceneRoleSetTransformer.isAvailable)
+    fun `SRS3 binary loads cleanly, is permutation equivariant, mirror invariant, and reacts to foreground car anchor`() {
+        assertTrue("Packaged /lumina/scene_role_set_transformer_v3.bin must load!", SceneRoleSetTransformer.isAvailable)
         val fA = FaceClusteringEngine.FaceSalienceInput(
             index = 0,
             box = PersonMemoryEngine.FaceBox(0.35f, 0.25f, 0.55f, 0.50f),
@@ -400,6 +400,13 @@ class SubjectBystanderV2UpgradesTest {
         assertEquals("Permutation equivariance failed for face B", pAB[1], pBA[0], 1e-4f)
         assertTrue("Expected clear foreground subject A > distant bystander B (A=${pAB[0]}, B=${pAB[1]})", pAB[0] > pAB[1] + 0.30f)
 
+        // Horizontal mirror invariance (|cx - 0.5|)
+        val fAMir = fA.copy(box = PersonMemoryEngine.FaceBox(1f - fA.box.right, fA.box.top, 1f - fA.box.left, fA.box.bottom))
+        val fBMir = fB.copy(box = PersonMemoryEngine.FaceBox(1f - fB.box.right, fB.box.top, 1f - fB.box.left, fB.box.bottom))
+        val pMir = SceneRoleSetTransformer.scoreSceneFaces(listOf(fAMir, fBMir))!!
+        assertEquals("Mirror invariance failed for face A", pAB[0], pMir[0], 1e-4f)
+        assertEquals("Mirror invariance failed for face B", pAB[1], pMir[1], 1e-4f)
+
         // Foreground car/exhibit anchor: giant closer car behind spectator stays firmly bystander (< 0.44)
         val specWithCar = fB.copy(
             box = PersonMemoryEngine.FaceBox(0.72f, 0.10f, 0.77f, 0.16f),
@@ -413,35 +420,110 @@ class SubjectBystanderV2UpgradesTest {
     }
 
     @Test
-    fun `SRS2 Kotlin forwardLogits matches PyTorch reference within 1e-4`() {
-        val fixtureFile = java.io.File("build/eval/srs2_parity_fixture.json")
+    fun `SRS3 Kotlin forwardEnsembleLogits matches PyTorch reference within 1e-3`() {
+        val fixtureFile = java.io.File("build/eval/srs3_parity_fixture.json")
             .takeIf { it.isFile }
-            ?: java.io.File("../build/eval/srs2_parity_fixture.json").takeIf { it.isFile }
+            ?: java.io.File("../build/eval/srs3_parity_fixture.json").takeIf { it.isFile }
             ?: return
         val bytes = SceneRoleSetTransformer::class.java
-            .getResourceAsStream("/lumina/scene_role_set_transformer_v2.bin")!!.use { it.readBytes() }
+            .getResourceAsStream("/lumina/scene_role_set_transformer_v3.bin")!!.use { it.readBytes() }
         val w = SceneRoleSetTransformer.decodeWeights(bytes)!!
         val doc = kotlinx.serialization.json.Json.parseToJsonElement(fixtureFile.readText())
             as kotlinx.serialization.json.JsonObject
-        val xRows = doc["X"] as kotlinx.serialization.json.JsonArray
+        val xFaceRows = doc["X_face"] as kotlinx.serialization.json.JsonArray
+        val xSceneRow = doc["X_scene"] as kotlinx.serialization.json.JsonArray
         val expectedLogits = (doc["logits"] as kotlinx.serialization.json.JsonArray).map {
             (it as kotlinx.serialization.json.JsonPrimitive).content.toFloat()
         }
         val nFaces = expectedLogits.size
-        val flatX = FloatArray(xRows.size * w.dIn)
-        for (r in xRows.indices) {
-            val row = xRows[r] as kotlinx.serialization.json.JsonArray
-            for (c in 0 until w.dIn) {
-                flatX[r * w.dIn + c] = (row[c] as kotlinx.serialization.json.JsonPrimitive).content.toFloat()
+        val flatFace = FloatArray(xFaceRows.size * w.dFace)
+        for (r in xFaceRows.indices) {
+            val row = xFaceRows[r] as kotlinx.serialization.json.JsonArray
+            for (c in 0 until w.dFace) {
+                flatFace[r * w.dFace + c] = (row[c] as kotlinx.serialization.json.JsonPrimitive).content.toFloat()
             }
         }
-        val actualLogits = SceneRoleSetTransformer.forwardLogits(w, flatX, nFaces)
+        val sceneVec = FloatArray(w.dScene) { c ->
+            (xSceneRow[c] as kotlinx.serialization.json.JsonPrimitive).content.toFloat()
+        }
+        val actualLogits = SceneRoleSetTransformer.forwardEnsembleLogits(w, flatFace, sceneVec, nFaces)
         var maxDiff = 0f
         for (i in 0 until nFaces) {
             val diff = abs(actualLogits[i] - expectedLogits[i])
             if (diff > maxDiff) maxDiff = diff
         }
-        assertTrue("PyTorch vs Kotlin SRS2 logit maxDiff=$maxDiff exceeded 1e-3!", maxDiff < 1e-3f)
+        assertTrue("PyTorch vs Kotlin SRS3 logit maxDiff=$maxDiff exceeded 1e-3!", maxDiff < 1e-3f)
+    }
+
+    @Test
+    fun `v250 Jury Branch 5 overrides OOD occlusion dip on high-certainty group face`() {
+        val ok = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.isStrongClearFaceCorroborated(
+            isMaskedOrHeavilyOccluded = false,
+            scrfdConfidence = 0.86f,
+            landmarkCompletenessCount = 5,
+            yoloPersonScore = 0.25f,
+            matchedPersonHeight = 0.12f,
+            confirmedHumanGroupScene = true,
+            realHumanProb = 0.84f,
+            topNonHumanProb = 0.06f,
+            clearFaceOccProb = 0.42f,
+            dominantOccProb = 0.24f,
+            tightRealHumanScore = 0.075f
+        )
+        assertTrue("Expected Branch 5 to rescue high-certainty human group face", ok)
+        val blocked = com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.isStrongClearFaceCorroborated(
+            isMaskedOrHeavilyOccluded = false,
+            scrfdConfidence = 0.86f,
+            landmarkCompletenessCount = 5,
+            yoloPersonScore = 0.25f,
+            matchedPersonHeight = 0.12f,
+            confirmedHumanGroupScene = false,
+            realHumanProb = 0.84f,
+            topNonHumanProb = 0.06f,
+            clearFaceOccProb = 0.42f,
+            dominantOccProb = 0.24f,
+            tightRealHumanScore = 0.075f
+        )
+        assertFalse("Branch 5 must not fire outside confirmed human group scenes", blocked)
+    }
+
+    @Test
+    fun `v250 dominant foreground object includes animals and vlmr protects rescued singletons`() {
+        val animal = SemanticSegmentationEngine.SceneAnimal(
+            box = PersonMemoryEngine.FaceBox(0.20f, 0.20f, 0.80f, 0.85f),
+            score = 0.91f,
+            cocoClassId = 16
+        )
+        val overview = SemanticSegmentationEngine.SceneOverview(
+            persons = emptyList(),
+            animals = listOf(animal)
+        )
+        val (area, _) = SemanticSegmentationEngine.computeDominantForegroundObject(overview, depthMap = null)
+        assertTrue("Expected dominant foreground animal area > 0.35, got $area", area > 0.35f)
+
+        val emb = FloatArray(512) { i -> if (i == 0) 1f else 0f }
+        val otherEmb = FloatArray(512) { i -> if (i == 1) 1f else 0f }
+        val vlmrNormal = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "vlmr_keep",
+            faceId = "f1",
+            itemId = "i1",
+            embedding = emb,
+            bboxLeft = 0.40f, bboxTop = 0.30f, bboxRight = 0.45f, bboxBottom = 0.38f,
+            qualityScore = 0.40f,
+            photoActiveFaceCount = 4,
+            isCrowdOrStageOrVenueScene = false,
+            isDegradedNoDrift = true,
+            isVlmRescuedSubject = true,
+            roleProb = 0.35f
+        )
+        val vlmrCrowd = vlmrNormal.copy(personId = "vlmr_crowd", faceId = "f2", isCrowdOrStageOrVenueScene = true)
+        val demoted = FaceClusteringEngine.findUncorroboratedSingleShotBystanderClusters(
+            candidates = listOf(vlmrNormal, vlmrCrowd),
+            referenceEmbeddings = listOf(otherEmb),
+            totalIndexedPhotos = 100
+        )
+        assertFalse("vlmr rescue in normal scene must be protected", demoted.any { it.personId == "vlmr_keep" })
+        assertTrue("vlmr rescue in crowd scene may still be demoted", demoted.any { it.personId == "vlmr_crowd" })
     }
 
     @Test

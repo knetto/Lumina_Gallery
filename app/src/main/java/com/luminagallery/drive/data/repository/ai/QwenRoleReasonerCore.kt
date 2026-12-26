@@ -35,14 +35,14 @@ object QwenRoleReasonerCore {
     const val LARGE_FACE_FAST_MIN_REL_WIDTH: Float = 0.08f
     const val HIGH_DETAIL_MAX_EDGE: Int = 1024
     const val MAX_VLM_FACES_PER_PHOTO: Int = 24
-    const val BURST_TIME_WINDOW_MS: Long = 15_000L
-    const val BURST_MAX_DHASH_HAMMING: Int = 10
+    const val BURST_TIME_WINDOW_MS: Long = 45_000L
+    const val BURST_MAX_DHASH_HAMMING: Int = 12
     const val SIBLING_MIN_IOU: Float = 0.35f
     const val SIBLING_SUBSET_MIN_IOU: Float = 0.32f
 
     const val MIN_DEVICE_TOTAL_RAM_BYTES: Long = 7_000_000_000L
     /** Total RAM required to safely enable 2-slot continuous batching (`-np 2`) alongside Android & UI. */
-    const val PARALLEL_2SLOT_MIN_TOTAL_RAM_BYTES: Long = 10_000_000_000L
+    const val PARALLEL_2SLOT_MIN_TOTAL_RAM_BYTES: Long = 7_500_000_000L
     const val PARALLEL_2SLOT_MIN_AVAIL_RAM_BYTES: Long = 2_200_000_000L
     const val MIN_AVAILABLE_RAM_BYTES: Long = 1_800_000_000L
     /** Floor once the ~1.9 GB model is already loaded; [MIN_AVAILABLE_RAM_BYTES] only applies before that. */
@@ -157,7 +157,11 @@ object QwenRoleReasonerCore {
         val seededFromLibrary: Boolean = false,
         val hasDominantPetOrNonFace: Boolean = false,
         /** Real-device end-to-end Qwen inference duration in milliseconds (populated after review). */
-        val inferenceMs: Long? = null
+        val inferenceMs: Long? = null,
+        /** Optional SigLIP-2 scene routing signal (`denseCrowd + incidentalScenic - posedGroup - candidGroup`). */
+        val sceneCrowdMargin: Float = Float.NaN,
+        /** Optional largest non-person foreground exhibit/animal area in `[0..1]`. */
+        val dominantFgObjArea: Float = 0f
     )
 
     sealed interface VlmRunAllowance {
@@ -292,10 +296,13 @@ object QwenRoleReasonerCore {
         posterCue: Boolean = false
     ): Int {
         if (posterCue || faces.isEmpty()) return VERIFIED_MAX_EDGE
-        return if (faces.all { it.relW >= LARGE_FACE_FAST_MIN_REL_WIDTH }) {
-            LARGE_FACE_FAST_MAX_EDGE
-        } else {
-            VERIFIED_MAX_EDGE
+        val uncertain = faces.filter { it.gate == VlmFaceGate.UNCERTAIN.name }.ifEmpty { faces }
+        val minRelW = uncertain.minOf { it.relW }
+        return when {
+            minRelW >= LARGE_FACE_FAST_MIN_REL_WIDTH -> LARGE_FACE_FAST_MAX_EDGE // 512px
+            minRelW >= 0.055f -> 640 // 31% fewer ViT tokens than 768px
+            minRelW in 0.018f..0.036f -> HIGH_DETAIL_MAX_EDGE // 1024px for tiny faces
+            else -> VERIFIED_MAX_EDGE // 768px
         }
     }
 
@@ -316,7 +323,9 @@ object QwenRoleReasonerCore {
      * members (`97.4% -> 57.1%` recall!). When no gallery priors exist, returns the clean base prompt.
      */
     fun shouldUseDenseCrowdPrompt(payload: VlmPhotoReviewPayload): Boolean =
-        payload.hasNoFg || payload.scenePersonCount >= 5
+        payload.hasNoFg ||
+            payload.dominantFgObjArea >= 0.12f ||
+            (if (payload.sceneCrowdMargin.isFinite()) payload.sceneCrowdMargin > 0f else payload.scenePersonCount >= 8)
 
     /**
      * Surgical `v4b` crowd, parade & foreground-occluder prompt: cuts bystander false positives by
@@ -666,14 +675,17 @@ object QwenRoleReasonerCore {
             val shiftedProb = applyPriorShiftToProb(probability, galleryPrior, correctionStats)
             return reviewDecision(face, shiftedProb)
         }
-        // When calibrated SRS2 probability is present, combine SRS2 logit + Qwen logit (alpha = 0.50;
-        // verified 88.10% / 75 errs on sealed LOCKED V2-126, beating old 17-weight ceiling 87.78% / 77 errs!).
+        // When calibrated SRS3 probability is present, blend SRS3 logit with clamped, prompt-aware Qwen logit
+        // (downweighting Qwen on tiny unreadable <0.025 faces where SRS3 has native-resolution signals!).
         if (face.setTransformerProb in 0f..1f) {
             val sp = face.setTransformerProb.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
             val qp = probability.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
             val sLogit = kotlin.math.ln(sp / (1.0 - sp))
-            val qLogit = kotlin.math.ln(qp / (1.0 - qp))
-            val blended = (0.50 * sLogit + 0.50 * qLogit).toFloat() +
+            val qLogitRaw = kotlin.math.ln(qp / (1.0 - qp))
+            val qLogit = (qLogitRaw / 1.45).coerceIn(-4.0, 4.0)
+            val wQ = if (face.relW < 0.025f) 0.35 else 0.50
+            val wS = 1.0 - wQ
+            val blended = (wS * sLogit + wQ * qLogit).toFloat() +
                 galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
             val predSubject = blended >= 0f
             return when {
@@ -1036,13 +1048,15 @@ object QwenRoleReasonerCore {
         parallelSlots: Int = 1
     ): List<String> = buildList {
         val slots = parallelSlots.coerceIn(1, 2)
-        val totalCtx = 3072 * slots
+        val totalCtx = 2048 * slots
         add(serverPath)
         add("-m"); add(modelPath)
         add("--mmproj"); add(mmprojPath)
         add("--host"); add("127.0.0.1")
         add("--port"); add(port.toString())
         add("-c"); add(totalCtx.toString())
+        add("--cache-type-k"); add("q8_0")
+        add("--cache-type-v"); add("q8_0")
         add("-np"); add(slots.toString())
         add("-t"); add(threads.toString())
         if (useVulkanGpu) {

@@ -972,14 +972,14 @@ class SubjectAndGroupAccuracyV2Test {
             )
         )
         assertFalse(
-            "Weak YOLO body (0.50) single-detector candidate must stay rejected",
+            "Weak YOLO body (0.50) outside confirmed group scene must stay rejected",
             SubjectVerificationJury.isStrongClearFaceCorroborated(
                 isMaskedOrHeavilyOccluded = false,
                 scrfdConfidence = 0.86f,
                 landmarkCompletenessCount = 4,
                 yoloPersonScore = 0.50f,
                 matchedPersonHeight = 0.10f,
-                confirmedHumanGroupScene = true,
+                confirmedHumanGroupScene = false,
                 realHumanProb = 0.85f,
                 topNonHumanProb = 0.06f,
                 clearFaceOccProb = 0.49f,

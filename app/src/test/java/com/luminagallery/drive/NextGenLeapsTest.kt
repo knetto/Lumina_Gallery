@@ -543,7 +543,7 @@ class NextGenLeapsTest {
                 canReuseBurstSemantic = false,
                 isVideo = false,
                 mayDeferSemanticOnZeroFaces = false,
-                thermalStatus = 1,
+                thermalStatus = 2,
                 batteryTempC = 34.0f
             )
         )
@@ -865,10 +865,10 @@ class NextGenLeapsTest {
             )
         )
         assertFalse(
-            "Do not heat-stack GPU+NPU overlap once battery reaches 36.5C",
+            "Do not heat-stack GPU+NPU overlap once battery reaches 38.5C",
             SmartRecognitionManager.shouldOverlapAdaFaceBatchWithSceneModels(
                 isAdaFaceBatchReady = true, needsFreshSceneModel = true,
-                isSaliencyOnWebGpu = false, thermalStatus = 0, batteryTempC = 36.8f
+                isSaliencyOnWebGpu = false, thermalStatus = 0, batteryTempC = 38.6f
             )
         )
         assertFalse(

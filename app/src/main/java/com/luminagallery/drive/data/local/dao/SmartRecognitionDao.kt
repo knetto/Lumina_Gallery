@@ -777,15 +777,18 @@ interface SmartRecognitionDao {
 
     // Charging-only catch-up for wide photos with no rejected face to seed the usual queue.
     @Query("""
-        SELECT p.itemId FROM photo_smart_index p
-        WHERE p.faceCount >= 2
+        SELECT p.itemId FROM person_clusters c
+        JOIN detected_faces f ON f.personId = c.personId
+        JOIN photo_smart_index p ON p.itemId = f.itemId
+        WHERE c.isHidden = 0 AND c.entityKind = 'HUMAN' AND c.memoryId IS NULL
+          AND c.isFavorite = 0 AND TRIM(c.name) = ''
+          AND (c.sampleCount = 1 OR (c.sampleCount <= 3 AND c.maxPhotoEpochMs > 0 AND (c.maxPhotoEpochMs - c.minPhotoEpochMs) < 30000))
+          AND f.isExcludedByUser = 0 AND f.isUserConfirmed = 0
+          AND f.bboxRight - f.bboxLeft >= :minWidth AND f.bboxRight - f.bboxLeft < :maxWidth
+          AND p.faceCount >= 2
           AND NOT EXISTS (SELECT 1 FROM pending_vlm_role_reviews r WHERE r.itemId = p.itemId)
-          AND (SELECT COUNT(*) FROM detected_faces f JOIN person_clusters c ON c.personId = f.personId
-               WHERE f.itemId = p.itemId AND f.isExcludedByUser = 0 AND f.isUserConfirmed = 0
-                 AND f.bboxRight - f.bboxLeft >= :minWidth AND f.bboxRight - f.bboxLeft < :maxWidth
-                 AND c.entityKind = 'HUMAN' AND c.memoryId IS NULL
-                 AND (c.sampleCount = 1 OR (c.sampleCount <= 3 AND c.maxPhotoEpochMs > 0 AND (c.maxPhotoEpochMs - c.minPhotoEpochMs) < 30000))
-                 AND c.isHidden = 0 AND c.isFavorite = 0 AND TRIM(c.name) = '') >= 2
+        GROUP BY p.itemId
+        HAVING COUNT(*) >= 2
         LIMIT :limit
     """)
     suspend fun getUnreviewedSmallFacePhotos(minWidth: Float, maxWidth: Float, limit: Int): List<String>

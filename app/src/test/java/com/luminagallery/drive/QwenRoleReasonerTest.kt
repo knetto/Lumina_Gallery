@@ -275,7 +275,7 @@ class QwenRoleReasonerTest {
             makeFaceEvidence(faceIndex = 0, somNumber = 1, left = 0.56f, top = 0.23f, right = 0.68f, bottom = 0.43f),
             makeFaceEvidence(faceIndex = 1, somNumber = 2, left = 0.11f, top = 0.21f, right = 0.23f, bottom = 0.41f)
         )
-        // Outside time window (20s later)
+        // Outside time window (60s later > 45s burst window)
         val laterFaces = kfFaces
         // Different album
         val otherAlbumFaces = kfFaces
@@ -298,9 +298,16 @@ class QwenRoleReasonerTest {
                 payload = QwenRoleReasonerCore.VlmPhotoReviewPayload("p2", 2, 2, false, false, sibFaces)
             ),
             QwenRoleReasonerCore.BurstReviewCandidate(
+                itemId = "p2b",
+                albumId = "albA",
+                photoEpochMs = 1_020_000L, // 20s later (inside widened 45s window)
+                dHash64 = 0x0F0F0F0F0F0F0F0FL,
+                payload = QwenRoleReasonerCore.VlmPhotoReviewPayload("p2b", 2, 2, false, false, laterFaces)
+            ),
+            QwenRoleReasonerCore.BurstReviewCandidate(
                 itemId = "p3",
                 albumId = "albA",
-                photoEpochMs = 1_020_000L,
+                photoEpochMs = 1_060_000L,
                 dHash64 = 0x0F0F0F0F0F0F0F0FL,
                 payload = QwenRoleReasonerCore.VlmPhotoReviewPayload("p3", 2, 2, false, false, laterFaces)
             ),
@@ -325,6 +332,7 @@ class QwenRoleReasonerTest {
         val p2Map = plan.siblingToKeyframeFaceMap["p2"]
         assertEquals("p1", p2Map?.first)
         assertEquals(mapOf(0 to 1, 1 to 0), p2Map?.second)
+        assertEquals("p1", plan.siblingToKeyframeFaceMap["p2b"]?.first)
     }
 
     @Test
@@ -811,9 +819,8 @@ class QwenRoleReasonerTest {
             useVulkanGpu = true,
             parallelSlots = 2
         )
-        assertTrue(np2Args.containsAll(listOf("-np", "2", "-c", "6144", "--cont-batching", "--flash-attn", "auto")))
+        assertTrue(np2Args.containsAll(listOf("-np", "2", "-c", "4096", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--cont-batching", "--flash-attn", "auto")))
         assertFalse(np2Args.contains("--kv-unified"))
-        assertFalse(np2Args.contains("-ctk"))
     }
 
     @Test
@@ -827,9 +834,17 @@ class QwenRoleReasonerTest {
             )
         )
         assertEquals(
-            1,
+            2,
             QwenRoleReasonerCore.recommendedParallelSlots(
                 totalMemBytes = 8_000_000_000L,
+                availMemBytes = 3_500_000_000L,
+                useVulkanGpu = true
+            )
+        )
+        assertEquals(
+            1,
+            QwenRoleReasonerCore.recommendedParallelSlots(
+                totalMemBytes = 7_000_000_000L,
                 availMemBytes = 3_500_000_000L,
                 useVulkanGpu = true
             )
@@ -853,15 +868,33 @@ class QwenRoleReasonerTest {
     }
 
     @Test
-    fun adaptiveResolutionForFaces_uses512OnlyWhenEveryFaceIsLargeAndNotPoster() {
+    fun adaptiveResolutionForFaces_coversAllFourTiersAndFocusesOnUncertainFaces() {
         val large1 = makeFaceEvidence(0, left = 0.10f, right = 0.25f) // relW = 0.15
         val large2 = makeFaceEvidence(1, left = 0.50f, right = 0.59f) // relW = 0.09
-        val small = makeFaceEvidence(2, left = 0.70f, right = 0.76f)  // relW = 0.06 (< 0.08)
+        val medium = makeFaceEvidence(2, left = 0.70f, right = 0.76f) // relW = 0.06
+        val standard = makeFaceEvidence(3, left = 0.80f, right = 0.845f) // relW = 0.045
+        val tiny = makeFaceEvidence(4, left = 0.90f, right = 0.925f) // relW = 0.025
+        val tinyConfidentB = tiny.copy(gate = QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_B.name)
 
         assertEquals(512, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, large2), posterCue = false))
-        assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, small), posterCue = false))
+        assertEquals(640, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, medium), posterCue = false))
+        assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, standard), posterCue = false))
+        assertEquals(1024, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, tiny), posterCue = false))
+        // Confident bystanders must not force high-res encoding when only large UNCERTAIN faces remain
+        assertEquals(512, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, tinyConfidentB), posterCue = false))
         assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(large1, large2), posterCue = true))
         assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionForFaces(emptyList(), posterCue = false))
+    }
+
+    @Test
+    fun shouldUseDenseCrowdPrompt_routesBySceneSignalsWithLegacyFallback() {
+        val base = QwenRoleReasonerCore.VlmPhotoReviewPayload("p1", 4, 4, false, false, emptyList())
+        assertFalse(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(base))
+        assertTrue(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(base.copy(hasNoFg = true)))
+        assertTrue(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(base.copy(dominantFgObjArea = 0.12f)))
+        assertTrue(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(base.copy(scenePersonCount = 4, sceneCrowdMargin = 0.15f)))
+        assertFalse(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(base.copy(scenePersonCount = 14, sceneCrowdMargin = -0.10f)))
+        assertTrue(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(base.copy(scenePersonCount = 8, sceneCrowdMargin = Float.NaN)))
     }
 
     @Test

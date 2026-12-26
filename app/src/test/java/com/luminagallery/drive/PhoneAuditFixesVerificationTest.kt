@@ -855,7 +855,7 @@ class PhoneAuditFixesVerificationTest {
             posterCue = false,
             faces = listOf(sampleFace)
         )
-        val denseCrowd = normalGroup.copy(itemId = "c1", scenePersonCount = 6)
+        val denseCrowd = normalGroup.copy(itemId = "c1", scenePersonCount = 8)
         val noFgScene = normalGroup.copy(itemId = "n1", scenePersonCount = 2, hasNoFg = true)
 
         assertFalse(QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(normalGroup))

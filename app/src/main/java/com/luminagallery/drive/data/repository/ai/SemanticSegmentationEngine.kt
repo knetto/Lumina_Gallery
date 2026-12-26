@@ -2219,25 +2219,32 @@ class SemanticSegmentationEngine(private val context: Context) {
             scene: SceneOverview?,
             depthMap: DepthSubjectEngine.DepthMap?
         ): Pair<Float, Float> {
-            val objs = scene?.foregroundObjects ?: return 0f to -1f
-            if (objs.isEmpty()) return 0f to -1f
+            val objs = scene?.foregroundObjects.orEmpty()
+            val animals = scene?.animals.orEmpty()
+            if (objs.isEmpty() && animals.isEmpty()) return 0f to -1f
             var bestScore = 0f
             var bestArea = 0f
             var bestDepth = -1f
-            for (obj in objs) {
-                if (!obj.box.isValidBox) continue
-                val area = obj.box.area.coerceIn(0f, 1f)
+            fun consider(box: PersonMemoryEngine.FaceBox, score: Float, mask: FloatArray?, maskW: Int, maskH: Int) {
+                if (!box.isValidBox) return
+                val area = box.area.coerceIn(0f, 1f)
                 val objDepth = if (depthMap != null && depthMap.width >= 8 && depthMap.height >= 8) {
-                    sampleObjectDepth(obj, depthMap)
+                    sampleObjectDepth(SceneForegroundObject(0, "", score, box, mask, maskW, maskH), depthMap)
                 } else -1f
-                // Prioritize large physically close exhibits/vehicles/objects (ignore distant sky/road)
+                // Prioritize large physically close exhibits/vehicles/animals (ignore distant sky/road)
                 val proximityBoost = if (objDepth >= 0f) 0.5f + objDepth else 1.0f
-                val rank = area * proximityBoost * obj.score.coerceIn(0.35f, 1f)
+                val rank = area * proximityBoost * score.coerceIn(0.35f, 1f)
                 if (rank > bestScore) {
                     bestScore = rank
                     bestArea = area
                     bestDepth = objDepth
                 }
+            }
+            for (obj in objs) {
+                consider(obj.box, obj.score, obj.mask, obj.maskW, obj.maskH)
+            }
+            for (ani in animals) {
+                consider(ani.box, ani.score, null, 0, 0)
             }
             return bestArea to bestDepth
         }

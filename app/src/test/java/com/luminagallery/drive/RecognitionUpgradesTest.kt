@@ -429,9 +429,9 @@ class RecognitionUpgradesTest {
             matchedPersonHeight = 0.65f, sharpness = 24f, absEulerY = 5f
         )
 
-        // Verified optimal resolution keeps 768px whenever any face is small (< 8% width) or posterCue,
-        // and steps down to fast 512px when every face is already large (relW >= 0.08f, verified 0 extra errors on DEV & -3 on V2)
-        assertEquals(QwenRoleReasonerCore.VERIFIED_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(smallUncertain, bigFg)))
+        // v2.5.0 adaptive 4-tier resolution: tiny faces (0.018..0.036) step UP to 1024px,
+        // medium-large (>=0.08) step down to fast 512px, posterCue always stays at 768px
+        assertEquals(QwenRoleReasonerCore.HIGH_DETAIL_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(smallUncertain, bigFg)))
         assertEquals(QwenRoleReasonerCore.LARGE_FACE_FAST_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(bigFg)))
         assertEquals(QwenRoleReasonerCore.VERIFIED_MAX_EDGE, QwenRoleReasonerCore.adaptiveResolutionForFaces(listOf(bigFg), posterCue = true))
 
