@@ -124,10 +124,193 @@ internal object SubjectSaliencyScorer {
         return maxOf(faceMean, torsoContribution).coerceIn(0f, 1f)
     }
 
+    data class FaceSaliencyMetrics(
+        val combined: Float,
+        val faceOnly: Float,
+        val localContrast: Float
+    )
+
+    /**
+     * Depth-gated + mask-clipped subject saliency returning `(combined, faceOnly, localContrast)`:
+     * - Rejects foreground-object `U2-Net-P` bleed (pets, vehicles, foreground backs/arms) by
+     *   tightening the depth cutoff to `faceDepth + 0.08f` (ramp `0.10f`).
+     * - Excludes pixels belonging to closer overlapping non-person [foregroundObjects] masks
+     *   (e.g. a giant LEGO Bugatti car roof right beneath a spectator's chin!).
+     * - Computes `localContrast = faceOnly - surroundingRingMean` (`[-1..1]`).
+     */
+    fun scoreFaceSaliencyDetailed(
+        mask: FloatArray,
+        maskWidth: Int,
+        maskHeight: Int,
+        box: PersonMemoryEngine.FaceBox,
+        person: SemanticSegmentationEngine.ScenePerson?,
+        depthMap: FloatArray?,
+        depthWidth: Int,
+        depthHeight: Int,
+        foregroundObjects: List<SemanticSegmentationEngine.SceneForegroundObject> = emptyList(),
+        foregroundObjectDepths: FloatArray? = null
+    ): FaceSaliencyMetrics {
+        if (maskWidth <= 0 || maskHeight <= 0 || mask.size < maskWidth * maskHeight || !box.isValidBox) {
+            return FaceSaliencyMetrics(-1f, -1f, 0f)
+        }
+        val hasDepth = depthMap != null && depthWidth >= 8 && depthHeight >= 8 && depthMap.size >= depthWidth * depthHeight
+        val bw = box.width
+        val bh = box.height
+
+        var faceDepth = -1f
+        if (hasDepth && depthMap != null) {
+            val cx0 = ((box.left + bw * 0.20f) * depthWidth).toInt().coerceIn(0, depthWidth - 1)
+            val cx1 = ((box.right - bw * 0.20f) * depthWidth).toInt().coerceIn(cx0 + 1, depthWidth)
+            val cy0 = ((box.top + bh * 0.20f) * depthHeight).toInt().coerceIn(0, depthHeight - 1)
+            val cy1 = ((box.bottom - bh * 0.20f) * depthHeight).toInt().coerceIn(cy0 + 1, depthHeight)
+            val faceSamples = FloatArray((cx1 - cx0) * (cy1 - cy0))
+            var fc = 0
+            for (y in cy0 until cy1) {
+                val row = y * depthWidth
+                for (x in cx0 until cx1) {
+                    val d = depthMap[row + x]
+                    if (d.isFinite()) faceSamples[fc++] = d
+                }
+            }
+            if (fc > 0) {
+                faceSamples.sort(0, fc)
+                faceDepth = faceSamples[((fc - 1) * 0.45f).toInt().coerceIn(0, fc - 1)]
+            }
+        }
+
+        // Pre-filter only closer overlapping non-person foreground object masks to exclude from torso/face bleed.
+        val blockers = if (foregroundObjects.isNotEmpty() && faceDepth >= 0f) {
+            foregroundObjects.mapIndexedNotNull { idx, obj ->
+                val objM = obj.mask ?: return@mapIndexedNotNull null
+                if (obj.maskW < 4 || obj.maskH < 4 || objM.size < obj.maskW * obj.maskH) return@mapIndexedNotNull null
+                val od = foregroundObjectDepths?.getOrNull(idx) ?: -1f
+                if (od < faceDepth + 0.08f) return@mapIndexedNotNull null
+                obj
+            }
+        } else emptyList()
+
+        fun isBlockedByCloserObject(nx: Float, ny: Float): Boolean {
+            for (b in blockers) {
+                val bb = b.box
+                if (nx < bb.left || nx > bb.right || ny < bb.top || ny > bb.bottom) continue
+                val mx = (((nx - bb.left) / bb.width.coerceAtLeast(1e-4f)) * b.maskW).toInt().coerceIn(0, b.maskW - 1)
+                val my = (((ny - bb.top) / bb.height.coerceAtLeast(1e-4f)) * b.maskH).toInt().coerceIn(0, b.maskH - 1)
+                if ((b.mask ?: continue)[my * b.maskW + mx] >= 0.45f) return true
+            }
+            return false
+        }
+
+        fun sampleRectMean(rl: Float, rt: Float, rr: Float, rb: Float): Float {
+            val sx0 = (rl * maskWidth).toInt().coerceIn(0, maskWidth - 1)
+            val sy0 = (rt * maskHeight).toInt().coerceIn(0, maskHeight - 1)
+            val sx1 = (rr * maskWidth).toInt().coerceIn(sx0 + 1, maskWidth)
+            val sy1 = (rb * maskHeight).toInt().coerceIn(sy0 + 1, maskHeight)
+            val depthCutoff = faceDepth + 0.08f
+            val invDepthRamp = 1f / 0.10f
+            var sum = 0.0
+            var cnt = 0
+            for (sy in sy0 until sy1) {
+                val ny = (sy + 0.5f) / maskHeight
+                val dy = if (hasDepth) (ny * depthHeight).toInt().coerceIn(0, depthHeight - 1) else 0
+                val sRow = sy * maskWidth
+                val dRow = dy * depthWidth
+                for (sx in sx0 until sx1) {
+                    val nx = (sx + 0.5f) / maskWidth
+                    if (blockers.isNotEmpty() && isBlockedByCloserObject(nx, ny)) {
+                        cnt++
+                        continue
+                    }
+                    val compat = if (hasDepth && depthMap != null && faceDepth >= 0f) {
+                        val dx = (nx * depthWidth).toInt().coerceIn(0, depthWidth - 1)
+                        val pxD = depthMap[dRow + dx]
+                        if (pxD.isFinite()) 1f - ((pxD - depthCutoff) * invDepthRamp).coerceIn(0f, 1f) else 1f
+                    } else 1f
+                    sum += (mask[sRow + sx] * compat).toDouble()
+                    cnt++
+                }
+            }
+            return if (cnt > 0) (sum / cnt).toFloat() else 0f
+        }
+
+        // Strict face-only box (~1.05x expanded)
+        val fPadX = bw * 0.025f
+        val fPadY = bh * 0.025f
+        val faceOnly = sampleRectMean(
+            (box.left - fPadX).coerceIn(0f, 1f),
+            (box.top - fPadY).coerceIn(0f, 1f),
+            (box.right + fPadX).coerceIn(0f, 1f),
+            (box.bottom + fPadY).coerceIn(0f, 1f)
+        ).coerceIn(0f, 1f)
+
+        // Surrounding ring mean (for local saliency contrast)
+        val outerMean = sampleRectMean(
+            (box.left - bw * 0.9f).coerceIn(0f, 1f),
+            (box.top - bh * 0.9f).coerceIn(0f, 1f),
+            (box.right + bw * 0.9f).coerceIn(0f, 1f),
+            (box.bottom + bh * 0.9f).coerceIn(0f, 1f)
+        )
+        val localContrast = (faceOnly - outerMean).coerceIn(-1f, 1f)
+
+        val torsoMean = if (person != null && person.mask != null && person.maskWidth >= 4 && person.maskHeight >= 4) {
+            val pMask = person.mask
+            val pmW = person.maskWidth
+            val pmH = person.maskHeight
+            val pBox = person.box
+            val depthCutoff = faceDepth + 0.08f
+            val invDepthRamp = 1f / 0.10f
+            var sum = 0.0
+            var wSum = 0.0
+            val torsoMaxY = (box.bottom + bh * 2.6f).coerceAtMost(1f)
+            for (my in 0 until pmH) {
+                val ny = pBox.top + ((my + 0.5f) / pmH) * pBox.height
+                if (ny < box.bottom || ny > torsoMaxY) continue
+                val sy = (ny * maskHeight).toInt().coerceIn(0, maskHeight - 1)
+                val dy = if (hasDepth) (ny * depthHeight).toInt().coerceIn(0, depthHeight - 1) else 0
+                val sRow = sy * maskWidth
+                val dRow = dy * depthWidth
+                val mRow = my * pmW
+                for (mx in 0 until pmW) {
+                    val prob = pMask[mRow + mx]
+                    if (prob < 0.45f) continue
+                    val nx = pBox.left + ((mx + 0.5f) / pmW) * pBox.width
+                    if (blockers.isNotEmpty() && isBlockedByCloserObject(nx, ny)) continue
+                    val sx = (nx * maskWidth).toInt().coerceIn(0, maskWidth - 1)
+                    val compat = if (hasDepth && depthMap != null && faceDepth >= 0f) {
+                        val dx = (nx * depthWidth).toInt().coerceIn(0, depthWidth - 1)
+                        val pxD = depthMap[dRow + dx]
+                        if (pxD.isFinite()) 1f - ((pxD - depthCutoff) * invDepthRamp).coerceIn(0f, 1f) else 1f
+                    } else 1f
+                    sum += mask[sRow + sx].toDouble() * prob.toDouble() * compat.toDouble()
+                    wSum += prob.toDouble()
+                }
+            }
+            if (wSum >= 3.0) (sum / wSum).toFloat() else faceOnly
+        } else {
+            val torsoTop = box.bottom
+            val torsoBottom = (box.bottom + bh * 2.2f).coerceAtMost(1f)
+            if (torsoBottom - torsoTop >= 0.02f) {
+                sampleRectMean(
+                    (box.left - bw * 0.40f).coerceIn(0f, 1f),
+                    torsoTop.coerceIn(0f, 1f),
+                    (box.right + bw * 0.40f).coerceIn(0f, 1f),
+                    torsoBottom.coerceIn(0f, 1f)
+                )
+            } else faceOnly
+        }
+
+        val torsoContribution = if (faceOnly >= 0.22f) {
+            torsoMean * 0.92f
+        } else {
+            kotlin.math.min(torsoMean * 0.45f, faceOnly * 2.0f + 0.08f)
+        }
+        val combined = kotlin.math.max(faceOnly, torsoContribution).coerceIn(0f, 1f)
+        return FaceSaliencyMetrics(combined = combined, faceOnly = faceOnly, localContrast = localContrast)
+    }
+
     /**
      * Depth-gated subject saliency: rejects foreground-object `U2-Net-P` bleed (pets, birds,
      * foreground people's backs/arms) by zeroing saliency pixels whose relative 3D depth sits
-     * physically closer (`> faceDepth + 0.12f`) than the face's own plane (`0.45` quantile in
+     * physically closer (`> faceDepth + 0.08f`) than the face's own plane (`0.45` quantile in
      * central 60% of the face box). Zero impact when no [depthMap] is supplied.
      */
     fun scoreFaceSubjectSaliencyWithDepth(
@@ -138,114 +321,21 @@ internal object SubjectSaliencyScorer {
         person: SemanticSegmentationEngine.ScenePerson?,
         depthMap: FloatArray?,
         depthWidth: Int,
-        depthHeight: Int
-    ): Float {
-        if (depthMap == null || depthWidth < 8 || depthHeight < 8 || depthMap.size < depthWidth * depthHeight) {
-            return scoreFaceSubjectSaliencyWithMask(mask, maskWidth, maskHeight, box, person)
-        }
-        if (maskWidth <= 0 || maskHeight <= 0 || mask.size < maskWidth * maskHeight || !box.isValidBox) {
-            return -1f
-        }
-        val bw = box.width
-        val bh = box.height
-        val cx0 = ((box.left + bw * 0.20f) * depthWidth).toInt().coerceIn(0, depthWidth - 1)
-        val cx1 = ((box.right - bw * 0.20f) * depthWidth).toInt().coerceIn(cx0 + 1, depthWidth)
-        val cy0 = ((box.top + bh * 0.20f) * depthHeight).toInt().coerceIn(0, depthHeight - 1)
-        val cy1 = ((box.bottom - bh * 0.20f) * depthHeight).toInt().coerceIn(cy0 + 1, depthHeight)
-        val faceSamples = FloatArray((cx1 - cx0) * (cy1 - cy0))
-        var fc = 0
-        for (y in cy0 until cy1) {
-            val row = y * depthWidth
-            for (x in cx0 until cx1) {
-                val d = depthMap[row + x]
-                if (d.isFinite()) faceSamples[fc++] = d
-            }
-        }
-        if (fc == 0) return scoreFaceSubjectSaliencyWithMask(mask, maskWidth, maskHeight, box, person)
-        faceSamples.sort(0, fc)
-        val faceDepth = faceSamples[((fc - 1) * 0.45f).toInt().coerceIn(0, fc - 1)]
-
-        fun depthGatedRectMean(rl: Float, rt: Float, rr: Float, rb: Float): Float {
-            val sx0 = (rl * maskWidth).toInt().coerceIn(0, maskWidth - 1)
-            val sy0 = (rt * maskHeight).toInt().coerceIn(0, maskHeight - 1)
-            val sx1 = (rr * maskWidth).toInt().coerceIn(sx0 + 1, maskWidth)
-            val sy1 = (rb * maskHeight).toInt().coerceIn(sy0 + 1, maskHeight)
-            val spanX = sx1 - sx0
-            val dxLut = IntArray(spanX) { offset ->
-                ((((sx0 + offset) + 0.5f) / maskWidth) * depthWidth).toInt().coerceIn(0, depthWidth - 1)
-            }
-            val depthCutoff = faceDepth + 0.12f
-            val invDepthRamp = 1f / 0.14f
-            var sum = 0.0
-            var cnt = 0
-            for (sy in sy0 until sy1) {
-                val dy = (((sy + 0.5f) / maskHeight) * depthHeight).toInt().coerceIn(0, depthHeight - 1)
-                val sRow = sy * maskWidth
-                val dRow = dy * depthWidth
-                for (i in 0 until spanX) {
-                    val sx = sx0 + i
-                    val pxD = depthMap[dRow + dxLut[i]]
-                    val compat = if (pxD.isFinite()) {
-                        1f - ((pxD - depthCutoff) * invDepthRamp).coerceIn(0f, 1f)
-                    } else 1f
-                    sum += (mask[sRow + sx] * compat).toDouble()
-                    cnt++
-                }
-            }
-            return if (cnt > 0) (sum / cnt).toFloat() else 0f
-        }
-
-        val faceMean = depthGatedRectMean(box.left, box.top, box.right, box.bottom)
-        val torsoMean = if (person != null && person.mask != null && person.maskWidth >= 4 && person.maskHeight >= 4) {
-            val pMask = person.mask
-            val pmW = person.maskWidth
-            val pmH = person.maskHeight
-            val pBox = person.box
-            var sum = 0.0
-            var wSum = 0.0
-            val torsoMaxY = (box.bottom + bh * 2.6f).coerceAtMost(1f)
-            for (my in 0 until pmH) {
-                val ny = pBox.top + ((my + 0.5f) / pmH) * pBox.height
-                if (ny < box.bottom || ny > torsoMaxY) continue
-                val sy = (ny * maskHeight).toInt().coerceIn(0, maskHeight - 1)
-                val dy = (ny * depthHeight).toInt().coerceIn(0, depthHeight - 1)
-                val sRow = sy * maskWidth
-                val dRow = dy * depthWidth
-                val mRow = my * pmW
-                for (mx in 0 until pmW) {
-                    val prob = pMask[mRow + mx]
-                    if (prob < 0.45f) continue
-                    val nx = pBox.left + ((mx + 0.5f) / pmW) * pBox.width
-                    val sx = (nx * maskWidth).toInt().coerceIn(0, maskWidth - 1)
-                    val dx = (nx * depthWidth).toInt().coerceIn(0, depthWidth - 1)
-                    val pxD = depthMap[dRow + dx]
-                    val compat = if (pxD.isFinite()) {
-                        1f - ((pxD - (faceDepth + 0.12f)) / 0.14f).coerceIn(0f, 1f)
-                    } else 1f
-                    sum += mask[sRow + sx].toDouble() * prob.toDouble() * compat.toDouble()
-                    wSum += prob.toDouble()
-                }
-            }
-            if (wSum >= 3.0) (sum / wSum).toFloat() else faceMean
-        } else {
-            val torsoTop = box.bottom
-            val torsoBottom = (box.bottom + bh * 2.2f).coerceAtMost(1f)
-            if (torsoBottom - torsoTop >= 0.02f) {
-                depthGatedRectMean(
-                    (box.left - bw * 0.40f).coerceIn(0f, 1f),
-                    torsoTop.coerceIn(0f, 1f),
-                    (box.right + bw * 0.40f).coerceIn(0f, 1f),
-                    torsoBottom.coerceIn(0f, 1f)
-                )
-            } else faceMean
-        }
-        val torsoContribution = if (faceMean >= 0.22f) {
-            torsoMean * 0.92f
-        } else {
-            kotlin.math.min(torsoMean * 0.45f, faceMean * 2.0f + 0.08f)
-        }
-        return kotlin.math.max(faceMean, torsoContribution).coerceIn(0f, 1f)
-    }
+        depthHeight: Int,
+        foregroundObjects: List<SemanticSegmentationEngine.SceneForegroundObject> = emptyList(),
+        foregroundObjectDepths: FloatArray? = null
+    ): Float = scoreFaceSaliencyDetailed(
+        mask = mask,
+        maskWidth = maskWidth,
+        maskHeight = maskHeight,
+        box = box,
+        person = person,
+        depthMap = depthMap,
+        depthWidth = depthWidth,
+        depthHeight = depthHeight,
+        foregroundObjects = foregroundObjects,
+        foregroundObjectDepths = foregroundObjectDepths
+    ).combined
 
     /**
      * Mask-verified face + torso saliency: when YOLO11-seg supplies an instance pixel mask for the
@@ -365,7 +455,9 @@ internal class SubjectSaliencyEngine(private val context: Context) {
         fun scoreFaceWithPersonAndDepth(
             box: PersonMemoryEngine.FaceBox,
             person: SemanticSegmentationEngine.ScenePerson?,
-            depthMap: DepthSubjectEngine.DepthMap?
+            depthMap: DepthSubjectEngine.DepthMap?,
+            foregroundObjects: List<SemanticSegmentationEngine.SceneForegroundObject> = emptyList(),
+            foregroundObjectDepths: FloatArray? = null
         ): Float =
             if (hasNoForegroundSubject) 0f
             else SubjectSaliencyScorer.scoreFaceSubjectSaliencyWithDepth(
@@ -376,7 +468,30 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 person = person,
                 depthMap = depthMap?.values,
                 depthWidth = depthMap?.width ?: 0,
-                depthHeight = depthMap?.height ?: 0
+                depthHeight = depthMap?.height ?: 0,
+                foregroundObjects = foregroundObjects,
+                foregroundObjectDepths = foregroundObjectDepths
+            )
+
+        fun scoreFaceDetailedWithPersonAndDepth(
+            box: PersonMemoryEngine.FaceBox,
+            person: SemanticSegmentationEngine.ScenePerson?,
+            depthMap: DepthSubjectEngine.DepthMap?,
+            foregroundObjects: List<SemanticSegmentationEngine.SceneForegroundObject> = emptyList(),
+            foregroundObjectDepths: FloatArray? = null
+        ): SubjectSaliencyScorer.FaceSaliencyMetrics =
+            if (hasNoForegroundSubject) SubjectSaliencyScorer.FaceSaliencyMetrics(0f, 0f, 0f)
+            else SubjectSaliencyScorer.scoreFaceSaliencyDetailed(
+                mask = values,
+                maskWidth = width,
+                maskHeight = height,
+                box = box,
+                person = person,
+                depthMap = depthMap?.values,
+                depthWidth = depthMap?.width ?: 0,
+                depthHeight = depthMap?.height ?: 0,
+                foregroundObjects = foregroundObjects,
+                foregroundObjectDepths = foregroundObjectDepths
             )
     }
 

@@ -29,6 +29,20 @@ internal class FaceOutlineDetector(private val context: Context) {
     private val presence = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
+    /**
+     * Zero-extra-FLOP 3D geometry extracted directly from the already-decoded 468×3 FaceMesh tensor:
+     * - `zConvexity`: nose-tip protrusion relative to cheeks & temples (normalized by inter-ocular
+     *   distance; positive on real 3D faces, near-zero on flat posters/screens).
+     * - `eyeAspectRatio` (EAR): vertical eyelid opening / horizontal eye width.
+     * - `mouthApertureRatio` (MAR): inner lip opening / mouth width.
+     */
+    data class FaceMesh3DMetrics(
+        val contour: List<FaceClusteringEngine.Point2D>,
+        val zConvexity: Float,
+        val eyeAspectRatio: Float,
+        val mouthApertureRatio: Float
+    )
+
     fun confirmsLowContrastFace(source: Bitmap, box: PersonMemoryEngine.FaceBox, roll: Float): Boolean {
         if (contour(source, box, roll, normalizeContrast = true) != null) return true
         // A few pixels of eye-position error can skew a tiny upright face's roll estimate.
@@ -41,7 +55,16 @@ internal class FaceOutlineDetector(private val context: Context) {
         box: PersonMemoryEngine.FaceBox,
         rotation: Float = 0f,
         normalizeContrast: Boolean = false
-    ): List<FaceClusteringEngine.Point2D>? {
+    ): List<FaceClusteringEngine.Point2D>? =
+        analyzeMesh3D(source, box, rotation, normalizeContrast)?.contour
+
+    @Synchronized
+    fun analyzeMesh3D(
+        source: Bitmap,
+        box: PersonMemoryEngine.FaceBox,
+        rotation: Float = 0f,
+        normalizeContrast: Boolean = false
+    ): FaceMesh3DMetrics? {
         if (unavailable || !box.isValidBox) return null
         val padding = if (normalizeContrast) 1.35f else 1.5f
         val span = maxOf(box.width * source.width, box.height * source.height) * padding
@@ -128,7 +151,35 @@ internal class FaceOutlineDetector(private val context: Context) {
                     (xy[2 * i + 1] / source.height).coerceIn(0f, 1f)
                 )
             }
-            return points.takeIf { FaceClusteringEngine.isValidFaceContourForBox(it, box) }
+            if (!FaceClusteringEngine.isValidFaceContourForBox(points, box)) return null
+
+            fun lx(idx: Int): Float = landmarks.getFloat(idx * 12)
+            fun ly(idx: Int): Float = landmarks.getFloat(idx * 12 + 4)
+            fun lz(idx: Int): Float = landmarks.getFloat(idx * 12 + 8)
+            fun dist2d(a: Int, b: Int): Float =
+                kotlin.math.hypot((lx(a) - lx(b)).toDouble(), (ly(a) - ly(b)).toDouble()).toFloat()
+
+            val interOcular = dist2d(33, 263).coerceAtLeast(1e-3f)
+            // In MediaPipe FaceMesh Z is negative toward the camera; positive zConvexity = 3D nose protrusion.
+            val perimeterMeanZ = (lz(234) + lz(454) + lz(127) + lz(356)) * 0.25f
+            val zConvexity = ((perimeterMeanZ - lz(1)) / interOcular).coerceIn(-1f, 2f)
+
+            val leftEyeW = dist2d(33, 133).coerceAtLeast(1e-3f)
+            val leftEyeH = dist2d(159, 145)
+            val rightEyeW = dist2d(362, 263).coerceAtLeast(1e-3f)
+            val rightEyeH = dist2d(386, 374)
+            val ear = (0.5f * (leftEyeH / leftEyeW + rightEyeH / rightEyeW)).coerceIn(0f, 1.5f)
+
+            val mouthW = dist2d(78, 308).coerceAtLeast(1e-3f)
+            val mouthH = dist2d(13, 14)
+            val mar = (mouthH / mouthW).coerceIn(0f, 2.0f)
+
+            return FaceMesh3DMetrics(
+                contour = points,
+                zConvexity = zConvexity,
+                eyeAspectRatio = ear,
+                mouthApertureRatio = mar
+            )
         } catch (e: Exception) {
             Log.w("FaceOutline", "Mesh unavailable, using ML Kit contours", e)
             unavailable = true

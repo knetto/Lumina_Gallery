@@ -259,7 +259,28 @@ object FaceClusteringEngine {
         val torsoEngagementScore: Float = -1f,
         val isPrivateIndoorGatheringScene: Boolean = false,
         val isDarkNightlifeBarScene: Boolean = false,
-        val photoMeanLuma: Float = Float.NaN
+        val photoMeanLuma: Float = Float.NaN,
+        val faceOnlySaliency: Float = -1f,
+        val saliencyLocalContrast: Float = 0f,
+        val dominantForegroundObjectArea: Float = 0f,
+        val dominantForegroundObjectDepth: Float = -1f,
+        val patchFaceRoleMargin: Float = Float.NaN,
+        val patchSceneContrast: Float = Float.NaN,
+        val depthOffsetFromFocus: Float = Float.NaN,
+        val focusPlaneConfidence: Float = 0f,
+        val gazeConfidence: Float = -1f,
+        val mutualOrFocalGazeScore: Float = 0f,
+        val armsEngagedScore: Float = -1f,
+        val meshZConvexity: Float = Float.NaN,
+        val scenePosedGroupProb: Float = 0f,
+        val sceneCandidGroupProb: Float = 0f,
+        val scenePortraitFgProb: Float = 0f,
+        val sceneIncidentalScenicProb: Float = 0f,
+        val sceneDenseCrowdProb: Float = 0f,
+        val scenePrintedDepictionProb: Float = 0f,
+        val expectsOpticalBokeh: Boolean = false,
+        val isLowLightOrSlowShutter: Boolean = false,
+        val isHardwarePortraitMode: Boolean = false
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -2644,7 +2665,8 @@ object FaceClusteringEngine {
         val isPosedGroupMember: Boolean = false,
         val isDistantBystander: Boolean = false,
         val sceneType: PhotoSceneType = PhotoSceneType.STANDARD_OR_CROWD,
-        val isAnonymousCrowd: Boolean = false
+        val isAnonymousCrowd: Boolean = false,
+        val roleProb: Float = -1f
     )
 
     internal enum class SemanticGroupRoleAction {
@@ -3068,10 +3090,16 @@ object FaceClusteringEngine {
         // selfie): its clipped width is ~50% of a full face, so width-ratio features look small
         // even though vertical height + YOLO body + foreground depth plane confirm a close subject.
         if ((face.box.left <= 0.015f || face.box.right >= 0.985f) &&
-            face.box.height >= 0.14f &&
+            (face.box.height >= 0.14f || (face.box.height >= 0.115f && face.absEulerY <= 22f && face.sharpnessScore >= 14f)) &&
             face.yoloPersonScore >= 0.72f &&
             face.matchedPersonHeight >= 0.20f &&
-            (face.aiDepthScore < 0f || face.inForegroundDepthPlane) &&
+            (face.aiDepthScore < 0f || face.inForegroundDepthPlane ||
+                allFaces.any { other ->
+                    other.index != face.index && other.aiSubjectSaliency >= 0.55f &&
+                        kotlin.math.abs(other.box.centerY - face.box.centerY) <= 0.12f &&
+                        kotlin.math.abs(other.box.centerX - face.box.centerX) <= 0.30f &&
+                        (other.aiDepthScore < 0f || (other.aiDepthScore - face.aiDepthScore) <= 0.20f)
+                }) &&
             incidentalMargin < 0.015f
         ) {
             return false
@@ -3997,7 +4025,21 @@ object FaceClusteringEngine {
                 connectedGroupMemberIds.size.toFloat() / faces.size.toFloat() >= 0.50f) ||
             (!crowdBlocksWeakGroup &&
                 faces.size >= 4 && coherentForegroundMembers >= 4 &&
-                coherentForegroundMembers.toFloat() / faces.size.toFloat() >= 0.50f)
+                coherentForegroundMembers.toFloat() / faces.size.toFloat() >= 0.50f) ||
+            run {
+                // Close 4-face foreground group selfie resilience (e.g. border-clipped friend + sunglasses):
+                // compare vertical face heights so clipped width doesn't break the 4-face COHERENT_GROUP check!
+                if (crowdBlocksWeakGroup || faces.size != 4) return@run false
+                val fgFaces = faces.filter { f ->
+                    f.inForegroundDepthPlane &&
+                        (f.aiDepthScore < 0f || f.aiDepthScore >= 0.45f || f.aiSubjectSaliency >= 0.48f) &&
+                        f.box.height >= 0.08f
+                }
+                if (fgFaces.size < 3) return@run false
+                val minH = fgFaces.minOf { it.box.height }
+                val maxH = fgFaces.maxOf { it.box.height }.coerceAtLeast(1e-4f)
+                (minH / maxH) >= 0.45f && fgFaces.maxOf { it.box.height } >= 0.14f
+            }
         val maxScenePersonCount = faces.maxOf { it.scenePersonCount }
         val anyFrontSelfie = faces.any { it.isFrontCameraSelfie }
         val faceToBodyRatio = if (maxScenePersonCount > 0) faces.size.toFloat() / maxScenePersonCount.toFloat() else 1f
@@ -4074,10 +4116,24 @@ object FaceClusteringEngine {
         val isCompactSalientForegroundNonFaceScene = maxMaskFgFraction >= 0.03f &&
             maxPhotoSaliency in 0f..0.16f &&
             sceneForegroundDepth >= 0.55f
-        val isNonFaceMainSubjectScene = !isCoherentGroupScene &&
-            (maxMaskFgFraction >= 0.05f || isCompactSalientForegroundNonFaceScene) &&
-            (maxPhotoSaliency in 0f..0.24f ||
-                (faces.isNotEmpty() && faces.all { it.aiSubjectSaliency in 0f..0.24f || isDepthContradictedSaliencyBleed(it) }))
+        val dominantFgObjArea = faces.maxOfOrNull { it.dominantForegroundObjectArea } ?: 0f
+        val dominantFgObjDepth = faces.mapNotNull { f -> f.dominantForegroundObjectDepth.takeIf { it >= 0f } }.maxOrNull() ?: -1f
+        val isDominantObjectWithPeekingSpectators = dominantFgObjArea >= 0.12f &&
+            dominantFgObjDepth >= 0.55f &&
+            maxRelWidth < 0.068f &&
+            faces.isNotEmpty() &&
+            faces.all { f ->
+                (f.aiDepthScore in 0f..(dominantFgObjDepth - 0.16f)) ||
+                    (f.faceOnlySaliency in 0f..0.32f) ||
+                    (f.aiSubjectSaliency in 0f..0.28f)
+            }
+        val isNonFaceMainSubjectScene = !isCoherentGroupScene && (
+            isDominantObjectWithPeekingSpectators || (
+                (maxMaskFgFraction >= 0.05f || isCompactSalientForegroundNonFaceScene) &&
+                    (maxPhotoSaliency in 0f..0.24f ||
+                        (faces.isNotEmpty() && faces.all { it.aiSubjectSaliency in 0f..0.24f || isDepthContradictedSaliencyBleed(it) }))
+                )
+            )
         val foregroundAnchors = if (!isNonFaceMainSubjectScene && faces.size >= 2) {
             faces.filter { f ->
                 (f.aiSubjectSaliency >= 0.58f &&
@@ -4370,6 +4426,10 @@ object FaceClusteringEngine {
                 (f.aiDepthScore < 0f || f.aiDepthScore <= 0.52f) &&
                 (!f.ageBand.isYouth || hasDeepNonFaceFgDepth || nearOuterBorder ||
                     (relW < 0.052f && f.aiDepthScore in 0f..0.38f))
+            val nonFaceDominantObjectSpectator = isDominantObjectWithPeekingSpectators &&
+                relW < 0.068f &&
+                f.aiDepthScore in 0f..(dominantFgObjDepth - 0.16f) &&
+                (f.faceOnlySaliency in 0f..0.32f || f.aiSubjectSaliency in 0f..0.28f)
             val nonFaceSceneBystander = (isNonFaceMainSubjectScene &&
                 f.aiSubjectSaliency in 0f..0.15f &&
                 relW < 0.075f &&
@@ -4379,6 +4439,7 @@ object FaceClusteringEngine {
                 ((f.aiDepthScore in 0f..0.44f) || (f.aiDepthScore < 0f && f.matchedPersonHeight < 0.34f))) ||
                 nonFaceEdgeOrSoftBystander ||
                 nonFaceDeepCorroboratedBystander ||
+                nonFaceDominantObjectSpectator ||
                 depthContradictedBleed
             val prominentBodyBackedCompanion = relW >= 0.095f &&
                 f.absEulerY <= 24f &&
@@ -4742,19 +4803,27 @@ object FaceClusteringEngine {
                 (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.25f ||
                     relW >= maxRelWidth * 0.60f || f.matchedPersonHeight >= 0.24f) &&
                 !edgeTurnedSilhouette
-            val aiConfirmedForegroundSubject = f.inCameraSubjectArea ||
-                (!distantBystander &&
-                    !microscopicBleedOnly &&
-                    !depthContradictedBleed &&
-                    !dwarfedBehindNonFacePerson &&
-                    !bottomCrowdStripHead &&
-                    !bottomLandmarkCornerPhotobomber &&
-                    f.aiSubjectSaliency >= 0.68f) ||
-                (depthConfirmedForeground && (relW >= 0.055f || (maxRelAxis >= 0.046f && f.matchedPersonHeight >= 0.24f))) ||
-                isSamePlaneForegroundPeer ||
-                isFullBodyForeground ||
-                isSoleSubstantialDriverOrSubject ||
-                (f.index in fFormationMemberIds && f.inForegroundDepthPlane && relW >= 0.042f)
+            val behindDominantForegroundObject = f.dominantForegroundObjectArea >= 0.12f &&
+                f.dominantForegroundObjectDepth >= 0.55f &&
+                f.aiDepthScore >= 0f &&
+                f.dominantForegroundObjectDepth >= f.aiDepthScore + 0.16f &&
+                relW < 0.065f &&
+                f.matchedPersonHeight < 0.36f
+            val aiConfirmedForegroundSubject = !behindDominantForegroundObject && (
+                f.inCameraSubjectArea ||
+                    (!distantBystander &&
+                        !microscopicBleedOnly &&
+                        !depthContradictedBleed &&
+                        !dwarfedBehindNonFacePerson &&
+                        !bottomCrowdStripHead &&
+                        !bottomLandmarkCornerPhotobomber &&
+                        f.aiSubjectSaliency >= 0.68f) ||
+                    (depthConfirmedForeground && (relW >= 0.055f || (maxRelAxis >= 0.046f && f.matchedPersonHeight >= 0.24f))) ||
+                    isSamePlaneForegroundPeer ||
+                    isFullBodyForeground ||
+                    isSoleSubstantialDriverOrSubject ||
+                    (f.index in fFormationMemberIds && f.inForegroundDepthPlane && relW >= 0.042f)
+                )
 
             // Multi-row posed group member protection (e.g. back-row kids/family on steps whose
             // bodies are occluded behind front-row shoulders, AND clear candid 3/4 glances inside
@@ -6880,7 +6949,8 @@ object FaceClusteringEngine {
         val epochMs: Long,
         val dHash64: Long,
         val faceBoxes: List<PersonMemoryEngine.FaceBox>,
-        val absEulerY: List<Float>
+        val absEulerY: List<Float>,
+        val itemId: String = ""
     )
 
     /**
@@ -6907,15 +6977,19 @@ object FaceClusteringEngine {
         targetAlbumId: String,
         targetEpochMs: Long,
         targetDHash64: Long,
-        history: List<BurstFrameSnapshot>
+        history: List<BurstFrameSnapshot>,
+        targetItemId: String = ""
     ): BurstMotionAssessment {
         if (!targetBox.isValidBox || targetAlbumId.isBlank() || targetEpochMs <= 0L || targetDHash64 == 0L) {
             return BurstMotionAssessment()
         }
         val stationary = history.filter { snap ->
+            val distinctPhoto = targetItemId.isNotEmpty() && snap.itemId.isNotEmpty() && snap.itemId != targetItemId
+            val dt = abs(targetEpochMs - snap.epochMs)
+            val dtOk = if (distinctPhoto) dt in 0L..8_000L else dt in 150L..8_000L
             snap.albumId == targetAlbumId &&
                 snap.epochMs > 0L &&
-                abs(targetEpochMs - snap.epochMs) in 150L..8_000L &&
+                dtOk &&
                 java.lang.Long.bitCount(snap.dHash64 xor targetDHash64) <= 12
         }.sortedBy { it.epochMs }
         if (stationary.isEmpty()) return BurstMotionAssessment()
@@ -18266,7 +18340,8 @@ object FaceClusteringEngine {
         val isCrowdOrStageOrVenueScene: Boolean = false,
         val isDegradedNoDrift: Boolean = false,
         val photoMaxFaceRelWidth: Float = 0f,
-        val isVlmRescuedSubject: Boolean = false
+        val isVlmRescuedSubject: Boolean = false,
+        val roleProb: Float = -1f
     )
 
     /**
@@ -18343,6 +18418,12 @@ object FaceClusteringEngine {
             if (c.isNamedOrFavorited || c.isUserConfirmed) continue
             if (c.ageBand == FaceAgeBand.INFANT_OR_TODDLER) continue
             if (!isArcFace512(c.embedding.size)) continue
+            // Protect high-confidence Pass-1 / SRS2 subjects while allowing demotion of lone low-roleProb leaks.
+            if (c.roleProb >= 0.72f && !c.isDegradedNoDrift) continue
+            val loneLowRoleProbLeak = c.photoActiveFaceCount == 1 &&
+                c.roleProb in 0f..0.42f &&
+                !c.isVlmRescuedSubject &&
+                !c.ageBand.isYouth
             val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
             val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
             val isSmallBorderSliver = borderClipped && (
@@ -18368,9 +18449,11 @@ object FaceClusteringEngine {
                 // that never matched a second photo anywhere in the library!
                 c.isDegradedNoDrift && (relW < 0.24f || c.qualityScore < 0.72f) -> true
                 c.isCrowdOrStageOrVenueScene ->
-                    c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || isSmallBorderSliver)
+                    loneLowRoleProbLeak ||
+                        (c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || isSmallBorderSliver))
                 else ->
-                    (c.photoActiveFaceCount >= 10 && relW < 0.100f) ||
+                    loneLowRoleProbLeak ||
+                        (c.photoActiveFaceCount >= 10 && relW < 0.100f) ||
                         (c.photoActiveFaceCount >= 3 && (relW < 0.085f || c.qualityScore < 0.48f || isSmallBorderSliver)) ||
                         (c.photoActiveFaceCount >= 2 && relW < 0.050f && c.qualityScore < 0.50f)
             }
@@ -18404,6 +18487,12 @@ object FaceClusteringEngine {
         val effectiveSimilarity: Float
     )
 
+    data class BackgroundEventContext(
+        val albumId: String? = null,
+        val city: String? = null,
+        val coOccurringAdultIds: Set<String> = emptySet()
+    )
+
     /**
      * Retroactively scans silent [sightings] from `background_face_memory` for a newly Named person
      * [anchor] (`anchor.isNamed` MUST be true). Enforces strict ArcFace background thresholds
@@ -18418,7 +18507,8 @@ object FaceClusteringEngine {
         excludedPhotoIdsForAnchor: Set<String> = emptySet(),
         alreadyPresentPhotoIdsForAnchor: Set<String> = emptySet(),
         maxPromotions: Int = 200,
-        rejectedPairs: Set<String> = emptySet()
+        rejectedPairs: Set<String> = emptySet(),
+        eventContextByPhotoId: Map<String, BackgroundEventContext> = emptyMap()
     ): List<BackgroundMemoryPromotion> {
         if (!isRecurringKnownPersonForBackgroundMatch(anchor)) return emptyList()
         if (sightings.isEmpty() || anchor.centroid.isEmpty()) return emptyList()
@@ -18434,9 +18524,13 @@ object FaceClusteringEngine {
             if (sighting.itemId in excludedPhotoIdsForAnchor || sighting.itemId in anchor.excludedPhotoIds) continue
             if (sighting.itemId in alreadyPresentPhotoIdsForAnchor || sighting.itemId in anchor.photoIds) continue
             val qInv = computeInvNorm(sighting.embedding)
+            val ev = eventContextByPhotoId[sighting.itemId]
             val ctx = PhotoMatchContext(
                 photoEpochMs = sighting.photoEpochMs,
-                torsoDescriptor = sighting.torsoDescriptor
+                torsoDescriptor = sighting.torsoDescriptor,
+                albumId = ev?.albumId,
+                city = ev?.city,
+                coOccurringAdultIds = ev?.coOccurringAdultIds ?: emptySet()
             )
             val eval = evaluateFaceAgainstCandidate(
                 embedding = sighting.embedding,

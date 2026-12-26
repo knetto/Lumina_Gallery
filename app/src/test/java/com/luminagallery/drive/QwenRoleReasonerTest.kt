@@ -172,9 +172,9 @@ class QwenRoleReasonerTest {
 
         assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionFor(1))
         assertEquals(768, QwenRoleReasonerCore.adaptiveResolutionFor(24))
-        assertEquals(96, QwenRoleReasonerCore.maxCompletionTokensFor(2))
-        assertEquals(168, QwenRoleReasonerCore.maxCompletionTokensFor(12))
-        assertEquals(320, QwenRoleReasonerCore.maxCompletionTokensFor(40))
+        assertEquals(48, QwenRoleReasonerCore.maxCompletionTokensFor(2))
+        assertEquals(100, QwenRoleReasonerCore.maxCompletionTokensFor(12))
+        assertEquals(256, QwenRoleReasonerCore.maxCompletionTokensFor(40))
 
         val prompt = QwenRoleReasonerCore.buildUserPrompt(5)
         assertTrue(prompt.contains("1 to 5"))
@@ -737,7 +737,8 @@ class QwenRoleReasonerTest {
         assertTrue(g3.contains("\\\"1\\\":\\\""))
         assertTrue(g3.contains("\\\"2\\\":\\\""))
         assertTrue(g3.contains("\\\"3\\\":\\\""))
-        assertTrue(g3.contains("scene ::= [^\"\\\\\\r\\n]{1,60}"))
+        assertFalse(g3.contains("scene ::="))
+        assertTrue(g3.contains("roles"))
     }
 
     @Test

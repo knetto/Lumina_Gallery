@@ -528,7 +528,7 @@ class CameraGazeAndLandmarkBystanderTest {
             assertTrue(prompt.contains("eye contact"))
             assertTrue(prompt.contains("candid"))
             assertTrue(prompt.contains("different camera"))
-            assertTrue(prompt.contains("{\"scene\":\"...\",\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"))
+            assertTrue(prompt.contains("{\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"))
         }
     }
 }

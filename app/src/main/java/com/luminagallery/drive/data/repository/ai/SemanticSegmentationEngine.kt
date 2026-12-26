@@ -78,16 +78,28 @@ class SemanticSegmentationEngine(private val context: Context) {
         val cocoClassId: Int
     )
 
+    data class SceneForegroundObject(
+        val classId: Int,
+        val label: String,
+        val score: Float,
+        val box: PersonMemoryEngine.FaceBox,
+        val mask: FloatArray? = null,
+        val maskW: Int = 0,
+        val maskH: Int = 0
+    )
+
     /**
      * Unified single-pass YOLOv8n-seg scene understanding returned by [analyzeScene]:
      * powers missed-face head rescue, animal-face hard vetoes, figurine/plush vetoes,
-     * foreground body-height salience, and multi-pet localization without redundant inference!
+     * foreground body-height salience, dominant non-person exhibit/vehicle awareness,
+     * and multi-pet localization without redundant inference!
      */
     data class SceneOverview(
         val persons: List<ScenePerson>,
         val animals: List<SceneAnimal>,
         val teddyBears: List<ScenePerson> = emptyList(),
-        val petHeads: List<SceneAnimal> = emptyList()
+        val petHeads: List<SceneAnimal> = emptyList(),
+        val foregroundObjects: List<SceneForegroundObject> = emptyList()
     )
 
     data class SemanticAnimalRegion(
@@ -164,7 +176,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val persons: List<RawInstance>,
         val teddyBears: List<RawInstance> = emptyList(),
         val printSurfaces: List<RawInstance> = emptyList(),
-        val petHeads: List<RawInstance> = emptyList()
+        val petHeads: List<RawInstance> = emptyList(),
+        val foregroundObjects: List<RawInstance> = emptyList()
     )
 
     private val inferenceLock = Any()
@@ -680,6 +693,25 @@ class SemanticSegmentationEngine(private val context: Context) {
             }
         }
 
+        val rawForegroundObjects = ArrayList<RawInstance>()
+        for (cls in FOREGROUND_OBJECT_CLASSES) {
+            if (cls >= totalClassCount) continue
+            val base = cls * numAnchors
+            val fgRawFloor = if (isInt8Scores) {
+                kotlin.math.floor(FOREGROUND_OBJECT_MIN_SCORE / sSpec.scale + sSpec.zeroPoint).toInt()
+            } else Int.MIN_VALUE
+            for (a in 0 until numAnchors) {
+                if (isInt8Scores && scoresBuf.get(base + a).toInt() < fgRawFloor) continue
+                val score = readDequantized(scoresBuf, sSpec, base + a)
+                if (score >= FOREGROUND_OBJECT_MIN_SCORE) {
+                    val inst = decodeAnchor(a, cls, score)
+                    if (inst != null && inst.origBox.area >= FOREGROUND_OBJECT_MIN_AREA) {
+                        rawForegroundObjects.add(inst)
+                    }
+                }
+            }
+        }
+
         val keptAnimals = nmsAnimalInstancesWithMaskIoU(
             instances = rawAnimals,
             pSpec = pSpec,
@@ -690,6 +722,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         val keptPersons = nmsInstances(rawPersons, iouThreshold = 0.50f, maxKeep = 32)
         val keptTeddys = nmsInstances(rawTeddys, iouThreshold = 0.48f, maxKeep = 8)
         val keptPetHeads = nmsInstances(rawPetHeads, iouThreshold = 0.45f, maxKeep = 12)
+        val keptForegroundObjects = nmsInstances(rawForegroundObjects, iouThreshold = 0.50f, maxKeep = 6)
 
         val snap = InferenceSnapshot(
             padX = padX,
@@ -706,7 +739,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             persons = keptPersons,
             teddyBears = keptTeddys,
             printSurfaces = nmsInstances(rawSurfaces, iouThreshold = 0.50f, maxKeep = 8),
-            petHeads = keptPetHeads
+            petHeads = keptPetHeads,
+            foregroundObjects = keptForegroundObjects
         )
         val slot = cachedSlots[writeSlotIdx]
         slot.bitmapRef = java.lang.ref.WeakReference(bitmap)
@@ -1566,7 +1600,19 @@ class SemanticSegmentationEngine(private val context: Context) {
                 },
                 animals = snap.animals.map { SceneAnimal(it.origBox, it.score, it.classId) },
                 teddyBears = snap.teddyBears.map { ScenePerson(it.origBox, it.score) },
-                petHeads = snap.petHeads.map { SceneAnimal(it.origBox, it.score, it.classId) }
+                petHeads = snap.petHeads.map { SceneAnimal(it.origBox, it.score, it.classId) },
+                foregroundObjects = snap.foregroundObjects.map { inst ->
+                    val oMask = decodeCompactPersonMaskLocked(snap, inst, gridSize = FOREGROUND_OBJECT_MASK_GRID)
+                    SceneForegroundObject(
+                        classId = inst.classId,
+                        label = FOREGROUND_OBJECT_LABELS[inst.classId] ?: "object",
+                        score = inst.score,
+                        box = inst.origBox,
+                        mask = oMask,
+                        maskW = if (oMask != null) FOREGROUND_OBJECT_MASK_GRID else 0,
+                        maskH = if (oMask != null) FOREGROUND_OBJECT_MASK_GRID else 0
+                    )
+                }
             )
         }
     }
@@ -2151,6 +2197,102 @@ class SemanticSegmentationEngine(private val context: Context) {
 
     companion object {
         private const val PERSON_COMPACT_MASK_GRID = 24
+        private const val FOREGROUND_OBJECT_MASK_GRID = 32
+        private const val FOREGROUND_OBJECT_MIN_SCORE = 0.35f
+        private const val FOREGROUND_OBJECT_MIN_AREA = 0.04f
+        private val FOREGROUND_OBJECT_CLASSES = intArrayOf(
+            2, 3, 4, 5, 6, 7, 8, 13, 24, 25, 30, 31, 36, 37, 53, 55, 58, 62
+        )
+        internal val FOREGROUND_OBJECT_LABELS: Map<Int, String> = mapOf(
+            2 to "car", 3 to "motorcycle", 4 to "airplane", 5 to "bus", 6 to "train",
+            7 to "truck", 8 to "boat", 13 to "bench", 24 to "backpack", 25 to "umbrella",
+            30 to "skis", 31 to "snowboard", 36 to "skateboard", 37 to "surfboard",
+            53 to "pizza", 55 to "cake", 58 to "potted plant", 62 to "tv"
+        )
+
+        /**
+         * Returns `(dominantArea, dominantDepth)` for the largest/closest prominent non-person
+         * foreground object (car, boat, exhibit, cake, etc.) so peering spectators behind it
+         * are cleanly recognized as background inside a `NON_FACE_MAIN_SUBJECT` scene.
+         */
+        internal fun computeDominantForegroundObject(
+            scene: SceneOverview?,
+            depthMap: DepthSubjectEngine.DepthMap?
+        ): Pair<Float, Float> {
+            val objs = scene?.foregroundObjects ?: return 0f to -1f
+            if (objs.isEmpty()) return 0f to -1f
+            var bestScore = 0f
+            var bestArea = 0f
+            var bestDepth = -1f
+            for (obj in objs) {
+                if (!obj.box.isValidBox) continue
+                val area = obj.box.area.coerceIn(0f, 1f)
+                val objDepth = if (depthMap != null && depthMap.width >= 8 && depthMap.height >= 8) {
+                    sampleObjectDepth(obj, depthMap)
+                } else -1f
+                // Prioritize large physically close exhibits/vehicles/objects (ignore distant sky/road)
+                val proximityBoost = if (objDepth >= 0f) 0.5f + objDepth else 1.0f
+                val rank = area * proximityBoost * obj.score.coerceIn(0.35f, 1f)
+                if (rank > bestScore) {
+                    bestScore = rank
+                    bestArea = area
+                    bestDepth = objDepth
+                }
+            }
+            return bestArea to bestDepth
+        }
+
+        internal fun sampleObjectDepth(
+            obj: SceneForegroundObject,
+            depthMap: DepthSubjectEngine.DepthMap
+        ): Float {
+            val dm = depthMap.values
+            val dw = depthMap.width
+            val dh = depthMap.height
+            if (dm.size < dw * dh) return -1f
+            val mask = obj.mask
+            val mw = obj.maskW
+            val mh = obj.maskH
+            val samples = ArrayList<Float>(if (mask != null) mw * mh else 64)
+            if (mask != null && mw >= 4 && mh >= 4 && mask.size >= mw * mh) {
+                for (my in 0 until mh) {
+                    val ny = obj.box.top + ((my + 0.5f) / mh) * obj.box.height
+                    val dy = (ny * dh).toInt().coerceIn(0, dh - 1)
+                    val dRow = dy * dw
+                    val mRow = my * mw
+                    for (mx in 0 until mw) {
+                        if (mask[mRow + mx] < 0.45f) continue
+                        val nx = obj.box.left + ((mx + 0.5f) / mw) * obj.box.width
+                        val dx = (nx * dw).toInt().coerceIn(0, dw - 1)
+                        val v = dm[dRow + dx]
+                        if (v.isFinite()) samples.add(v)
+                    }
+                }
+            }
+            if (samples.size < 8) {
+                val x0 = (obj.box.left * dw).toInt().coerceIn(0, dw - 1)
+                val y0 = (obj.box.top * dh).toInt().coerceIn(0, dh - 1)
+                val x1 = (obj.box.right * dw).toInt().coerceIn(x0 + 1, dw)
+                val y1 = (obj.box.bottom * dh).toInt().coerceIn(y0 + 1, dh)
+                val stepX = max(1, (x1 - x0) / 8)
+                val stepY = max(1, (y1 - y0) / 8)
+                var y = y0
+                while (y < y1) {
+                    val dRow = y * dw
+                    var x = x0
+                    while (x < x1) {
+                        val v = dm[dRow + x]
+                        if (v.isFinite()) samples.add(v)
+                        x += stepX
+                    }
+                    y += stepY
+                }
+            }
+            if (samples.isEmpty()) return -1f
+            samples.sort()
+            return samples[((samples.size - 1) * 0.65f).toInt().coerceIn(0, samples.size - 1)]
+        }
+
         private const val COCO_CLASS_BUS = 5
         private const val COCO_CLASS_BOTTLE = 39
         private const val COCO_CLASS_CUP = 41

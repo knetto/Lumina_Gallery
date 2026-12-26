@@ -1448,6 +1448,7 @@ class LocalMediaRepository(
             add(MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 add(MediaStore.MediaColumns.RELATIVE_PATH)
+                add(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 add(MediaStore.MediaColumns.IS_FAVORITE)
@@ -1541,6 +1542,9 @@ class LocalMediaRepository(
         val bucketNameCol = c.getColumnIndex(MediaStore.Images.ImageColumns.BUCKET_DISPLAY_NAME)
         val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+        } else -1
+        val ownerPkgCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            c.getColumnIndex(MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
         } else -1
         val favCol = if (systemFavoritesOut != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE)
@@ -1662,7 +1666,10 @@ class LocalMediaRepository(
                     storagePath = folderPathDisplay,
                     daySectionLabel = labels.dayLabel,
                     dateRecoveredFromFilename = resolvedTs.correctedFromFilename,
-                    fileModifiedEpochMs = dateModifiedMs.coerceAtLeast(0L)
+                    fileModifiedEpochMs = dateModifiedMs.coerceAtLeast(0L),
+                    ownerPackageName = if (ownerPkgCol >= 0 && !c.isNull(ownerPkgCol)) {
+                        c.getString(ownerPkgCol)?.takeIf { it.isNotBlank() }
+                    } else null
                 )
             )
         }

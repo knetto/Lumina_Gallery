@@ -263,6 +263,127 @@ internal object DepthSubjectScorer {
         )
     }
 
+    /**
+     * Pure-Kotlin optical focus plane estimator: correlates a downsampled grayscale tile Laplacian
+     * sharpness grid with Depth Anything V2 inverse depth to locate `zFocus` (`0..1`) and a
+     * sharpness-depth consistency `confidence` (`0..1`).
+     */
+    data class OpticalFocusPlane(
+        val zFocus: Float,
+        val confidence: Float
+    )
+
+    fun estimateOpticalFocusPlane(
+        depthMap: FloatArray,
+        depthWidth: Int,
+        depthHeight: Int,
+        lumaGrid: FloatArray,
+        gridW: Int,
+        gridH: Int
+    ): OpticalFocusPlane {
+        if (depthWidth < 4 || depthHeight < 4 || depthMap.size < depthWidth * depthHeight ||
+            gridW < 6 || gridH < 6 || lumaGrid.size < gridW * gridH
+        ) {
+            return OpticalFocusPlane(zFocus = -1f, confidence = 0f)
+        }
+        val tileW = (gridW / 8).coerceAtLeast(2)
+        val tileH = (gridH / 8).coerceAtLeast(2)
+        val tilesX = gridW / tileW
+        val tilesY = gridH / tileH
+        val maxTiles = tilesX * tilesY
+        if (maxTiles < 4) return OpticalFocusPlane(zFocus = -1f, confidence = 0f)
+
+        val tileSharp = FloatArray(maxTiles)
+        val tileDepth = FloatArray(maxTiles)
+        var count = 0
+        for (ty in 0 until tilesY) {
+            val yStart = (ty * tileH).coerceAtLeast(1)
+            val yEnd = ((ty + 1) * tileH).coerceAtMost(gridH - 1)
+            if (yEnd <= yStart) continue
+            for (tx in 0 until tilesX) {
+                val xStart = (tx * tileW).coerceAtLeast(1)
+                val xEnd = ((tx + 1) * tileW).coerceAtMost(gridW - 1)
+                if (xEnd <= xStart) continue
+                var lapSum = 0.0
+                var dSum = 0.0
+                var n = 0
+                for (y in yStart until yEnd) {
+                    val row = y * gridW
+                    val dy = (y * depthHeight / gridH).coerceIn(0, depthHeight - 1)
+                    val dRow = dy * depthWidth
+                    for (x in xStart until xEnd) {
+                        val c = lumaGrid[row + x]
+                        val lap = kotlin.math.abs(
+                            4f * c - lumaGrid[row + x - 1] - lumaGrid[row + x + 1] -
+                                lumaGrid[row - gridW + x] - lumaGrid[row + gridW + x]
+                        )
+                        val dx = (x * depthWidth / gridW).coerceIn(0, depthWidth - 1)
+                        val d = depthMap[dRow + dx]
+                        if (d.isFinite()) {
+                            lapSum += lap.toDouble()
+                            dSum += d.toDouble()
+                            n++
+                        }
+                    }
+                }
+                if (n >= 2) {
+                    tileSharp[count] = (lapSum / n).toFloat()
+                    tileDepth[count] = (dSum / n).toFloat()
+                    count++
+                }
+            }
+        }
+        if (count < 4) return OpticalFocusPlane(zFocus = -1f, confidence = 0f)
+
+        // Sort tile indices by sharpness descending and keep top ~25% sharpest high-texture tiles
+        val order = Array(count) { it }
+        order.sortByDescending { tileSharp[it] }
+        val topK = (count / 4).coerceIn(2, 12)
+        var wSum = 0.0
+        var wdSum = 0.0
+        var maxSharp = tileSharp[order[0]]
+        if (maxSharp < 2.0f) return OpticalFocusPlane(zFocus = -1f, confidence = 0f)
+        val topDepths = FloatArray(topK)
+        for (i in 0 until topK) {
+            val idx = order[i]
+            val wt = tileSharp[idx].coerceAtLeast(0f).toDouble()
+            val d = tileDepth[idx]
+            topDepths[i] = d
+            wSum += wt
+            wdSum += wt * d.toDouble()
+        }
+        if (wSum <= 1e-6) return OpticalFocusPlane(zFocus = -1f, confidence = 0f)
+        val zFocus = (wdSum / wSum).toFloat().coerceIn(0f, 1f)
+
+        // Tight depth variance among top-sharpest tiles + higher sharpness than far-off tiles = high confidence
+        var varSum = 0.0
+        for (i in 0 until topK) {
+            val diff = (topDepths[i] - zFocus).toDouble()
+            varSum += diff * diff
+        }
+        val stdTop = kotlin.math.sqrt(varSum / topK.toDouble()).toFloat()
+        val concentration = (1f - (stdTop / 0.28f)).coerceIn(0f, 1f)
+
+        var offPlaneSharpSum = 0.0
+        var offPlaneCount = 0
+        for (i in 0 until count) {
+            if (kotlin.math.abs(tileDepth[i] - zFocus) >= 0.22f) {
+                offPlaneSharpSum += tileSharp[i].toDouble()
+                offPlaneCount++
+            }
+        }
+        val sharpRatioConf = if (offPlaneCount >= 3) {
+            val topMean = (wSum / topK.toDouble()).toFloat()
+            val offMean = (offPlaneSharpSum / offPlaneCount.toDouble()).toFloat()
+            val drop = (topMean - offMean) / topMean.coerceAtLeast(1f)
+            ((drop - 0.15f) / 0.55f).coerceIn(0f, 1f)
+        } else {
+            concentration * 0.4f
+        }
+        val confidence = (0.55f * concentration + 0.45f * sharpRatioConf).coerceIn(0f, 1f)
+        return OpticalFocusPlane(zFocus = zFocus, confidence = confidence)
+    }
+
     /** Estimates the median depth inside a YOLO person's pixel mask (or upper torso fallback). */
     fun estimatePersonMaskDepth(
         depthMap: FloatArray,

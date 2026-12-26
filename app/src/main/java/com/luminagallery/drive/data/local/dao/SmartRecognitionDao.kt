@@ -66,7 +66,8 @@ data class FaceEmbeddingRow(val faceId: String, val embeddingBlob: ByteArray)
 data class ReviewFaceRow(
     val itemId: String, val faceId: String, val personId: String?, val photoEpochMs: Long,
     val isExcludedByUser: Boolean, val isUserConfirmed: Boolean, val qualityScore: Float,
-    val bboxLeft: Float, val bboxTop: Float, val bboxRight: Float, val bboxBottom: Float
+    val bboxLeft: Float, val bboxTop: Float, val bboxRight: Float, val bboxBottom: Float,
+    val roleProb: Float = -1f
 )
 
 data class ReviewBackgroundRow(
@@ -754,7 +755,7 @@ interface SmartRecognitionDao {
     suspend fun getUnreviewedBackgroundFacePhotoIds(minRelWidth: Float, limit: Int): List<String>
 
     @Query("SELECT itemId, faceId, personId, photoEpochMs, isExcludedByUser, isUserConfirmed, " +
-        "qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom FROM detected_faces WHERE itemId IN (:ids)")
+        "qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom, roleProb FROM detected_faces WHERE itemId IN (:ids)")
     suspend fun getReviewFaces(ids: List<String>): List<ReviewFaceRow>
 
     @Query("SELECT itemId, bgFaceId, photoEpochMs, qualityScore, bboxLeft, bboxTop, bboxRight, bboxBottom " +

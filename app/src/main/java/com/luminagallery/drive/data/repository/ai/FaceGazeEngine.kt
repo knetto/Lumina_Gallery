@@ -40,30 +40,99 @@ internal object FaceGazeScorer {
         val yawDeg: Float,
         val pitchDeg: Float,
         val angleOffLensDeg: Float,
-        val cameraEyeContactScore: Float
+        val cameraEyeContactScore: Float,
+        val gazeConfidence: Float = -1f
     )
+
+    /**
+     * Decodes a 90-bin gaze classification logit vector into `(angleDeg, confidence)` where
+     * `confidence = 1 - H(p) / ln(N)` (`0` = flat/uncertain, `1` = sharp peak).
+     */
+    fun decodeGazeAngleWithConfidence(logits: FloatArray): Pair<Float, Float> {
+        if (logits.isEmpty()) return Float.NaN to 0f
+        var maxLogit = Float.NEGATIVE_INFINITY
+        for (v in logits) {
+            if (!v.isFinite()) return Float.NaN to 0f
+            if (v > maxLogit) maxLogit = v
+        }
+        if (!maxLogit.isFinite()) return Float.NaN to 0f
+        val n = logits.size
+        var sumExp = 0.0
+        var weightedSum = 0.0
+        val exps = DoubleArray(n)
+        for (i in 0 until n) {
+            val e = exp((logits[i] - maxLogit).toDouble())
+            exps[i] = e
+            sumExp += e
+            weightedSum += e * i.toDouble()
+        }
+        if (sumExp <= 0.0 || !sumExp.isFinite()) return Float.NaN to 0f
+        val inv = 1.0 / sumExp
+        var entropy = 0.0
+        for (i in 0 until n) {
+            val p = exps[i] * inv
+            if (p > 1e-12) entropy -= p * kotlin.math.ln(p)
+        }
+        val maxEnt = kotlin.math.ln(n.toDouble().coerceAtLeast(2.0))
+        val confidence = (1.0 - entropy / maxEnt).toFloat().coerceIn(0f, 1f)
+        val angle = ((weightedSum * inv) * BIN_WIDTH_DEG.toDouble() - ANGLE_OFFSET_DEG.toDouble()).toFloat()
+        return angle to confidence
+    }
 
     /**
      * Decodes a 90-bin gaze classification logit vector into a continuous angle in degrees via
      * numerically stable softmax expectation: `sum(p[i] * i) * 4 - 180`.
      */
-    fun decodeGazeAngleDeg(logits: FloatArray): Float {
-        if (logits.isEmpty()) return Float.NaN
-        var maxLogit = Float.NEGATIVE_INFINITY
-        for (v in logits) {
-            if (!v.isFinite()) return Float.NaN
-            if (v > maxLogit) maxLogit = v
+    fun decodeGazeAngleDeg(logits: FloatArray): Float = decodeGazeAngleWithConfidence(logits).first
+
+    /**
+     * Computes F-formation mutual / focal-object joint attention score `[0..1]`:
+     * projects a 2D gaze ray from `box.center` along `-sin(gazeYawDeg)` (since MobileOne-S0
+     * reports negative yaw when looking viewer's RIGHT!) and checks alignment toward either a
+     * same-plane foreground peer face (e.g., two friends interacting in `atelier_guy`) or a
+     * dominant foreground object (e.g., cake, pet, vehicle).
+     */
+    fun computeMutualOrFocalGazeScore(
+        faceIdx: Int,
+        box: PersonMemoryEngine.FaceBox,
+        gazeYawDeg: Float,
+        gazeConfidence: Float,
+        allFaces: List<FaceClusteringEngine.FaceSalienceInput>,
+        foregroundObjectBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+    ): Float {
+        if (!gazeYawDeg.isFinite() || abs(gazeYawDeg) < 8f) return 0f
+        val confWeight = if (gazeConfidence in 0f..1f) (0.4f + 0.6f * gazeConfidence) else 0.75f
+        // MobileOne-S0 sign convention: negative yaw = looking viewer's RIGHT (+X direction).
+        val dirX = -kotlin.math.sin(Math.toRadians(gazeYawDeg.toDouble())).toFloat()
+        val cx = box.centerX
+        val cy = box.centerY
+        var best = 0f
+        for (peer in allFaces) {
+            if (peer.index == faceIdx) continue
+            val dx = peer.box.centerX - cx
+            val dy = peer.box.centerY - cy
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist < 0.03f || dist > 0.75f) continue
+            // Require gaze ray pointing horizontally toward the peer
+            if (dx * dirX <= 0f) continue
+            val align = abs(dx) / dist
+            val heightGap = abs(dy) / dist
+            val rayScore = (align * (1f - heightGap * 0.55f)).coerceIn(0f, 1f)
+            val peerBonus = if (peer.inForegroundDepthPlane) 1.0f else 0.6f
+            val cand = rayScore * peerBonus * confWeight
+            if (cand > best) best = cand
         }
-        if (!maxLogit.isFinite()) return Float.NaN
-        var sumExp = 0.0
-        var weightedSum = 0.0
-        for (i in logits.indices) {
-            val e = exp((logits[i] - maxLogit).toDouble())
-            sumExp += e
-            weightedSum += e * i.toDouble()
+        for (obj in foregroundObjectBoxes) {
+            if (!obj.isValidBox) continue
+            val dx = obj.centerX - cx
+            val dy = obj.centerY - cy
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist < 0.04f || dist > 0.80f || dx * dirX <= 0f) continue
+            val align = abs(dx) / dist
+            val cand = (align * 0.80f * confWeight).coerceIn(0f, 1f)
+            if (cand > best) best = cand
         }
-        if (sumExp <= 0.0 || !sumExp.isFinite()) return Float.NaN
-        return ((weightedSum / sumExp) * BIN_WIDTH_DEG.toDouble() - ANGLE_OFFSET_DEG.toDouble()).toFloat()
+        return best.coerceIn(0f, 1f)
     }
 
     /**
@@ -317,9 +386,10 @@ internal class FaceGazeEngine(private val context: Context) {
                         ?: return null
                     val yawLogits = extractFloatArray(yawTensor) ?: return null
                     val pitchLogits = extractFloatArray(pitchTensor) ?: return null
-                    val yawDeg = FaceGazeScorer.decodeGazeAngleDeg(yawLogits)
-                    val pitchDeg = FaceGazeScorer.decodeGazeAngleDeg(pitchLogits)
+                    val (yawDeg, yawConf) = FaceGazeScorer.decodeGazeAngleWithConfidence(yawLogits)
+                    val (pitchDeg, pitchConf) = FaceGazeScorer.decodeGazeAngleWithConfidence(pitchLogits)
                     if (!yawDeg.isFinite() || !pitchDeg.isFinite()) return null
+                    val gazeConf = (0.5f * (yawConf + pitchConf)).coerceIn(0f, 1f)
                     val (score, angleOffLens) = FaceGazeScorer.scoreCameraEyeContact(
                         gazeYawDeg = yawDeg,
                         gazePitchDeg = pitchDeg,
@@ -333,7 +403,8 @@ internal class FaceGazeEngine(private val context: Context) {
                         yawDeg = yawDeg,
                         pitchDeg = pitchDeg,
                         angleOffLensDeg = angleOffLens,
-                        cameraEyeContactScore = score
+                        cameraEyeContactScore = score,
+                        gazeConfidence = gazeConf
                     )
                 }
             }

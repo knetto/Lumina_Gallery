@@ -34,11 +34,19 @@ internal object BodyPoseOrientationScorer {
     const val KP_NOSE: Int = 0
     const val KP_LEFT_SHOULDER: Int = 5
     const val KP_RIGHT_SHOULDER: Int = 6
+    const val KP_LEFT_ELBOW: Int = 7
+    const val KP_RIGHT_ELBOW: Int = 8
+    const val KP_LEFT_WRIST: Int = 9
+    const val KP_RIGHT_WRIST: Int = 10
+    const val KP_LEFT_HIP: Int = 11
+    const val KP_RIGHT_HIP: Int = 12
 
     data class BodyPosePrediction(
         val signedShoulderSpan: Float,
         val shoulderConfidence: Float,
-        val torsoEngagementScore: Float
+        val torsoEngagementScore: Float,
+        val armsEngagedScore: Float = 0f,
+        val bodyOrientationToGroup: Float = 0f
     )
 
     data class SquareCropSpec(
@@ -137,6 +145,54 @@ internal object BodyPoseOrientationScorer {
             torsoEngagementScore = (vis * orient).coerceIn(0f, 1f)
         )
     }
+
+    /**
+     * Extracts expressive arm engagement (peace-sign, waving, selfie-arm, hugging) and
+     * torso orientation to the group center from all 17 MoveNet keypoints `[17, 3]` `(y, x, conf)`.
+     */
+    fun scoreFullUpperBodyPose(
+        keypointsNormImg: Array<FloatArray>, // [17] -> (x, y, conf) in full-image [0..1]
+        faceBox: PersonMemoryEngine.FaceBox,
+        groupCenterX: Float = 0.5f
+    ): BodyPosePrediction {
+        val ls = keypointsNormImg[KP_LEFT_SHOULDER]
+        val rs = keypointsNormImg[KP_RIGHT_SHOULDER]
+        val base = scoreTorsoEngagement(
+            leftShoulderX = ls[0], leftShoulderY = ls[1], leftConf = ls[2],
+            rightShoulderX = rs[0], rightShoulderY = rs[1], rightConf = rs[2],
+            faceBox = faceBox
+        )
+        val shY = 0.5f * (ls[1] + rs[1])
+        val fh = faceBox.height.coerceAtLeast(1e-4f)
+        val lh = keypointsNormImg[KP_LEFT_HIP]
+        val rh = keypointsNormImg[KP_RIGHT_HIP]
+        val torsoRefY = if (lh[2] >= 0.2f && rh[2] >= 0.2f) 0.5f * (lh[1] + rh[1]) else shY + fh * 2.5f
+        val armRaiseThresholdY = shY + 0.35f * (torsoRefY - shY).coerceAtLeast(fh * 0.6f)
+
+        var bestArm = 0f
+        for (idx in intArrayOf(KP_LEFT_ELBOW, KP_RIGHT_ELBOW, KP_LEFT_WRIST, KP_RIGHT_WRIST)) {
+            val pt = keypointsNormImg[idx]
+            val conf = pt[2].coerceIn(0f, 1f)
+            if (conf < 0.22f) continue
+            val isWrist = idx == KP_LEFT_WRIST || idx == KP_RIGHT_WRIST
+            val lift = ((armRaiseThresholdY - pt[1]) / (fh * 1.6f)).coerceIn(0f, 1f)
+            val score = lift * conf * (if (isWrist) 1.0f else 0.72f)
+            if (score > bestArm) bestArm = score
+        }
+
+        // Torso orientation score: open shoulders facing camera (+1), turned toward group (+0.5), back-turned (-1)
+        val spanNorm = (base.signedShoulderSpan / 1.8f).coerceIn(-1f, 1f)
+        val towardGroupBonus = if (abs(faceBox.centerX - groupCenterX) > 0.08f && ls[2] >= 0.25f && rs[2] >= 0.25f) {
+            val shoulderCenterX = 0.5f * (ls[0] + rs[0])
+            if ((groupCenterX - faceBox.centerX) * (shoulderCenterX - faceBox.centerX) > 0f) 0.15f else -0.10f
+        } else 0f
+        val orientation = (spanNorm + towardGroupBonus).coerceIn(-1f, 1f)
+
+        return base.copy(
+            armsEngagedScore = bestArm.coerceIn(0f, 1f),
+            bodyOrientationToGroup = orientation
+        )
+    }
 }
 
 /**
@@ -196,7 +252,8 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
     fun estimateUpperBodyPose(
         source: Bitmap,
         faceBox: PersonMemoryEngine.FaceBox,
-        personBox: PersonMemoryEngine.FaceBox? = null
+        personBox: PersonMemoryEngine.FaceBox? = null,
+        groupCenterX: Float = 0.5f
     ): BodyPoseOrientationScorer.BodyPosePrediction? {
         if (!faceBox.isValidBox || source.width < 16 || source.height < 16) return null
         val interp = ensureInterpreter() ?: return null
@@ -233,23 +290,23 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
             interp.run(inputBuffer, outputTensor)
 
             val kp = outputTensor[0][0]
-            val ls = kp[BodyPoseOrientationScorer.KP_LEFT_SHOULDER]
-            val rs = kp[BodyPoseOrientationScorer.KP_RIGHT_SHOULDER]
             val invW = 1f / w.toFloat()
             val invH = 1f / h.toFloat()
-            val lsX = (spec.x0 + (ls[1] * spec.side - spec.padLeft)) * invW
-            val lsY = (spec.y0 + (ls[0] * spec.side - spec.padTop)) * invH
-            val rsX = (spec.x0 + (rs[1] * spec.side - spec.padLeft)) * invW
-            val rsY = (spec.y0 + (rs[0] * spec.side - spec.padTop)) * invH
-            if (!lsX.isFinite() || !lsY.isFinite() || !rsX.isFinite() || !rsY.isFinite()) return null
-            BodyPoseOrientationScorer.scoreTorsoEngagement(
-                leftShoulderX = lsX,
-                leftShoulderY = lsY,
-                leftConf = ls[2],
-                rightShoulderX = rsX,
-                rightShoulderY = rsY,
-                rightConf = rs[2],
-                faceBox = faceBox
+            val mapped = Array(BodyPoseOrientationScorer.NUM_KEYPOINTS) { i ->
+                val raw = kp[i]
+                floatArrayOf(
+                    (spec.x0 + (raw[1] * spec.side - spec.padLeft)) * invW,
+                    (spec.y0 + (raw[0] * spec.side - spec.padTop)) * invH,
+                    raw[2]
+                )
+            }
+            val ls = mapped[BodyPoseOrientationScorer.KP_LEFT_SHOULDER]
+            val rs = mapped[BodyPoseOrientationScorer.KP_RIGHT_SHOULDER]
+            if (!ls[0].isFinite() || !ls[1].isFinite() || !rs[0].isFinite() || !rs[1].isFinite()) return null
+            BodyPoseOrientationScorer.scoreFullUpperBodyPose(
+                keypointsNormImg = mapped,
+                faceBox = faceBox,
+                groupCenterX = groupCenterX
             )
         } catch (oom: OutOfMemoryError) {
             Log.w(TAG, "MoveNet inference OOM", oom)

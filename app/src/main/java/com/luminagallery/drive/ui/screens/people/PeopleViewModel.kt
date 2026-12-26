@@ -2181,8 +2181,23 @@ class PeopleViewModel(
     }
 
     internal companion object {
-        internal fun isPrimaryVisibleGroup(person: PersonSummary): Boolean =
-            person.isNamed || person.isFavorite || person.photoCount >= 2
+        internal const val MIN_DISTINCT_MOMENT_SPAN_MS = 60_000L
+
+        internal fun isPrimaryVisibleGroup(
+            person: PersonSummary,
+            photoSpanMs: Long = if (person.minPhotoEpochMs > 0L && person.maxPhotoEpochMs >= person.minPhotoEpochMs) {
+                person.maxPhotoEpochMs - person.minPhotoEpochMs
+            } else {
+                Long.MAX_VALUE
+            },
+            distinctDays: Int = if (photoSpanMs in 0L until MIN_DISTINCT_MOMENT_SPAN_MS) 1 else Int.MAX_VALUE
+        ): Boolean {
+            if (person.isNamed || person.isFavorite) return true
+            if (person.photoCount >= 3) return true
+            if (person.photoCount < 2) return false
+            // Keep unnamed 2-frame burst strangers (< 60s apart on the same day) out of People grid.
+            return photoSpanMs >= MIN_DISTINCT_MOMENT_SPAN_MS || distinctDays >= 2
+        }
 
         internal fun orderMergeSuggestionPair(
             a: PersonSummary,

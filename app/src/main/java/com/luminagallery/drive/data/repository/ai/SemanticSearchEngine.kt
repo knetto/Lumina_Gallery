@@ -2231,44 +2231,255 @@ internal class SemanticSearchEngine(private val context: Context) {
             sess.run(mapOf(inputName to tensor))
         }
 
-    /** Encodes a photo into a compact int8 semantic vector (`768 B` SigLIP 2 or `512 B` CLIP). */
-    fun encodeImage(source: Bitmap): ByteArray? = synchronized(visionLock) {
+    /**
+     * Zero-extra-FLOP SigLIP 2 spatial patch grid (`16×16×768`) captured alongside the pooled
+     * `[768]` image embedding in the single vision forward pass.
+     */
+    class ImageWithPatchGrid(
+        val pooled: FloatArray,
+        val pooledInt8: ByteArray,
+        val patchTokens: FloatArray,
+        val gridSize: Int,
+        val dim: Int
+    )
+
+    /**
+     * Area-weighted RoI pooling over SigLIP 2's `[gridSize × gridSize × dim]` patch tokens inside
+     * normalized [box], returning an L2-normalized `[dim]` vector (`< 0.05 ms` pure Kotlin).
+     */
+    fun poolPatchRegion(grid: ImageWithPatchGrid, box: PersonMemoryEngine.FaceBox): FloatArray? {
+        if (!box.isValidBox || grid.gridSize <= 0 || grid.dim <= 0) return null
+        val g = grid.gridSize
+        val d = grid.dim
+        if (grid.patchTokens.size < g * g * d) return null
+        // Slightly expand around head+upper-torso for richer subject-vs-bystander patch semantics
+        val bx0 = (box.left - box.width * 0.15f).coerceIn(0f, 1f) * g
+        val by0 = (box.top - box.height * 0.10f).coerceIn(0f, 1f) * g
+        val bx1 = (box.right + box.width * 0.15f).coerceIn(0f, 1f) * g
+        val by1 = (box.bottom + box.height * 0.35f).coerceIn(0f, 1f) * g
+        val ix0 = bx0.toInt().coerceIn(0, g - 1)
+        val iy0 = by0.toInt().coerceIn(0, g - 1)
+        val ix1 = kotlin.math.ceil(bx1.toDouble()).toInt().coerceIn(ix0 + 1, g)
+        val iy1 = kotlin.math.ceil(by1.toDouble()).toInt().coerceIn(iy0 + 1, g)
+        val acc = FloatArray(d)
+        var wSum = 0f
+        for (py in iy0 until iy1) {
+            val oy = (minOf(by1, (py + 1).toFloat()) - maxOf(by0, py.toFloat())).coerceAtLeast(0.01f)
+            for (px in ix0 until ix1) {
+                val ox = (minOf(bx1, (px + 1).toFloat()) - maxOf(bx0, px.toFloat())).coerceAtLeast(0.01f)
+                val wt = ox * oy
+                val off = (py * g + px) * d
+                for (k in 0 until d) acc[k] += grid.patchTokens[off + k] * wt
+                wSum += wt
+            }
+        }
+        if (wSum <= 0f) return null
+        var normSq = 0.0
+        for (k in 0 until d) {
+            val v = acc[k] / wSum
+            acc[k] = v
+            normSq += (v * v).toDouble()
+        }
+        if (normSq <= 1e-12) return null
+        val inv = (1.0 / kotlin.math.sqrt(normSq)).toFloat()
+        for (k in 0 until d) acc[k] *= inv
+        return acc
+    }
+
+    /**
+     * Zero-extra-FLOP patch-RoI role & scene-contrast scoring:
+     * returns `(patchFaceRoleMargin, patchSceneContrast)` (`(NaN, NaN)` when unavailable).
+     */
+    fun scoreFacePatchRole(
+        grid: ImageWithPatchGrid?,
+        box: PersonMemoryEngine.FaceBox
+    ): Pair<Float, Float> {
+        if (grid == null || !isAvailable || !isSigLip2Active) return Float.NaN to Float.NaN
+        ensureAllStaticPromptVectors()
+        val posVecs = cachedGroupRolePosVecs ?: return Float.NaN to Float.NaN
+        val negVecs = cachedGroupRoleNegVecs ?: return Float.NaN to Float.NaN
+        if (posVecs.isEmpty() || negVecs.isEmpty()) return Float.NaN to Float.NaN
+        val roiVec = poolPatchRegion(grid, box) ?: return Float.NaN to Float.NaN
+        var posSum = 0f
+        for (v in posVecs) posSum += FaceClusteringEngine.cosineSimilarity(roiVec, v)
+        var negSum = 0f
+        for (v in negVecs) negSum += FaceClusteringEngine.cosineSimilarity(roiVec, v)
+        val margin = (posSum / posVecs.size.toFloat()) - (negSum / negVecs.size.toFloat())
+        val contrast = (1f - FaceClusteringEngine.cosineSimilarity(roiVec, grid.pooled)).coerceIn(0f, 2f)
+        return margin to contrast
+    }
+
+    private fun encodeImageInternal(source: Bitmap, includePatchGrid: Boolean): ImageWithPatchGrid? = synchronized(visionLock) {
         val sess = ensureVisionSession() ?: return null
         if (source.width < 16 || source.height < 16) return null
         return try {
             val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
-            // Official `siglip2-base-patch16-256` uses full-frame resize (`do_center_crop = false`),
-            // preserving 25-44% of edge content on 16:9 / 9:16 photos; MobileCLIP uses center-crop.
             val srcRect = if (isSigLip2Active) {
                 null
             } else {
                 val side = minOf(source.width, source.height)
-                val srcLeft = (source.width - side) / 2
-                val srcTop = (source.height - side) / 2
-                Rect(srcLeft, srcTop, srcLeft + side, srcTop + side)
+                Rect((source.width - side) / 2, (source.height - side) / 2, (source.width + side) / 2, (source.height + side) / 2)
             }
             work.canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
             writePixelsToVisionBuffer(work)
-
+            val wantPatches = includePatchGrid &&
+                isSigLip2Active &&
+                sess.outputNames.contains("pooler_output") &&
+                sess.outputNames.contains("last_hidden_state")
             OnnxTensor.createTensor(
                 env,
                 work.channels,
                 longArrayOf(1L, 3L, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
             ).use { tensor ->
-                runSessionForEmbedding(sess, visionInputName, tensor).use { result ->
-                    val vec = extractEmbeddingFromResult(result) ?: return null
-                    SemanticEmbeddingCodec.encodeInt8(vec).takeIf { it.size == embeddingDim }
+                val result = if (wantPatches) {
+                    sess.run(mapOf(visionInputName to tensor), setOf("pooler_output", "last_hidden_state"))
+                } else {
+                    runSessionForEmbedding(sess, visionInputName, tensor)
+                }
+                result.use { res ->
+                    val rawVec = extractEmbeddingFromResult(res) ?: return null
+                    val encoded = SemanticEmbeddingCodec.encodeInt8(rawVec).takeIf { it.size == embeddingDim }
+                        ?: return null
+                    val pooledNorm = rawVec.copyOf()
+                    var nSq = 0.0
+                    for (v in pooledNorm) nSq += (v * v).toDouble()
+                    if (nSq > 1e-12) {
+                        val inv = (1.0 / kotlin.math.sqrt(nSq)).toFloat()
+                        for (i in pooledNorm.indices) pooledNorm[i] *= inv
+                    }
+                    val patchTokens = if (wantPatches) {
+                        val pt = res.get("last_hidden_state").orElse(null) as? OnnxTensor
+                        val expected = 256 * embeddingDim
+                        val fb = pt?.floatBuffer
+                        if (fb != null && fb.remaining() >= expected) {
+                            FloatArray(expected).also { fb.get(it) }
+                        } else FloatArray(0)
+                    } else FloatArray(0)
+                    ImageWithPatchGrid(
+                        pooled = pooledNorm,
+                        pooledInt8 = encoded,
+                        patchTokens = patchTokens,
+                        gridSize = if (patchTokens.isNotEmpty()) 16 else 0,
+                        dim = embeddingDim
+                    )
                 }
             }
         } catch (oom: OutOfMemoryError) {
-            Log.w(TAG, "$displayModelName image encoding OOM", oom)
+            Log.w(TAG, "$displayModelName patch-grid encoding OOM", oom)
             null
         } catch (e: Exception) {
-            Log.w(TAG, "$displayModelName image encoding error", e)
+            Log.w(TAG, "$displayModelName patch-grid encoding error", e)
             null
         }
     }
+
+    /**
+     * Single-pass SigLIP 2 vision encoder capturing BOTH `pooler_output` `[768]` and
+     * `last_hidden_state` `[16×16×768]` patch tokens (`0 ms` extra forward pass!).
+     */
+    fun encodeImageWithPatchGrid(source: Bitmap): ImageWithPatchGrid? =
+        encodeImageInternal(source, includePatchGrid = true)
+
+    data class Scene6WayProbs(
+        val posedGroup: Float,
+        val candidGroup: Float,
+        val portraitFg: Float,
+        val incidentalScenic: Float,
+        val denseCrowd: Float,
+        val printedDepiction: Float
+    )
+
+    private val scene6WayLock = Any()
+
+    @Volatile
+    private var cachedScene6WayPrototypes: Array<FloatArray>? = null
+
+    private fun ensureScene6WayPrototypes(): Array<FloatArray>? {
+        cachedScene6WayPrototypes?.let { return it }
+        synchronized(scene6WayLock) {
+            cachedScene6WayPrototypes?.let { return it }
+            if (!isAvailable || !isSigLip2Active) return null
+            val banks = arrayOf(
+                listOf(
+                    "this is a photo of a posed group portrait of family, friends, or teammates looking at the camera.",
+                    "this is a photo of people gathered together in rows posing for a group picture.",
+                    "this is a photo of people sitting or standing around a table or event posing together."
+                ),
+                listOf(
+                    "this is a photo of a small group of friends, players, or participants interacting together.",
+                    "this is a photo of an athletic team, band, or wedding party during an event."
+                ),
+                listOf(
+                    "this is a photo of one or two foreground people posing clearly for the camera.",
+                    "this is a close-up portrait photo focused on one or two main people."
+                ),
+                listOf(
+                    "this is a wide photo of a famous monument, building, or street scene with incidental passersby.",
+                    "this is a photo where an animal, vehicle, food, or object in the foreground is the main subject.",
+                    "this is a travel scenery, street traffic, or architecture photo not focused on a group of people."
+                ),
+                listOf(
+                    "this is a photo of a huge crowd, street demonstration, festival, or packed audience.",
+                    "this is a wide shot of many people marching, protesting, or watching an event."
+                ),
+                listOf(
+                    "this is a photo of a printed poster, flyer, schedule graphic, mural, or storefront advertisement.",
+                    "this is a photo of printed faces on signs, banners, walls, or a graphic design collage."
+                )
+            )
+            val protos = Array(banks.size) { FloatArray(embeddingDim) }
+            for (i in banks.indices) {
+                var count = 0
+                for (p in banks[i]) {
+                    val vec = encodeText(p) ?: continue
+                    if (vec.size == embeddingDim) {
+                        for (d in 0 until embeddingDim) protos[i][d] += vec[d]
+                        count++
+                    }
+                }
+                if (count == 0) return null
+                var nSq = 0.0
+                for (d in 0 until embeddingDim) {
+                    protos[i][d] /= count.toFloat()
+                    nSq += (protos[i][d] * protos[i][d]).toDouble()
+                }
+                if (nSq > 1e-12) {
+                    val inv = (1.0 / kotlin.math.sqrt(nSq)).toFloat()
+                    for (d in 0 until embeddingDim) protos[i][d] *= inv
+                }
+            }
+            cachedScene6WayPrototypes = protos
+            return protos
+        }
+    }
+
+    /** Zero-vision-cost 6-way whole-photo scene probabilities via already-encoded SigLIP 2 vector. */
+    fun computeScene6WayProbs(semanticVecOrNull: FloatArray?): Scene6WayProbs? {
+        if (semanticVecOrNull == null || semanticVecOrNull.size != embeddingDim) return null
+        val protos = ensureScene6WayPrototypes() ?: return null
+        val logits = FloatArray(6) { i -> FaceClusteringEngine.cosineSimilarity(semanticVecOrNull, protos[i]) }
+        val probs = SubjectVerificationJury.softmax(logits, temperature = 100f)
+        return Scene6WayProbs(
+            posedGroup = probs[0],
+            candidGroup = probs[1],
+            portraitFg = probs[2],
+            incidentalScenic = probs[3],
+            denseCrowd = probs[4],
+            printedDepiction = probs[5]
+        )
+    }
+
+    fun computeScene6WayProbsFromBlob(semanticBlob: ByteArray): Scene6WayProbs? {
+        if (semanticBlob.size != embeddingDim) return null
+        val inv = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
+        if (inv <= 0f) return null
+        val decoded = FloatArray(embeddingDim) { i -> semanticBlob[i].toFloat() * inv }
+        return computeScene6WayProbs(decoded)
+    }
+
+    /** Encodes a photo into a compact int8 semantic vector (`768 B` SigLIP 2 or `512 B` CLIP). */
+    fun encodeImage(source: Bitmap): ByteArray? = encodeImageInternal(source, includePatchGrid = false)?.pooledInt8
 
     /** Ensures SigLIP 2 prompts follow official `"this is a photo of ... ."` lowercase + period formatting. */
     private fun formatSigLip2Sentence(raw: String): String {

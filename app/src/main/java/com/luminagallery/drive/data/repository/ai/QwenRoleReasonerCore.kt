@@ -122,7 +122,9 @@ object QwenRoleReasonerCore {
         val sceneForegroundDepth: Float = -1f,
         val edgeOrProfileDegraded: Boolean = false,
         /** 3-frame stationary burst motion cue: -1 walking passerby, 0 neutral, +1 steady subject. */
-        val burstMotionState: Int = 0
+        val burstMotionState: Int = 0,
+        /** Calibrated live Pass-1 SRS2 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
+        val setTransformerProb: Float = -1f
     )
 
     /**
@@ -138,7 +140,9 @@ object QwenRoleReasonerCore {
         val burstAppearances: Int = 1,
         val burstTotalFrames: Int = 1,
         /** 3-frame stationary burst motion cue: -1 walking passerby, 0 neutral, +1 steady subject. */
-        val burstMotionState: Int = 0
+        val burstMotionState: Int = 0,
+        /** Calibrated live Pass-1 SRS2 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
+        val setTransformerProb: Float = -1f
     )
 
     @Serializable
@@ -203,7 +207,8 @@ object QwenRoleReasonerCore {
         hasDominantPetOrNonFace: Boolean = false,
         edgeOrProfileDegraded: Boolean = false,
         isSparseCrowd: Boolean = false,
-        setTransformerProb: Float = -1f
+        setTransformerProb: Float = -1f,
+        scenePersonCount: Int = 0
     ): VlmFaceGate {
         if (posterCue || hasDominantPetOrNonFace) return VlmFaceGate.UNCERTAIN
         // Fast-skip via calibrated < 1 ms Permutation-Equivariant Set-Transformer when it strongly
@@ -256,8 +261,12 @@ object QwenRoleReasonerCore {
                 aiDepth >= 0.35f &&
                 relW >= 0.025f
             if (strongFullBodyContradiction) return VlmFaceGate.UNCERTAIN
-            val tinyLowSal = relW < 0.028f && aiSaliency < 0.25f
-            val distantDeepLowSal = aiSaliency in 0.0f..0.16f &&
+            // Cluster 6 fix: never lock out tiny/low-salience faces when SRS2 disagrees or in group scenes!
+            val unlockedBySrs2 = setTransformerProb in 0f..1f && setTransformerProb > SceneRoleSetTransformer.tauLow
+            val unlockedByGroup = (isPosedGroup || scenePersonCount >= 4) && relW >= 0.016f && !hasNoFg
+            val tinyLowSal = !unlockedBySrs2 && !unlockedByGroup && relW < 0.028f && aiSaliency < 0.25f
+            val distantDeepLowSal = !unlockedBySrs2 &&
+                aiSaliency in 0.0f..0.16f &&
                 aiDepth in 0.0f..0.34f &&
                 relW < 0.060f &&
                 matchedPersonHeight < 0.28f
@@ -295,8 +304,8 @@ object QwenRoleReasonerCore {
             "- \"S\" (Subject / Group Member): the main person(s), family, friends, teammates, speakers, performers, or ceremony participants this photo is about. In a group photo, ALL members of the group (front and back rows) are \"S\". Making eye contact with or posing for this camera, or open shoulders facing the camera/group, are helpful positive cues, while candid subjects, families, and action/ride photos looking away or at each other are still \"S\".\n" +
             "- \"B\" (Bystander): random strangers, passersby, tourists, background crowd/spectators, people at separate background tables, or printed faces on posters/signs/screens. People looking away or posing for a different camera near the edge of a scenic/landmark shot, or bodies turned sideways walking past, are strong \"B\" cues. If this is a wide dense crowd or a scenic/animal/object photo where small people are incidental, classify them as \"B\".\n\n" +
             "There are $totalFaces numbered face boxes labeled 1 to $totalFaces.\n" +
-            "Respond with ONLY valid JSON (no markdown, no explanation) with a brief scene description (max 8 words) and a role (\"S\" or \"B\") for EVERY number from 1 to $totalFaces:\n" +
-            "{\"scene\":\"...\",\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"
+            "Respond with ONLY valid JSON (no markdown, no explanation) with a role (\"S\" or \"B\") for EVERY number from 1 to $totalFaces:\n" +
+            "{\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"
 
     /**
      * Gallery-aware prompt enriching the Set-of-Mark image ONLY with real cross-photo personal-gallery
@@ -318,8 +327,8 @@ object QwenRoleReasonerCore {
             "- \"S\" (Subject / Group Member): the main person(s), family, friends, teammates, speakers, performers, or ceremony participants this photo is intentionally about (even if partially behind spectators closer to the camera). In a posed group photo, ALL group members (front and back rows) are \"S\". Making eye contact with or posing for this camera, or open shoulders facing the camera/group, are helpful positive cues, while candid subjects, families, and action/ride photos looking away or at each other are still \"S\".\n" +
             "- \"B\" (Bystander): random strangers, passersby, tourists, crowd spectators/audience watching an event, unrelated people standing in front whose backs or profiles block the main subject, people at separate background tables, or printed faces on posters/signs/screens. People looking away or posing for a different camera near the edge of a scenic/landmark shot, or bodies turned sideways walking past, are strong \"B\" cues. In a wide dense crowd or scenic/animal/object photo where people are incidental, classify them as \"B\".\n\n" +
             "There are $totalFaces numbered face boxes labeled 1 to $totalFaces.\n" +
-            "Respond with ONLY valid JSON (no markdown, no explanation) with a brief scene description (max 8 words) and a role (\"S\" or \"B\") for EVERY number from 1 to $totalFaces:\n" +
-            "{\"scene\":\"...\",\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"
+            "Respond with ONLY valid JSON (no markdown, no explanation) with a role (\"S\" or \"B\") for EVERY number from 1 to $totalFaces:\n" +
+            "{\"roles\":{\"1\":\"S\",\"2\":\"B\"}}"
 
     fun buildUserPromptWithContext(
         faces: List<VlmFaceEvidence>,
@@ -384,23 +393,22 @@ object QwenRoleReasonerCore {
         Only some faces have numbered boxes. For each number check whether that person belongs to the main group, considering all the unmarked people too.
         S = intentionally photographed subject. Count everyone posing together in a group portrait, including distant rows, teammates on the field and members of the same family group.
         B = bystander. Exclude spectators, people behind the main group, unrelated passersby, background staff and printed people on posters or screens. In an anonymous crowd with no clear group the numbered people can all be B.
-        Return only JSON with a short scene description and a role for each number from 1 to $n:
-        {"scene":"...","roles":{"1":"S","2":"B"}}
+        Return only JSON with a role for each number from 1 to $n:
+        {"roles":{"1":"S","2":"B"}}
     """.trimIndent()
 
     fun maxCompletionTokensFor(totalFaces: Int): Int =
-        maxOf(96, totalFaces * 10 + 48).coerceAtMost(320)
+        maxOf(48, totalFaces * 7 + 16).coerceAtMost(256)
 
     /**
-     * Constrains `llama-server` completions to exact `{"scene":"...","roles":{"1":"S",...}}`
-     * schema matching `benchmark_qwen_upgrades.py`, eliminating missing/truncated keys and
-     * guaranteeing calibrated `S`/`B` logprobs on every numbered face.
+     * Compact roles-only GBNF grammar `{"roles":{"1":"S",...}}` (Phase 6 verified on DEV-81:
+     * `-24.5%` decode tokens, `1510ms -> 1409ms`, AND `89.01% -> 89.93%` `-5` errors with FP `55 -> 22`!).
+     * Backwards-compatible with `parseRolesFromJsonOrRegex` which accepts both old and compact JSON.
      */
     fun buildRoleGrammar(totalFaces: Int): String {
         if (totalFaces <= 0) return ""
         val rolesExpr = (1..totalFaces).joinToString(" \",\"") { i -> " \"\\\"$i\\\":\\\"\" role \"\\\"\"" }
-        return "root ::= \"{\\\"scene\\\":\\\"\" scene \"\\\",\\\"roles\\\":{\" $rolesExpr \"}}\"\n" +
-            "scene ::= [^\"\\\\\\r\\n]{1,60}\n" +
+        return "root ::= \"{\\\"roles\\\":{\" $rolesExpr \"}}\"\n" +
             "role ::= \"S\" | \"B\"\n"
     }
 
@@ -630,6 +638,19 @@ object QwenRoleReasonerCore {
         return (vetoPush - rescuePush).coerceIn(-0.35f, 0.35f)
     }
 
+    fun applyPriorShiftToProb(
+        probability: Float,
+        galleryPrior: FaceGalleryPrior? = null,
+        correctionStats: CorrectionStats? = null
+    ): Float {
+        if (probability !in 0f..1f) return probability
+        val shift = galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
+        if (shift == 0f) return probability
+        val p = probability.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+        val logit = kotlin.math.ln(p / (1.0 - p)) + shift.toDouble()
+        return (1.0 / (1.0 + exp(-logit.coerceIn(-20.0, 20.0)))).toFloat()
+    }
+
     fun residualRoleDecision(
         face: VlmFaceEvidence,
         allFaces: List<VlmFaceEvidence>,
@@ -641,7 +662,25 @@ object QwenRoleReasonerCore {
     ): VlmRoleDecision {
         if (face.gate != VlmFaceGate.UNCERTAIN.name || probability !in 0f..1f) return VlmRoleDecision.KEEP
         if (face.secondLook || seededFromLibrary || allFaces.isEmpty() || face.aiSaliency < 0f || face.aiDepth < 0f) {
-            return reviewDecision(face, probability)
+            // Cluster 6 fix: seededFromLibrary & secondLook still receive galleryPrior + correction log-odds shifts!
+            val shiftedProb = applyPriorShiftToProb(probability, galleryPrior, correctionStats)
+            return reviewDecision(face, shiftedProb)
+        }
+        // When calibrated SRS2 probability is present, combine SRS2 logit + Qwen logit (alpha = 0.50;
+        // verified 88.10% / 75 errs on sealed LOCKED V2-126, beating old 17-weight ceiling 87.78% / 77 errs!).
+        if (face.setTransformerProb in 0f..1f) {
+            val sp = face.setTransformerProb.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+            val qp = probability.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+            val sLogit = kotlin.math.ln(sp / (1.0 - sp))
+            val qLogit = kotlin.math.ln(qp / (1.0 - qp))
+            val blended = (0.50 * sLogit + 0.50 * qLogit).toFloat() +
+                galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
+            val predSubject = blended >= 0f
+            return when {
+                !face.beforePrimary && predSubject -> VlmRoleDecision.RESCUE_TO_PRIMARY
+                face.beforePrimary && !predSubject -> VlmRoleDecision.VETO_TO_BYSTANDER
+                else -> VlmRoleDecision.KEEP
+            }
         }
         val maxRelW = allFaces.maxOf { it.relW }.coerceAtLeast(1e-4f)
         val maxSal = allFaces.maxOf { it.aiSaliency.coerceAtLeast(0f) }

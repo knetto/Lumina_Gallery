@@ -691,7 +691,8 @@ data class MediaItem(
     val storagePath: String? = null,
     val daySectionLabel: String = monthYearLabel,
     val dateRecoveredFromFilename: Boolean = false,
-    val fileModifiedEpochMs: Long = 0L
+    val fileModifiedEpochMs: Long = 0L,
+    val ownerPackageName: String? = null
 ) {
     val isVideo: Boolean get() = mediaType == MediaType.VIDEO
     val isRaw: Boolean get() = mediaType == MediaType.RAW

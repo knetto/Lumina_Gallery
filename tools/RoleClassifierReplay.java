@@ -210,7 +210,28 @@ class RoleClassifierReplay {
                         torsoEngagement,
                         socialFlags[0],
                         socialFlags[1],
-                        meanLuma
+                        meanLuma,
+                        r.faceOnlySal,
+                        r.salContrast,
+                        0f,
+                        -1f,
+                        Float.NaN,
+                        Float.NaN,
+                        Float.NaN,
+                        0f,
+                        -1f,
+                        0f,
+                        -1f,
+                        Float.NaN,
+                        r.s6Posed,
+                        r.s6Candid,
+                        r.s6Portrait,
+                        r.s6Incidental,
+                        r.s6Crowd,
+                        r.s6Printed,
+                        false,
+                        false,
+                        false
                     ));
                 }
 
@@ -244,12 +265,12 @@ class RoleClassifierReplay {
                     );
                     if (action == SemanticGroupRoleAction.RESCUE_AS_PRIMARY) {
                         adjusted.put(idx, new FaceSalienceDecision(
-                            FaceSalienceTier.PRIMARY_SUBJECT, dec.isPosedGroupMember(), false, dec.getSceneType(), dec.isAnonymousCrowd()
+                            FaceSalienceTier.PRIMARY_SUBJECT, dec.isPosedGroupMember(), false, dec.getSceneType(), dec.isAnonymousCrowd(), dec.getRoleProb()
                         ));
                         semanticRescued.add(idx);
                     } else if (action == SemanticGroupRoleAction.VETO_AS_BYSTANDER) {
                         adjusted.put(idx, new FaceSalienceDecision(
-                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd()
+                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd(), dec.getRoleProb()
                         ));
                     }
                 }
@@ -265,13 +286,13 @@ class RoleClassifierReplay {
                             inp, inputs, dec, r.roleMargin, r.incidentalMargin, r.s6Crowd - r.s6Posed
                         )) {
                         dec = new FaceSalienceDecision(
-                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd()
+                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd(), dec.getRoleProb()
                         );
                     }
                     if (!semanticRescued.contains(r.faceIdx) &&
                         RecognitionRecovery.INSTANCE.isolatedBackgroundFace(inp, inputs)) {
                         dec = new FaceSalienceDecision(
-                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd()
+                            FaceSalienceTier.BACKGROUND_PASSERBY, dec.isPosedGroupMember(), true, dec.getSceneType(), dec.isAnonymousCrowd(), dec.getRoleProb()
                         );
                     }
                     boolean isPasserby = dec.getTier() == FaceSalienceTier.BACKGROUND_PASSERBY;

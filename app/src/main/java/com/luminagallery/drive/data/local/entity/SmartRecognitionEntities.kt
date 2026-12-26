@@ -167,7 +167,9 @@ data class DetectedFaceEntity(
     @ColumnInfo(defaultValue = "X''")
     val torsoBlob: ByteArray = ByteArray(0),
     @ColumnInfo(defaultValue = "0")
-    val embeddingModelVersion: Int = 0
+    val embeddingModelVersion: Int = 0,
+    @ColumnInfo(defaultValue = "-1.0")
+    val roleProb: Float = -1f
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -189,7 +191,8 @@ data class DetectedFaceEntity(
             isUserConfirmed == other.isUserConfirmed &&
             isNoDrift == other.isNoDrift &&
             torsoBlob.contentEquals(other.torsoBlob) &&
-            embeddingModelVersion == other.embeddingModelVersion
+            embeddingModelVersion == other.embeddingModelVersion &&
+            roleProb == other.roleProb
     }
 
     override fun hashCode(): Int {
@@ -211,6 +214,7 @@ data class DetectedFaceEntity(
         result = 31 * result + isNoDrift.hashCode()
         result = 31 * result + torsoBlob.contentHashCode()
         result = 31 * result + embeddingModelVersion
+        result = 31 * result + roleProb.hashCode()
         return result
     }
 }
