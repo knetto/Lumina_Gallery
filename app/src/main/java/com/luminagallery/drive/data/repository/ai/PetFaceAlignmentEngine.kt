@@ -562,10 +562,19 @@ class PetFaceAlignmentEngine(private val context: Context) {
                 val top = (cy - half).coerceIn(0f, h - 8f)
                 val right = (cx + half).coerceIn(left + 8f, w)
                 val bottom = (cy + half).coerceIn(top + 8f, h)
+                // Estimate true head tilt on side profiles from (eye, nose) vector relative to
+                // canonical horizontal snout axis (clamped gently to +/-35 deg to avoid jitter).
+                val profileAngleRad = if (nose.x >= eye.x) {
+                    (kotlin.math.atan2((nose.y - eye.y).toDouble(), (nose.x - eye.x).toDouble()).toFloat() - 0.35f)
+                        .coerceIn(-0.61f, 0.61f)
+                } else {
+                    -(kotlin.math.atan2((nose.y - eye.y).toDouble(), (eye.x - nose.x).toDouble()).toFloat() - 0.35f)
+                        .coerceIn(-0.61f, 0.61f)
+                }
                 return AlignedPetFaceTransform(
                     centerX = cx,
                     centerY = cy,
-                    angleRad = 0f,
+                    angleRad = profileAngleRad,
                     cropSpan = maxOf(right - left, bottom - top),
                     eyeYRatio = eyeYRatio,
                     confidence = minOf(eye.confidence, nose.confidence),
@@ -599,20 +608,31 @@ class PetFaceAlignmentEngine(private val context: Context) {
             canvas.drawColor(Color.rgb(PAD_GRAY, PAD_GRAY, PAD_GRAY))
             val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
             if (transform.isProfileFallback) {
-                val srcRect = Rect(
-                    transform.profileLeft.roundToInt().coerceIn(0, src.width - 1),
-                    transform.profileTop.roundToInt().coerceIn(0, src.height - 1),
-                    transform.profileRight.roundToInt().coerceIn(1, src.width),
-                    transform.profileBottom.roundToInt().coerceIn(1, src.height)
-                )
-                val cw = (srcRect.width()).coerceAtLeast(1)
-                val ch = (srcRect.height()).coerceAtLeast(1)
-                val s = outSize.toFloat() / maxOf(cw, ch).toFloat()
-                val dw = cw * s
-                val dh = ch * s
-                val dx = (outSize - dw) * 0.5f
-                val dy = (outSize - dh) * 0.5f
-                canvas.drawBitmap(src, srcRect, RectF(dx, dy, dx + dw, dy + dh), paint)
+                if (kotlin.math.abs(transform.angleRad) >= 0.05f) {
+                    val scale = outSize.toFloat() / transform.cropSpan.coerceAtLeast(1f)
+                    val matrix = Matrix().apply {
+                        postTranslate(-transform.centerX, -transform.centerY)
+                        postRotate((-Math.toDegrees(transform.angleRad.toDouble())).toFloat())
+                        postScale(scale, scale)
+                        postTranslate(outSize * 0.5f, outSize * 0.5f)
+                    }
+                    canvas.drawBitmap(src, matrix, paint)
+                } else {
+                    val srcRect = Rect(
+                        transform.profileLeft.roundToInt().coerceIn(0, src.width - 1),
+                        transform.profileTop.roundToInt().coerceIn(0, src.height - 1),
+                        transform.profileRight.roundToInt().coerceIn(1, src.width),
+                        transform.profileBottom.roundToInt().coerceIn(1, src.height)
+                    )
+                    val cw = (srcRect.width()).coerceAtLeast(1)
+                    val ch = (srcRect.height()).coerceAtLeast(1)
+                    val s = outSize.toFloat() / maxOf(cw, ch).toFloat()
+                    val dw = cw * s
+                    val dh = ch * s
+                    val dx = (outSize - dw) * 0.5f
+                    val dy = (outSize - dh) * 0.5f
+                    canvas.drawBitmap(src, srcRect, RectF(dx, dy, dx + dw, dy + dh), paint)
+                }
             } else {
                 val scale = outSize.toFloat() / transform.cropSpan.coerceAtLeast(1f)
                 val matrix = Matrix().apply {

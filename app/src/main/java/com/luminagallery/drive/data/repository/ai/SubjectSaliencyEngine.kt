@@ -476,6 +476,90 @@ internal class SubjectSaliencyEngine(private val context: Context) {
         val foregroundCoverage: Float = SubjectSaliencyScorer.foregroundCoverageFraction(values),
         val hasNoForegroundSubject: Boolean = false
     ) {
+        fun meanInNormBox(box: PersonMemoryEngine.FaceBox): Float {
+            if (hasNoForegroundSubject || !box.isValidBox || width <= 0 || height <= 0) return 0f
+            val x0 = (box.left * width).toInt().coerceIn(0, width - 1)
+            val y0 = (box.top * height).toInt().coerceIn(0, height - 1)
+            val x1 = (box.right * width).toInt().coerceIn(x0 + 1, width)
+            val y1 = (box.bottom * height).toInt().coerceIn(y0 + 1, height)
+            var sum = 0.0
+            var cnt = 0
+            for (y in y0 until y1) {
+                val off = y * width
+                for (x in x0 until x1) {
+                    sum += values[off + x]
+                    cnt++
+                }
+            }
+            return if (cnt > 0) (sum / cnt).toFloat() else 0f
+        }
+
+        private val anchorMask80: BooleanArray? by lazy {
+            if (hasNoForegroundSubject || width < 8 || height < 8) return@lazy null
+            val g = 80
+            val bin = BooleanArray(g * g)
+            var peakIdx = -1
+            var peakVal = 0.34f
+            for (gy in 0 until g) {
+                val sy0 = gy * height / g
+                val sy1 = ((gy + 1) * height / g).coerceAtLeast(sy0 + 1).coerceAtMost(height)
+                for (gx in 0 until g) {
+                    val sx0 = gx * width / g
+                    val sx1 = ((gx + 1) * width / g).coerceAtLeast(sx0 + 1).coerceAtMost(width)
+                    var sum = 0f
+                    var cnt = 0
+                    for (y in sy0 until sy1) {
+                        val off = y * width
+                        for (x in sx0 until sx1) {
+                            sum += values[off + x]
+                            cnt++
+                        }
+                    }
+                    val mean = if (cnt > 0) sum / cnt else 0f
+                    if (mean >= 0.35f) {
+                        val idx = gy * g + gx
+                        bin[idx] = true
+                        if (mean > peakVal) {
+                            peakVal = mean
+                            peakIdx = idx
+                        }
+                    }
+                }
+            }
+            if (peakIdx < 0) return@lazy null
+            val out = BooleanArray(g * g)
+            val q = IntArray(g * g)
+            var head = 0
+            var tail = 0
+            out[peakIdx] = true
+            q[tail++] = peakIdx
+            while (head < tail) {
+                val cur = q[head++]
+                val cx = cur % g
+                val cy = cur / g
+                if (cx > 0) { val n = cur - 1; if (bin[n] && !out[n]) { out[n] = true; q[tail++] = n } }
+                if (cx + 1 < g) { val n = cur + 1; if (bin[n] && !out[n]) { out[n] = true; q[tail++] = n } }
+                if (cy > 0) { val n = cur - g; if (bin[n] && !out[n]) { out[n] = true; q[tail++] = n } }
+                if (cy + 1 < g) { val n = cur + g; if (bin[n] && !out[n]) { out[n] = true; q[tail++] = n } }
+            }
+            out
+        }
+
+        fun isConnectedToAnchor(box: PersonMemoryEngine.FaceBox): Boolean {
+            val mask = anchorMask80 ?: return false
+            if (!box.isValidBox) return false
+            val g = 80
+            val x0 = (box.left * g).toInt().coerceIn(0, g - 1)
+            val y0 = (box.top * g).toInt().coerceIn(0, g - 1)
+            val x1 = (box.right * g).toInt().coerceIn(x0 + 1, g)
+            val y1 = (box.bottom * g).toInt().coerceIn(y0 + 1, g)
+            for (y in y0 until y1) {
+                val off = y * g
+                for (x in x0 until x1) if (mask[off + x]) return true
+            }
+            return false
+        }
+
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             if (hasNoForegroundSubject) 0f
             else SubjectSaliencyScorer.scoreFaceSubjectSaliency(values, width, height, box)

@@ -7,6 +7,101 @@ import kotlin.math.sqrt
 
 /** Regularized within-dog scatter correction. Stored embeddings stay in their original space. */
 internal object DogProfileMetric {
+        private const val MAGIC_DMV2 = 0x32564D44 // "DMV2"
+        private const val V2_OFFSET = PetRecognitionEngine.PET_EMBEDDING_DIM
+        private const val V2_FEATURES = 512 // OpenNoodle-B 512-d L2 output inside 736-d Flagship v2 dogs
+
+        internal class MetricModelV2(
+            val dim: Int,
+            val rank: Int,
+            val weights: FloatArray,
+            val mean: FloatArray,
+            val residualDeltas: FloatArray? = null
+        )
+
+        private val modelV2: MetricModelV2? by lazy {
+            runCatching {
+                val stream = DogProfileMetric::class.java.getResourceAsStream("/lumina/dog_metric_v2.bin")
+                    ?: return@runCatching null
+                val bytes = DataInputStream(stream).use { it.readBytes() }
+                decodeV2Model(bytes)
+            }.getOrNull()
+        }
+
+        val isV2Available: Boolean get() = modelV2 != null
+
+        internal fun decodeV2Model(bytes: ByteArray): MetricModelV2? {
+            if (bytes.size < 16) return null
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            if (buf.getInt() != MAGIC_DMV2) return null
+            val dim = buf.getInt()
+            val rank = buf.getInt()
+            val mode = buf.getInt() // 0 = direct projection, 1 = low-rank residual whitening (512-d)
+            if (dim <= 0 || rank <= 0 || dim != V2_FEATURES) return null
+            val expectedFloats = rank * dim + dim + (if (mode == 1) rank else 0)
+            if (buf.remaining() < expectedFloats * Float.SIZE_BYTES) return null
+            val w = FloatArray(rank * dim) { buf.getFloat() }
+            val mu = FloatArray(dim) { buf.getFloat() }
+            val deltas = if (mode == 1) FloatArray(rank) { buf.getFloat() } else null
+            return MetricModelV2(dim, rank, w, mu, deltas)
+        }
+
+        /**
+         * Projects a 736-d Flagship v2 dog embedding's 512-d OpenNoodle-B slice using `DMV2`,
+         * supporting both direct projection (`mode=0`) and full-rank residual whitening (`mode=1`:
+         * `+0.0008..+0.0023 AUC`, `+1.42..+2.75% TAR@0.1%`, `4/4` held-out DogFaceNet wins!).
+         */
+        internal fun projectV2(v: FloatArray): FloatArray? {
+            val m = modelV2 ?: return null
+            if (v.size != V2_OFFSET + m.dim) return null
+            var norm2 = 0f
+            for (i in V2_OFFSET until v.size) { val x = v[i]; norm2 += x * x }
+            if (norm2 <= 1e-12f) return null
+            val inv = 1f / sqrt(norm2)
+            val centered = FloatArray(m.dim) { i -> v[V2_OFFSET + i] * inv - m.mean[i] }
+            val deltas = m.residualDeltas
+            val out = if (deltas != null) {
+                val res = centered.copyOf()
+                var k = 0
+                for (r in 0 until m.rank) {
+                    val rowStart = k
+                    var proj = 0f
+                    for (i in 0 until m.dim) proj += m.weights[k++] * centered[i]
+                    val scaled = proj * deltas[r]
+                    var j = rowStart
+                    for (i in 0 until m.dim) res[i] += scaled * m.weights[j++]
+                }
+                res
+            } else {
+                val direct = FloatArray(m.rank)
+                var k = 0
+                for (r in 0 until m.rank) {
+                    var acc = 0f
+                    for (i in 0 until m.dim) acc += m.weights[k++] * centered[i]
+                    direct[r] = acc
+                }
+                direct
+            }
+            var outNorm2 = 0f
+            for (x in out) outNorm2 += x * x
+            if (outNorm2 <= 1e-12f) return null
+            val outInv = 1f / sqrt(outNorm2)
+            for (i in out.indices) out[i] *= outInv
+            return out
+        }
+
+        /** Computes `DMV2` cosine similarity on 736-d dog pairs (re-centered +0.055f for threshold parity), or raw cosine fallback. */
+        fun similarityV2OrRaw(a: FloatArray, b: FloatArray): Float {
+            if (a.size != b.size) return Float.NaN
+            val pa = projectV2(a)
+            val pb = projectV2(b)
+            if (pa != null && pb != null) {
+                val bias = if (modelV2?.residualDeltas != null) 0.055f else 0f
+                return (FaceClusteringEngine.cosineSimilarity(pa, pb) + bias).coerceIn(-1f, 1f)
+            }
+            return FaceClusteringEngine.cosineSimilarity(a, b).coerceIn(-1f, 1f)
+        }
+
     private const val OFFSET = PetRecognitionEngine.PET_EMBEDDING_DIM
     private const val FEATURES = PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS
     private const val LEGACY_RANK = 64
@@ -514,7 +609,13 @@ internal object DogProfileMetric {
             var sum = 0f
             var count = 0
             for (a in left) for (b in right) {
-                if (a.size != OFFSET + FEATURES || b.size != a.size) continue
+                if (a.size != OFFSET + FEATURES || b.size != a.size) {
+                    if (a.size == V2_OFFSET + V2_FEATURES && b.size == a.size) {
+                        val s = similarityV2OrRaw(a, b)
+                        if (s.isFinite()) { sum += s; count++ }
+                    }
+                    continue
+                }
                 val sim = cache.projectedSimilarity(a, b, FaceClusteringEngine.cosineSimilarity(a, b))
                 if (!sim.isFinite()) continue
                 sum += sim

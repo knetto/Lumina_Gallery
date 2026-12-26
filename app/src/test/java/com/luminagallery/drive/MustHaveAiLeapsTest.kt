@@ -378,7 +378,7 @@ class MustHaveAiLeapsTest {
         }
         val targetVec = unitVec(dim, 0 to 0.95f, 1 to 0.312f)
         val twinVec = unitVec(dim, 0 to 0.95f, 1 to 0.25f) // ~0.998 sim -> must reunite!
-        val blockedVec = unitVec(dim, 0 to 0.95f, 1 to 0.28f)
+        val blockedVec = unitVec(dim, 0 to 0.80f, 1 to 0.60f) // sim~0.947 to target (well above merge th, rigorously tests Cannot-Link) with >0.05 margin vs 0.998 twin pair
         nodes.add(
             ClusterCandidate(
                 personId = "tail_target",

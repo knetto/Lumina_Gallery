@@ -39,14 +39,35 @@ internal class YuNetFaceDetector(private val context: Context) {
     fun detect(source: Bitmap, contentSize: Int = SIZE): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         if (unavailable) return null
         return try {
-            val detector = session ?: OrtSession.SessionOptions().use { options ->
-                OnnxRuntimeSupport.configureSessionOptions(
-                    options,
-                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
-                )
-                val bytes = context.assets.open("face_detection_yunet_2023mar.onnx").use { it.readBytes() }
-                env.createSession(bytes, options).also { session = it }
+            val detector = session ?: run {
+                val modelFile = AiModelStorage.resolveModelFile(context, "face_detection_yunet_2023mar.onnx", minBytes = 100_000L)
+                val created = if (modelFile != null) {
+                    OnnxRuntimeSupport.createSessionWithFallback(
+                        env = env,
+                        modelPath = modelFile.absolutePath,
+                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                        enableXnnpack = true,
+                        isQuantizedInt8 = false,
+                        hasStaticShape = true,
+                        minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                        context = context,
+                        modelKey = "face_detection_yunet_2023mar.onnx"
+                    )
+                } else {
+                    val bytes = context.assets.open("face_detection_yunet_2023mar.onnx").use { it.readBytes() }
+                    OnnxRuntimeSupport.createSessionWithFallback(
+                        env = env,
+                        modelBytes = bytes,
+                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                        enableXnnpack = true,
+                        isQuantizedInt8 = false,
+                        hasStaticShape = true,
+                        minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                        context = context,
+                        modelKey = "face_detection_yunet_2023mar.onnx"
+                    )
+                }
+                created.also { session = it }
             }
             val work = input ?: Input().also { input = it }
             val scale = contentSize.toFloat() / maxOf(source.width, source.height)

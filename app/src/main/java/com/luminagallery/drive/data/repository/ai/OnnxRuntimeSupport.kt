@@ -7,6 +7,7 @@ import ai.onnxruntime.OrtSession
 import ai.onnxruntime.providers.NNAPIFlags
 import ai.onnxruntime.qnnpluginep.getEpName as getQnnPluginEpName
 import ai.onnxruntime.qnnpluginep.getLibraryPath as getQnnPluginLibraryPath
+import com.luminagallery.drive.BuildConfig
 import android.app.ActivityManager
 import android.content.Context
 import android.content.pm.PackageManager
@@ -281,9 +282,10 @@ internal object OnnxRuntimeSupport {
     internal fun readAcceleratorProbeState(
         context: Context,
         modelKey: String,
-        backendTag: String
+        backendTag: String,
+        modelSizeBytes: Long = 0L
     ): AcceleratorProbeState {
-        val key = "${Build.FINGERPRINT}|$modelKey|$backendTag"
+        val key = "${Build.FINGERPRINT}|${BuildConfig.VERSION_CODE}|$modelSizeBytes|$modelKey|$backendTag"
         val raw = runCatching {
             context.getSharedPreferences(PREFS_ACCEL_GUARD, Context.MODE_PRIVATE)
                 .getString(key, null)
@@ -296,9 +298,10 @@ internal object OnnxRuntimeSupport {
         context: Context,
         modelKey: String,
         backendTag: String,
-        state: AcceleratorProbeState
+        state: AcceleratorProbeState,
+        modelSizeBytes: Long = 0L
     ) {
-        val key = "${Build.FINGERPRINT}|$modelKey|$backendTag"
+        val key = "${Build.FINGERPRINT}|${BuildConfig.VERSION_CODE}|$modelSizeBytes|$modelKey|$backendTag"
         runCatching {
             context.getSharedPreferences(PREFS_ACCEL_GUARD, Context.MODE_PRIVATE)
                 .edit()
@@ -334,6 +337,10 @@ internal object OnnxRuntimeSupport {
         opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         runCatching { opts.addConfigEntry("session.intra_op.allow_spinning", "0") }
         runCatching { opts.addConfigEntry("session.inter_op.allow_spinning", "0") }
+        // Share thread pool/allocators across concurrent sessions when not in low-RAM mode
+        if (!minimizeMemory) {
+            runCatching { opts.addConfigEntry("session.use_env_allocators", "1") }
+        }
         if (minimizeMemory) {
             runCatching { opts.setCPUArenaAllocator(false) }
             runCatching { opts.setMemoryPatternOptimization(false) }
@@ -460,6 +467,7 @@ internal object OnnxRuntimeSupport {
             webGpuActiveModelKeys.remove(modelKey)
         }
 
+        val srcFileLen = modelPathForCache?.let(::File)?.takeIf { it.isFile }?.length() ?: 0L
         // 1. Qualcomm Hexagon HTP NPU (Snapdragon arm64-v8a only, crash-safe + parity & speedup gated)
         if (enableQnnHtp &&
             context != null &&
@@ -470,14 +478,14 @@ internal object OnnxRuntimeSupport {
                 isLowRamDevice = shouldMinimizeMemoryForLightModel(context)
             )
         ) {
-            val prevState = readAcceleratorProbeState(context, modelKey, "qnn_htp_v1")
+            val prevState = readAcceleratorProbeState(context, modelKey, "qnn_htp_v2", srcFileLen)
             if (shouldAttemptHardwareProbe(prevState)) {
                 val epDevices = ensureQnnPluginEpDevices(env, context)
                 val nativeDir = context.applicationInfo?.nativeLibraryDir
                 val htpBackendFile = nativeDir?.let { File(it, "libQnnHtp.so") }
                 if (epDevices.isNotEmpty() && htpBackendFile != null && htpBackendFile.isFile) {
                     if (prevState == AcceleratorProbeState.UNTESTED) {
-                        writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v1", AcceleratorProbeState.PENDING)
+                        writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v2", AcceleratorProbeState.PENDING, srcFileLen)
                     }
                     val srcFile = modelPathForCache?.let(::File)?.takeIf { it.isFile }
                     val ctxFile = if (srcFile != null) {
@@ -489,7 +497,7 @@ internal object OnnxRuntimeSupport {
                         "backend_path" to htpBackendFile.absolutePath,
                         "htp_performance_mode" to qnnPerformanceMode,
                         "enable_htp_fp16_precision" to "1",
-                        "htp_graph_finalization_optimization_mode" to "2"
+                        "htp_graph_finalization_optimization_mode" to "3"
                     )
                     try {
                         // Fast path: load previously compiled HTP context binary (~50 ms startup)
@@ -544,7 +552,7 @@ internal object OnnxRuntimeSupport {
                         }
                         if (verified) {
                             if (prevState != AcceleratorProbeState.VERIFIED_OK) {
-                                writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v1", AcceleratorProbeState.VERIFIED_OK)
+                                writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v2", AcceleratorProbeState.VERIFIED_OK, srcFileLen)
                             }
                             qnnHtpActive.set(true)
                             qnnHtpActiveModelKeys.add(modelKey)
@@ -553,13 +561,13 @@ internal object OnnxRuntimeSupport {
                         } else {
                             runCatching { session.close() }
                             runCatching { ctxFile?.delete() }
-                            writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v1", AcceleratorProbeState.BLOCKED)
+                            writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
                             Log.w(TAG, "QNN HTP verifier failed parity/speed check for $modelKey; falling back")
                         }
                     } catch (err: Throwable) {
                         if (err is VirtualMachineError && err !is OutOfMemoryError) throw err
                         runCatching { ctxFile?.delete() }
-                        writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v1", AcceleratorProbeState.BLOCKED)
+                        writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
                         Log.d(TAG, "QNN HTP EP fallback for $modelKey (${err.message}); trying WebGPU/CPU")
                     }
                 }
@@ -577,10 +585,10 @@ internal object OnnxRuntimeSupport {
                 isLowRamDevice = shouldMinimizeMemoryForLightModel(context)
             )
         ) {
-            val prevState = readAcceleratorProbeState(context, modelKey, "webgpu")
+            val prevState = readAcceleratorProbeState(context, modelKey, "webgpu_v2", srcFileLen)
             if (shouldAttemptHardwareProbe(prevState)) {
                 if (prevState == AcceleratorProbeState.UNTESTED) {
-                    writeAcceleratorProbeStateSync(context, modelKey, "webgpu", AcceleratorProbeState.PENDING)
+                    writeAcceleratorProbeStateSync(context, modelKey, "webgpu_v2", AcceleratorProbeState.PENDING, srcFileLen)
                 }
                 try {
                     val created = OrtSession.SessionOptions().use { opts ->
@@ -607,7 +615,7 @@ internal object OnnxRuntimeSupport {
                     }
                     if (verified) {
                         if (prevState != AcceleratorProbeState.VERIFIED_OK) {
-                            writeAcceleratorProbeStateSync(context, modelKey, "webgpu", AcceleratorProbeState.VERIFIED_OK)
+                            writeAcceleratorProbeStateSync(context, modelKey, "webgpu_v2", AcceleratorProbeState.VERIFIED_OK, srcFileLen)
                         }
                         webGpuActive.set(true)
                         webGpuActiveModelKeys.add(modelKey)
@@ -615,12 +623,12 @@ internal object OnnxRuntimeSupport {
                         return created
                     } else {
                         runCatching { created.close() }
-                        writeAcceleratorProbeStateSync(context, modelKey, "webgpu", AcceleratorProbeState.BLOCKED)
+                        writeAcceleratorProbeStateSync(context, modelKey, "webgpu_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
                         Log.w(TAG, "WebGPU verifier failed for $modelKey; blocking WebGPU and using CPU")
                     }
                 } catch (err: Throwable) {
                     if (err is VirtualMachineError && err !is OutOfMemoryError) throw err
-                    writeAcceleratorProbeStateSync(context, modelKey, "webgpu", AcceleratorProbeState.BLOCKED)
+                    writeAcceleratorProbeStateSync(context, modelKey, "webgpu_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
                     Log.d(TAG, "WebGPU EP fallback for $modelKey (${err.message}); using CPU")
                 }
             }

@@ -1852,6 +1852,7 @@ internal class SemanticSearchEngine(private val context: Context) {
     private var visionInputName: String = "pixel_values"
     private var loadedVisionAssetName: String? = null
     @Volatile private var visionUnavailable = false
+    @Volatile private var visionSupportsDynamicBatch: Boolean? = null
 
     private var textSession: OrtSession? = null
     private var textInputName: String = "input_ids"
@@ -3525,7 +3526,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         // statue, drawing, or cartoon") so Efteling/zoo pig statues & piggy banks never leak through.
         val contrastToyVec = cachedAnimalTaggerContrastVecs?.lastOrNull()
         val taggerVecs = cachedAnimalTaggerVecs
-        val isStatueOrToyByTaggerContrast = if (contrastToyVec != null && !taggerVecs.isNullOrEmpty() && !strongDualDetectorConfirmation) {
+        val isStatueOrToyByTaggerContrast = if (contrastToyVec != null && !taggerVecs.isNullOrEmpty()) {
+            val toyMargin = if (strongDualDetectorConfirmation) 0.045f else 0.035f
             val claimedTag = when (claimedSpecies) {
                 PetRecognitionEngine.PetSpecies.DOG -> "Dog"
                 PetRecognitionEngine.PetSpecies.CAT -> "Cat"
@@ -3541,8 +3543,8 @@ internal class SemanticSearchEngine(private val context: Context) {
                 val wideToyCos = wideVec?.let { FaceClusteringEngine.cosineSimilarity(it, contrastToyVec) } ?: -1f
                 val tightDomCos = tightVec?.let { FaceClusteringEngine.cosineSimilarity(it, claimedTagVec) } ?: -1f
                 val wideDomCos = wideVec?.let { FaceClusteringEngine.cosineSimilarity(it, claimedTagVec) } ?: -1f
-                val tightWins = tightVec != null && tightToyCos >= 0.14f && tightToyCos >= tightDomCos + 0.035f
-                val wideWins = wideVec != null && wideToyCos >= 0.14f && wideToyCos >= wideDomCos + 0.035f
+                val tightWins = tightVec != null && tightToyCos >= 0.14f && tightToyCos >= tightDomCos + toyMargin
+                val wideWins = wideVec != null && wideToyCos >= 0.14f && wideToyCos >= wideDomCos + toyMargin
                 (tightWins && (wideVec == null || wideToyCos >= wideDomCos - 0.01f)) || (wideWins && tightToyCos >= tightDomCos - 0.01f)
             } else false
         } else false
@@ -4968,6 +4970,122 @@ internal class SemanticSearchEngine(private val context: Context) {
         return encodeRectCropFloat(source, Rect(left, top, right, bottom), rollDegrees = rollDegrees)
     }
 
+    /**
+     * Batched SigLIP-2 crop encoder for multi-face Jury verification: executes `[B, 3, H, W]` in a
+     * single ONNX call when dynamic batching is supported (with transparent serial fallback).
+     */
+    internal fun encodeRectCropsBatch(
+        source: Bitmap,
+        crops: List<Pair<Rect, Float>>,
+        maxBatch: Int = 8
+    ): List<FloatArray?> {
+        if (crops.isEmpty()) return emptyList()
+        if (crops.size == 1) return listOf(encodeRectCropFloat(source, crops[0].first, crops[0].second))
+        return synchronized(visionLock) {
+            val sess = ensureVisionSession() ?: return@synchronized List(crops.size) { null }
+            val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
+            val out = ArrayList<FloatArray?>(crops.size)
+            val plane = IMAGE_SIZE * IMAGE_SIZE
+            val singleFloats = plane * 3
+            for (start in crops.indices step maxBatch.coerceIn(1, 8)) {
+                val end = minOf(start + maxBatch.coerceIn(1, 8), crops.size)
+                val bSize = end - start
+                if (bSize == 1 || visionSupportsDynamicBatch == false) {
+                    for (idx in start until end) {
+                        out.add(encodeRectCropFloat(source, crops[idx].first, crops[idx].second))
+                    }
+                    continue
+                }
+                val batchArr = FloatArray(bSize * singleFloats)
+                for (bi in 0 until bSize) {
+                    val (srcRect, rollDeg) = crops[start + bi]
+                    drawCropToVisionBuffer(source, srcRect, rollDeg, work)
+                    work.channels.rewind()
+                    work.channels.get(batchArr, bi * singleFloats, singleFloats)
+                }
+                val batchBuf = ByteBuffer.allocateDirect(batchArr.size * Float.SIZE_BYTES)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer()
+                batchBuf.put(batchArr)
+                batchBuf.rewind()
+                val batchOk = runCatching {
+                    OnnxTensor.createTensor(
+                        env,
+                        batchBuf,
+                        longArrayOf(bSize.toLong(), 3L, IMAGE_SIZE.toLong(), IMAGE_SIZE.toLong())
+                    ).use { tensor ->
+                        runSessionForEmbedding(sess, visionInputName, tensor).use { result ->
+                            val outTensor = if (isSigLip2Active) {
+                                (result.get("pooler_output").orElse(null) as? OnnxTensor)
+                                    ?: (result.lastOrNull()?.value as? OnnxTensor)
+                            } else {
+                                result.firstOrNull()?.value as? OnnxTensor
+                            } ?: return@runCatching null
+                            val shape = outTensor.info.shape
+                            if (shape.size < 2 || shape[0] != bSize.toLong()) return@runCatching null
+                            val dim = shape.last().toInt()
+                            if (dim != embeddingDim) return@runCatching null
+                            val fb = outTensor.floatBuffer
+                            if (fb.remaining() < bSize * dim) return@runCatching null
+                            val list = ArrayList<FloatArray?>(bSize)
+                            for (bi in 0 until bSize) {
+                                val vec = FloatArray(dim)
+                                fb.get(vec)
+                                list.add(FaceClusteringEngine.l2Normalize(vec).takeIf { it.size == embeddingDim })
+                            }
+                            visionSupportsDynamicBatch = true
+                            list
+                        }
+                    }
+                }.getOrNull()
+                if (batchOk != null) {
+                    out.addAll(batchOk)
+                } else {
+                    visionSupportsDynamicBatch = false
+                    for (idx in start until end) {
+                        out.add(encodeRectCropFloat(source, crops[idx].first, crops[idx].second))
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    private fun drawCropToVisionBuffer(
+        source: Bitmap,
+        srcRect: Rect,
+        rollDegrees: Float,
+        work: VisionBuffers
+    ) {
+        val cropW = srcRect.width().coerceAtLeast(1).toFloat()
+        val cropH = srcRect.height().coerceAtLeast(1).toFloat()
+        val aspect = maxOf(cropW / cropH, cropH / cropW)
+        val canvas = work.canvas
+        val applyRotation = kotlin.math.abs(rollDegrees) >= 25f
+        if (aspect > 1.45f || applyRotation) {
+            canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
+        }
+        if (applyRotation) {
+            canvas.save()
+            canvas.rotate(rollDegrees, IMAGE_SIZE * 0.5f, IMAGE_SIZE * 0.5f)
+        }
+        if (aspect > 1.45f) {
+            val scale = IMAGE_SIZE.toFloat() / maxOf(cropW, cropH)
+            val dw = (cropW * scale).toInt().coerceIn(2, IMAGE_SIZE)
+            val dh = (cropH * scale).toInt().coerceIn(2, IMAGE_SIZE)
+            val dx = (IMAGE_SIZE - dw) / 2
+            val dy = (IMAGE_SIZE - dh) / 2
+            work.letterboxRect.set(dx, dy, dx + dw, dy + dh)
+            canvas.drawBitmap(source, srcRect, work.letterboxRect, work.paint)
+        } else {
+            canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
+        }
+        if (applyRotation) {
+            canvas.restore()
+        }
+        work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
+        writePixelsToVisionBuffer(work)
+    }
+
     private fun encodeRectCropFloat(
         source: Bitmap,
         srcRect: Rect,
@@ -4976,36 +5094,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         val sess = ensureVisionSession() ?: return null
         return try {
             val work = visionBuffers ?: VisionBuffers().also { visionBuffers = it }
-            val cropW = srcRect.width().coerceAtLeast(1).toFloat()
-            val cropH = srcRect.height().coerceAtLeast(1).toFloat()
-            val aspect = maxOf(cropW / cropH, cropH / cropW)
-            val canvas = work.canvas
-            val applyRotation = kotlin.math.abs(rollDegrees) >= 25f
-            if (aspect > 1.45f || applyRotation) {
-                canvas.drawColor(android.graphics.Color.rgb(128, 128, 128))
-            }
-            if (applyRotation) {
-                canvas.save()
-                canvas.rotate(rollDegrees, IMAGE_SIZE * 0.5f, IMAGE_SIZE * 0.5f)
-            }
-            if (aspect > 1.45f) {
-                // Aspect-preserving letterbox on extreme rectangular pet/edge crops so SigLIP 2
-                // sees undistorted ears/snouts/faces instead of 2x-squashed geometry!
-                val scale = IMAGE_SIZE.toFloat() / maxOf(cropW, cropH)
-                val dw = (cropW * scale).toInt().coerceIn(2, IMAGE_SIZE)
-                val dh = (cropH * scale).toInt().coerceIn(2, IMAGE_SIZE)
-                val dx = (IMAGE_SIZE - dw) / 2
-                val dy = (IMAGE_SIZE - dh) / 2
-                work.letterboxRect.set(dx, dy, dx + dw, dy + dh)
-                canvas.drawBitmap(source, srcRect, work.letterboxRect, work.paint)
-            } else {
-                canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
-            }
-            if (applyRotation) {
-                canvas.restore()
-            }
-            work.bitmap.getPixels(work.pixels, 0, IMAGE_SIZE, 0, 0, IMAGE_SIZE, IMAGE_SIZE)
-            writePixelsToVisionBuffer(work)
+            drawCropToVisionBuffer(source, srcRect, rollDegrees, work)
 
             OnnxTensor.createTensor(
                 env,
@@ -5041,6 +5130,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             runCatching { visionSession?.close() }
             visionSession = null
             visionUnavailable = false
+            visionSupportsDynamicBatch = null
             visionBuffers?.bitmap?.recycle()
             visionBuffers = null
         }
@@ -5569,7 +5659,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             "this is a photo of cars, trains, airplanes, boats, or vehicles",
             "this is a photo of nature landscapes, mountains, beaches, trees, or flowers with no animals",
             "this is a photo of sports, furniture, electronics, clothes, or everyday objects with no animals",
-            "this is a photo of a stuffed plush teddy bear, toy figurine, statue, drawing, or cartoon"
+            "this is a photo of a stuffed plush teddy bear, toy figurine, statue, taxidermy mount, pet-printed mug, pillow, drawing, or cartoon"
         )
 
         private val PET_BREED_SPECS: Map<PetRecognitionEngine.PetSpecies, List<Pair<String, String>>> = mapOf(

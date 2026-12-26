@@ -107,8 +107,10 @@ internal object FaceGazeScorer {
         val cx = box.centerX
         val cy = box.centerY
         var best = 0f
+        var convergingForegroundPeers = 0
         for (peer in allFaces) {
             if (peer.index == faceIdx) continue
+            if (peer.box.width < 0.025f) continue
             val dx = peer.box.centerX - cx
             val dy = peer.box.centerY - cy
             val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
@@ -118,8 +120,21 @@ internal object FaceGazeScorer {
             val align = abs(dx) / dist
             val heightGap = abs(dy) / dist
             val rayScore = (align * (1f - heightGap * 0.55f)).coerceIn(0f, 1f)
-            val peerBonus = if (peer.inForegroundDepthPlane) 1.0f else 0.6f
-            val cand = rayScore * peerBonus * confWeight
+            if (rayScore < 0.45f) continue
+            // Check whether peer gaze is known vs uncomputed (NaN):
+            val peerYaw = peer.cameraGazeYawDeg
+            val peerGazeKnown = peerYaw.isFinite() && abs(peerYaw) >= 8f
+            val peerReciprocal = peerGazeKnown &&
+                ((-kotlin.math.sin(Math.toRadians(peerYaw.toDouble())).toFloat()) * (-dx) > 0f)
+            if (peer.inForegroundDepthPlane) convergingForegroundPeers++
+            val cand = when {
+                peerReciprocal -> rayScore * 1.0f * confWeight
+                !peerGazeKnown && peer.inForegroundDepthPlane && peer.box.width >= 0.05f ->
+                    rayScore * 0.85f * confWeight
+                peerGazeKnown && convergingForegroundPeers >= 2 ->
+                    rayScore * 0.75f * confWeight
+                else -> 0f
+            }
             if (cand > best) best = cand
         }
         for (obj in foregroundObjectBoxes) {
@@ -398,6 +413,31 @@ internal class FaceGazeEngine(private val context: Context) {
                 unavailable = true
                 return null
             }
+            val extractProbeVector: (OrtSession) -> FloatArray? = { sess ->
+                val pIn = sess.inputNames.firstOrNull() ?: "input"
+                val plane = SIZE * SIZE
+                val buf = java.nio.ByteBuffer.allocateDirect(plane * 3 * Float.SIZE_BYTES)
+                    .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+                val arr = FloatArray(plane * 3) { i -> ((i % 31) - 15) * 0.04f }
+                buf.put(arr)
+                buf.rewind()
+                OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, SIZE.toLong(), SIZE.toLong())).use { tensor ->
+                    sess.run(mapOf(pIn to tensor)).use { result ->
+                        val yt = (result.get("yaw").orElse(null) as? OnnxTensor)
+                            ?: (result.get(0).value as? OnnxTensor)
+                            ?: return@use null
+                        val pt = (result.get("pitch").orElse(null) as? OnnxTensor)
+                            ?: (if (result.size() > 1) result.get(1).value as? OnnxTensor else null)
+                            ?: return@use null
+                        val yArr = extractFloatArray(yt) ?: return@use null
+                        val pArr = extractFloatArray(pt) ?: return@use null
+                        FloatArray(yArr.size + pArr.size).also {
+                            yArr.copyInto(it, 0)
+                            pArr.copyInto(it, yArr.size)
+                        }
+                    }
+                }
+            }
             val created = OnnxRuntimeSupport.createSessionWithFallback(
                 env = env,
                 modelPath = file.absolutePath,
@@ -410,7 +450,25 @@ internal class FaceGazeEngine(private val context: Context) {
                 enableWebGpu = true,
                 context = context,
                 modelKey = MODEL_ASSET_NAME,
-                enableQnnHtp = true
+                gpuVerifier = { sess ->
+                    OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        gpuSession = sess,
+                        extractVector = extractProbeVector,
+                        isQuantizedInt8 = false
+                    )
+                },
+                enableQnnHtp = true,
+                qnnVerifier = { sess ->
+                    OnnxRuntimeSupport.verifySessionParityAndSpeedAgainstCpu(
+                        env = env,
+                        modelPath = file.absolutePath,
+                        accelSession = sess,
+                        extractVector = extractProbeVector,
+                        isQuantizedInt8 = false
+                    )
+                }
             )
             inputName = created.inputNames.firstOrNull() ?: "input"
             session = created
@@ -430,7 +488,8 @@ internal class FaceGazeEngine(private val context: Context) {
         source: Bitmap,
         box: PersonMemoryEngine.FaceBox,
         eyeOpenProb: Float = -1f,
-        absHeadYawDeg: Float = Float.NaN
+        absHeadYawDeg: Float = Float.NaN,
+        effectiveFocal35mm: Float = -1f
     ): FaceGazeScorer.GazePrediction? {
         if (!box.isValidBox || source.width < 16 || source.height < 16) return null
         val detector = ensureSession() ?: return null
@@ -479,7 +538,8 @@ internal class FaceGazeEngine(private val context: Context) {
                         centerX = box.centerX,
                         centerY = box.centerY,
                         eyeOpenProb = eyeOpenProb,
-                        absHeadYawDeg = absHeadYawDeg
+                        absHeadYawDeg = absHeadYawDeg,
+                        effectiveFocal35mm = effectiveFocal35mm
                     )
                     if (!score.isFinite() || score < 0f) return null
                     FaceGazeScorer.GazePrediction(

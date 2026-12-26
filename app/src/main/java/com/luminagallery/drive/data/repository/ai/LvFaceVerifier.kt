@@ -328,7 +328,7 @@ internal class LvFaceVerifier(
         private const val VERIFIED_STAMP_FILE = ".lvface.verified"
         private const val SIDE = 112
         private const val DISK_CACHE_DIR_NAME = "lvface_cache"
-        private const val MAX_DISK_CACHE_FILES = 512
+        private const val MAX_DISK_CACHE_FILES = 4096
         private const val DISK_PRUNE_INTERVAL = 16
         private const val EMBED_DIM = 512
         private const val DISK_CACHE_BYTES = 4 + EMBED_DIM

@@ -29,11 +29,20 @@ import kotlin.math.sqrt
 internal object SceneRoleSetTransformer {
 
     internal const val MAGIC_SRS4 = 0x53525334 // "SRS4"
+    internal const val MAGIC_SRS5 = 0x53525335 // "SRS5"
     private const val MAX_FACES = 64
     private const val LN_EPS = 1e-5f
     internal const val D_FACE_SRS4 = 43
     internal const val D_SCENE_SRS4 = 17
     internal const val D_EDGE_SRS4 = 8
+    internal const val D_FACE_SRS5 = 49
+    internal const val D_SCENE_SRS5 = 17
+    internal const val D_EDGE_SRS5 = 12
+
+    data class SceneRoleResult(
+        val probs: FloatArray,
+        val seedStds: FloatArray
+    )
 
     internal class LayerWeights(
         val norm1W: FloatArray,
@@ -68,6 +77,7 @@ internal object SceneRoleSetTransformer {
     )
 
     internal class EnsembleWeights(
+        val magic: Int,
         val dFace: Int,
         val dScene: Int,
         val dEdge: Int,
@@ -91,7 +101,9 @@ internal object SceneRoleSetTransformer {
     private val loadedWeights: EnsembleWeights? by lazy {
         runCatching {
             val stream = SceneRoleSetTransformer::class.java
-                .getResourceAsStream("/lumina/scene_role_set_transformer_v4.bin")
+                .getResourceAsStream("/lumina/scene_role_set_transformer_v5.bin")
+                ?: SceneRoleSetTransformer::class.java
+                    .getResourceAsStream("/lumina/scene_role_set_transformer_v4.bin")
                 ?: return@runCatching null
             val bytes = stream.use { it.readBytes() }
             decodeWeights(bytes)
@@ -99,6 +111,7 @@ internal object SceneRoleSetTransformer {
     }
 
     val isAvailable: Boolean get() = loadedWeights != null
+    val isV5Active: Boolean get() = loadedWeights?.magic == MAGIC_SRS5
     val tauHigh: Float get() = loadedWeights?.tauHigh ?: 0.845f
     val tauLow: Float get() = loadedWeights?.tauLow ?: 0.065f
     val pass1Thresh: Float get() = loadedWeights?.pass1Thresh ?: 0.43f
@@ -106,7 +119,8 @@ internal object SceneRoleSetTransformer {
     internal fun decodeWeights(bytes: ByteArray): EnsembleWeights? {
         if (bytes.size < 52) return null
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        if (buf.getInt() != MAGIC_SRS4) return null
+        val magic = buf.getInt()
+        if (magic != MAGIC_SRS4 && magic != MAGIC_SRS5) return null
         val dFace = buf.getInt()
         val dScene = buf.getInt()
         val dEdge = buf.getInt()
@@ -189,6 +203,7 @@ internal object SceneRoleSetTransformer {
             )
         }
         return EnsembleWeights(
+            magic = magic,
             dFace = dFace,
             dScene = dScene,
             dEdge = dEdge,
@@ -211,35 +226,48 @@ internal object SceneRoleSetTransformer {
     }
 
     /**
-     * Scores all faces in a photo jointly with the 5-seed SRS4 Graphormer ensemble.
-     * Prioritizes the largest `MAX_FACES` faces if a crowd ever exceeds 64 detections.
+     * Scores all faces in a photo jointly with the 5-seed SRS5/SRS4 Graphormer ensemble.
      */
     fun scoreSceneFaces(
         inputs: List<FaceClusteringEngine.FaceSalienceInput>,
         @Suppress("UNUSED_PARAMETER") initialDecisions: Map<Int, FaceClusteringEngine.FaceSalienceDecision> = emptyMap()
-    ): FloatArray? {
+    ): FloatArray? = scoreSceneFacesWithUncertainty(inputs)?.probs
+
+    /**
+     * Scores all faces in a photo AND returns per-face logit standard deviation (`seedStds`)
+     * across the 5 ensemble members so high-disagreement edge cases route cleanly to Qwen!
+     */
+    fun scoreSceneFacesWithUncertainty(
+        inputs: List<FaceClusteringEngine.FaceSalienceInput>
+    ): SceneRoleResult? {
         val w = loadedWeights ?: return null
-        if (inputs.isEmpty()) return FloatArray(0)
+        if (inputs.isEmpty()) return SceneRoleResult(FloatArray(0), FloatArray(0))
         val out = FloatArray(inputs.size) { -1f }
+        val stds = FloatArray(inputs.size) { -1f }
         val activeIndices = if (inputs.size <= MAX_FACES) {
             inputs.indices.toList()
         } else {
             inputs.indices.sortedByDescending { inputs[it].box.width }.take(MAX_FACES)
         }
         val sub = activeIndices.map { inputs[it] }
-        val (xFace, xScene, eEdge) = buildV4Features(sub, w.dFace, w.dScene, w.dEdge)
-        val logits = forwardEnsembleLogits(w, xFace, xScene, eEdge, sub.size)
+        val (xFace, xScene, eEdge) = if (w.magic == MAGIC_SRS5 && w.dFace == D_FACE_SRS5 && w.dEdge == D_EDGE_SRS5) {
+            buildV5Features(sub, w.dFace, w.dScene, w.dEdge)
+        } else {
+            buildV4Features(sub, w.dFace, w.dScene, w.dEdge)
+        }
+        val (logits, seedStds) = forwardEnsembleLogitsAndStd(w, xFace, xScene, eEdge, sub.size)
         val invT = 1f / w.temperature
         for (k in activeIndices.indices) {
             out[activeIndices[k]] = sigmoid(logits[k] * invT)
+            stds[activeIndices[k]] = seedStds[k]
         }
-        return out
+        return SceneRoleResult(out, stds)
     }
 
     /**
      * Applies bounded Bayesian log-odds shifts from personal-gallery companion prior (`[0..1]`),
      * stationary burst/parallax motion state (`-1 / 0 / +1`), and Layer B structural/optical/
-     * contact/poster signals onto a calibrated SRS4 probability.
+     * contact/poster signals onto a calibrated SRS5/SRS4 probability.
      */
     fun applyContextPriorShift(
         baseProb: Float,
@@ -251,7 +279,9 @@ internal object SceneRoleSetTransformer {
         sharedAttentionScore: Float = 0f,
         soloDownwardDisengaged: Boolean = false,
         isBacklitScreenCue: Boolean = false,
-        scenePrintedDepictionProb: Float = 0f
+        scenePrintedDepictionProb: Float = 0f,
+        isDenseCrowdScene: Boolean = false,
+        hasLive3DFaceDepth: Boolean = false
     ): Float {
         if (baseProb !in 0f..1f) return baseProb
         val p = baseProb.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
@@ -264,7 +294,8 @@ internal object SceneRoleSetTransformer {
         } else if (burstMotionState < 0 && knownCompanionPrior < 0.5f) {
             logit -= 0.45
         }
-        if (inDominantContactComponent) logit += 0.35
+        // Suppress crowd-spectator contact boost in dense crowds (avoids +0.35 Subject inflation on spectators!)
+        if (inDominantContactComponent && !isDenseCrowdScene) logit += 0.35
         if (depthDisjointOccluderOverlap && knownCompanionPrior < 0.5f) logit -= 0.40
         if (localBokehRatio > 1.35f) {
             logit += ((localBokehRatio - 1.35f).coerceAtMost(1.2f) * 0.25f).toDouble()
@@ -276,8 +307,8 @@ internal object SceneRoleSetTransformer {
         }
         if (soloDownwardDisengaged && knownCompanionPrior < 0.5f) logit -= 0.55
         if (isBacklitScreenCue && knownCompanionPrior < 0.5f) logit -= 0.85
-        // Pure-poster suppression: DEV-81 showed scenePrintedDepiction >= 0.65 has 0 S / 22 B!
-        if (scenePrintedDepictionProb >= 0.65f && knownCompanionPrior < 0.5f) logit -= 2.20
+        // Pure-poster suppression: skip when 3D FaceMesh confirms a protruding live human face (e.g. TV interview subject!)
+        if (scenePrintedDepictionProb >= 0.65f && knownCompanionPrior < 0.5f && !hasLive3DFaceDepth) logit -= 2.20
         return sigmoid(logit.toFloat())
     }
 
@@ -524,13 +555,122 @@ internal object SceneRoleSetTransformer {
         return Triple(xFace, xScene, eEdge)
     }
 
+    /**
+     * Exact 1:1 parity with `tools/train_scene_role_set_transformer_v5.py::build_photo_tensors_v5`.
+     * Returns `(xFace [N*49], xScene [17], eEdge [N*N*12])`.
+     */
+    internal fun buildV5Features(
+        inputs: List<FaceClusteringEngine.FaceSalienceInput>,
+        dFace: Int = D_FACE_SRS5,
+        dScene: Int = D_SCENE_SRS5,
+        dEdge: Int = D_EDGE_SRS5
+    ): Triple<FloatArray, FloatArray, FloatArray> {
+        val n = inputs.size
+        val (v4Face, xScene, v4Edge) = buildV4Features(inputs, D_FACE_SRS4, dScene, D_EDGE_SRS4)
+        val xFace = FloatArray(n * dFace)
+        val eEdge = FloatArray(n * n * dEdge)
+        if (n == 0) return Triple(xFace, xScene, eEdge)
+
+        val cxs = FloatArray(n) { inputs[it].box.centerX }
+        val cys = FloatArray(n) { inputs[it].box.centerY }
+        val rws = FloatArray(n) { i ->
+            val rawW = max(1e-4f, inputs[i].box.width)
+            val uW = inputs[i].unclippedRelWidth
+            if (uW > rawW * 1.12f) uW else rawW
+        }
+        val rhs = FloatArray(n) { max(1e-4f, inputs[it].box.height) }
+        val deps = FloatArray(n) { inputs[it].aiDepthScore }
+        val yaws = FloatArray(n) { abs(inputs[it].absEulerY) }
+        val contactBoxes = Array(n) { i ->
+            val b = inputs[i].box
+            val bw = max(1e-4f, b.width)
+            val bh = max(1e-4f, b.height)
+            val mph = max(0f, inputs[i].matchedPersonHeight)
+            val down = if (mph > 0.02f) max(bh * 2.5f, mph * 0.85f) else bh * 2.5f
+            PersonMemoryEngine.FaceBox(
+                left = (b.left - bw * 0.75f).coerceAtLeast(0f),
+                top = (b.top - bh * 0.15f).coerceAtLeast(0f),
+                right = (b.right + bw * 0.75f).coerceAtMost(1f),
+                bottom = (b.top + bh + down).coerceAtMost(1f)
+            )
+        }
+
+        for (i in 0 until n) {
+            val inp = inputs[i]
+            val srcOff = i * D_FACE_SRS4
+            val dstOff = i * dFace
+            System.arraycopy(v4Face, srcOff, xFace, dstOff, D_FACE_SRS4)
+            // FIXED index 29: monotonic gaze quality proxy (replaces inverted 90-bin entropy!)
+            val minPx = rws[i] * 1000f
+            xFace[dstOff + 29] = min(minPx / 48f, 1f) * max(0f, 1f - yaws[i] / 75f)
+            // FIXED index 30: deterministic reciprocal/frontal-pair indicator (100% train/prod parity!)
+            var mutFixed = 0f
+            if (n >= 2 && yaws[i] <= 38f) {
+                for (j in 0 until n) {
+                    if (j == i) continue
+                    if (abs(cxs[i] - cxs[j]) <= 0.45f && abs(cys[i] - cys[j]) <= 0.20f && yaws[j] <= 38f) {
+                        mutFixed = 1f
+                        break
+                    }
+                }
+            }
+            xFace[dstOff + 30] = mutFixed
+            val sal = inp.aiSubjectSaliency
+            val dep = inp.aiDepthScore
+            val salDef = if (sal >= 0f) sal else 0.5f
+            val depDef = if (dep >= 0f) dep else 0.5f
+            // Missing SCRFD score (BlazeFace/MLKit/YuNet rescue or synthetic test) imputes to training mean
+            // (0/5046 training faces had scrfd_score == 0; raw 0f would sit at -6.0 sigma OOD!).
+            xFace[dstOff + 43] = if (inp.scrfdScore > 0f) inp.scrfdScore.coerceIn(0f, 1f) else 0.769f
+            xFace[dstOff + 44] = inp.matchedPersonArea.coerceIn(0f, 1f)
+            xFace[dstOff + 45] = if (inp.matchedPersonBodySaliency >= 0f) inp.matchedPersonBodySaliency else salDef
+            xFace[dstOff + 46] = if (inp.saliencyConnectedToAnchor > 0.5f) 1f else 0f
+            xFace[dstOff + 47] = if (inp.faceOnlyDepth >= 0f) inp.faceOnlyDepth else depDef
+            xFace[dstOff + 48] = if (inp.torsoOnlySaliency >= 0f) inp.torsoOnlySaliency else salDef
+        }
+
+        for (i in 0 until n) {
+            for (j in 0 until n) {
+                val srcE = (i * n + j) * D_EDGE_SRS4
+                val dstE = (i * n + j) * dEdge
+                System.arraycopy(v4Edge, srcE, eEdge, dstE, D_EDGE_SRS4)
+                val dy = cys[j] - cys[i]
+                val logSr = eEdge[dstE + 3]
+                val dDiff = eEdge[dstE + 4]
+                val denomY = max(max(rhs[i], rhs[j]), 0.03f)
+                val iouC = if (i != j) PersonMemoryEngine.computeIoU(contactBoxes[i], contactBoxes[j]) else 0f
+                val sameContact = if (i != j && iouC >= 0.05f && abs(dDiff) <= 0.14f) 1f else 0f
+                val occludes = when {
+                    i != j && iouC >= 0.05f && dDiff >= 0.12f -> 1f
+                    i != j && iouC >= 0.05f && dDiff <= -0.12f -> -1f
+                    else -> 0f
+                }
+                val mutFacing = if (i != j && yaws[i] <= 28f && yaws[j] <= 28f && abs(dy) <= denomY * 2.5f) 1f else 0f
+                val sizeDepthCons = (logSr * dDiff).coerceIn(-1f, 1f)
+                eEdge[dstE + 8] = sameContact
+                eEdge[dstE + 9] = occludes
+                eEdge[dstE + 10] = mutFacing
+                eEdge[dstE + 11] = sizeDepthCons
+            }
+        }
+        return Triple(xFace, xScene, eEdge)
+    }
+
     internal fun forwardEnsembleLogits(
         w: EnsembleWeights,
         rawFace: FloatArray,
         rawScene: FloatArray,
         rawEdge: FloatArray,
         nFaces: Int
-    ): FloatArray {
+    ): FloatArray = forwardEnsembleLogitsAndStd(w, rawFace, rawScene, rawEdge, nFaces).first
+
+    internal fun forwardEnsembleLogitsAndStd(
+        w: EnsembleWeights,
+        rawFace: FloatArray,
+        rawScene: FloatArray,
+        rawEdge: FloatArray,
+        nFaces: Int
+    ): Pair<FloatArray, FloatArray> {
         val xfStd = FloatArray(nFaces * w.dFace)
         for (i in 0 until nFaces) {
             val off = i * w.dFace
@@ -548,14 +688,26 @@ internal object SceneRoleSetTransformer {
                 eeStd[off + d] = ((rawEdge[off + d] - w.edgeMean[d]) / w.edgeStd[d]).coerceIn(-6f, 6f)
             }
         }
+        val mCount = w.models.size
         val acc = FloatArray(nFaces)
+        val accSq = FloatArray(nFaces)
         for (m in w.models) {
             val lg = forwardModelLogits(w, m, xfStd, xsStd, eeStd, nFaces)
-            for (i in 0 until nFaces) acc[i] += lg[i]
+            for (i in 0 until nFaces) {
+                val v = lg[i]
+                acc[i] += v
+                accSq[i] += v * v
+            }
         }
-        val invM = 1f / w.models.size.toFloat()
-        for (i in 0 until nFaces) acc[i] *= invM
-        return acc
+        val invM = 1f / mCount.toFloat()
+        val stds = FloatArray(nFaces)
+        for (i in 0 until nFaces) {
+            val mean = acc[i] * invM
+            acc[i] = mean
+            val variance = (accSq[i] * invM - mean * mean).coerceAtLeast(0f)
+            stds[i] = sqrt(variance)
+        }
+        return acc to stds
     }
 
     private fun forwardModelLogits(

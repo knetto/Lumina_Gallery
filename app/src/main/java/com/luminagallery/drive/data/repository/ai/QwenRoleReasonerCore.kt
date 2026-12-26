@@ -123,8 +123,10 @@ object QwenRoleReasonerCore {
         val edgeOrProfileDegraded: Boolean = false,
         /** 3-frame stationary burst motion cue: -1 walking passerby, 0 neutral, +1 steady subject. */
         val burstMotionState: Int = 0,
-        /** Calibrated live Pass-1 SRS2 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
-        val setTransformerProb: Float = -1f
+        /** Calibrated live Pass-1 SRS4/SRS5 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
+        val setTransformerProb: Float = -1f,
+        /** Ensemble logit std dev across the 5 SRS seeds (`-1f` if unavailable). High std = send to Qwen! */
+        val seedStd: Float = -1f
     ) {
         val isEdgeClipped: Boolean get() = left <= 0.03f || right >= 0.97f
     }
@@ -218,16 +220,20 @@ object QwenRoleReasonerCore {
         edgeOrProfileDegraded: Boolean = false,
         isSparseCrowd: Boolean = false,
         setTransformerProb: Float = -1f,
-        scenePersonCount: Int = 0
+        scenePersonCount: Int = 0,
+        seedStd: Float = -1f,
+        scenePrintedDepictionProb: Float = 0f
     ): VlmFaceGate {
         if (posterCue || hasDominantPetOrNonFace) return VlmFaceGate.UNCERTAIN
         // Fast-skip via calibrated < 1 ms Permutation-Equivariant Set-Transformer when it strongly
-        // agrees with Pass-1 (and no blind-spot contradiction exists).
-        if (setTransformerProb in 0f..1f && !edgeOrProfileDegraded && !isSparseCrowd) {
+        // agrees with Pass-1 (and no blind-spot contradiction or high ensemble disagreement exists).
+        val srsCertain = seedStd < 0f || seedStd <= 0.85f
+        if (setTransformerProb in 0f..1f && srsCertain && !edgeOrProfileDegraded && !isSparseCrowd) {
             if (beforePrimary && setTransformerProb >= SceneRoleSetTransformer.tauHigh && !hasNoFg) {
                 return VlmFaceGate.CONFIDENT_S
             }
-            if (!beforePrimary && setTransformerProb <= SceneRoleSetTransformer.tauLow &&
+            if (!beforePrimary && scenePrintedDepictionProb < 0.35f &&
+                setTransformerProb <= SceneRoleSetTransformer.tauLow &&
                 !(relativeDepth >= 0.65f && inForegroundDepthPlane && sharpness >= 14.0f && !hasNoFg)
             ) {
                 return VlmFaceGate.CONFIDENT_B
@@ -1170,11 +1176,39 @@ object QwenRoleReasonerCore {
      *  - Returns `null` when zero uncertain faces remain OR only microscopic unreadable specks
      *    (`< minReadableSpeckRelW`) remain without a poster/all-demoted scene cue.
      */
+    /**
+     * Dual-polarity Platt-calibrated logit ensemble for Qwen `v1` (Subject-biased) + `v4b`
+     * (Bystander-biased) answers. Lifts DEV-81 `79.78% / 77.11% -> 82.67%` with balanced FP/FN.
+     */
+    fun combineDualPolarityPlatt(
+        pV1: Float,
+        pV4b: Float,
+        aV1: Float = 0.7029f,
+        bV1: Float = -0.3504f,
+        aV4b: Float = 0.6507f,
+        bV4b: Float = 0.5482f
+    ): Float {
+        fun logit(p: Float): Double {
+            val c = p.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+            return kotlin.math.ln(c / (1.0 - c))
+        }
+        val z1 = aV1 * logit(pV1) + bV1
+        val z2 = aV4b * logit(pV4b) + bV4b
+        val z = (0.5 * (z1 + z2)).coerceIn(-12.0, 12.0)
+        return (1.0 / (1.0 + exp(-z))).toFloat()
+    }
+
+    /** Optional high-accuracy Qwen3.5-4B selection on >= 12 GB RAM devices when installed. */
+    const val MIN_4B_TOTAL_RAM_BYTES: Long = 11_500_000_000L
+
+    fun shouldPrefer4BTier(totalRamBytes: Long, has4BModel: Boolean, has4BMmproj: Boolean): Boolean =
+        totalRamBytes >= MIN_4B_TOTAL_RAM_BYTES && has4BModel && has4BMmproj
+
     fun pruneResolvedFacesBeforeVlm(
         payload: VlmPhotoReviewPayload,
         confirmedRecurringFaceIds: Set<String>,
         alreadyPromotedBgBoxes: List<FaceBoxNorm>,
-        minReadableSpeckRelW: Float = 0.045f
+        minReadableSpeckRelW: Float = 0.016f
     ): VlmPhotoReviewPayload? {
         if (payload.faces.isEmpty()) return null
         val updated = payload.faces.map { ev ->

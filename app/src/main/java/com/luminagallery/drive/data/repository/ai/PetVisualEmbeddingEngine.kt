@@ -150,6 +150,28 @@ class PetVisualEmbeddingEngine(private val context: Context) {
     val modelFingerprintComponent: String
         get() = activeModelAssetName
 
+    /**
+     * Releases heavy pet Re-ID ONNX sessions after a long run of non-pet photos (~150 MB RSS
+     * saved on 6–8 GB devices). Sessions reload lazily on the next pet detection.
+     */
+    fun releasePetReIdSessions() {
+        synchronized(inferenceLock) {
+            runCatching { openNoodleSession?.close() }
+            openNoodleSession = null
+            openNoodleInitAttempted = false
+            openNoodleSupportsDynamicBatch = null
+            openNoodleSupportsQuadBatch = null
+            runCatching { megaBSession?.close() }
+            megaBSession = null
+            megaBInitAttempted = false
+            megaBSupportsDynamicBatch = null
+            runCatching { megaSession?.close() }
+            megaSession = null
+            megaInitAttempted = false
+            megaSupportsDynamicBatch = null
+        }
+    }
+
     fun onModelPackUpdated() {
         synchronized(inferenceLock) {
             synchronized(humanDinoLock) {
@@ -526,6 +548,39 @@ class PetVisualEmbeddingEngine(private val context: Context) {
      * amortizing Q4 weight dequantization & OpenNoodle's fixed positional-embedding Resize op
      * across both crops (100% mathematically identical to two batch-2 calls!).
      */
+    private fun computeMildWbSrgbGains(
+        argbPixels: IntArray,
+        w: Int,
+        h: Int,
+        alpha: FloatArray? = null,
+        dx: Int = 0,
+        dy: Int = 0,
+        dw: Int = w,
+        dh: Int = h
+    ): FloatArray? {
+        val wbGains = PetRecognitionEngine.computeBackgroundAnchoredIlluminantGains(
+            argbPixels = argbPixels,
+            width = w,
+            height = h,
+            pixelAlpha = alpha,
+            contentLeft = dx,
+            contentTop = dy,
+            contentWidth = dw,
+            contentHeight = dh
+        )
+        val strongCast = kotlin.math.abs(wbGains[0] / wbGains[2].coerceAtLeast(0.1f) - 1f) > 0.25f
+        if (!strongCast) return null
+        fun toSrgb(gLin: Float, lo: Float, hi: Float): Float {
+            val mild = (1f + (gLin - 1f) * 0.50f).coerceIn(lo, hi)
+            return Math.pow(mild.toDouble(), 1.0 / 2.2).toFloat()
+        }
+        return floatArrayOf(
+            toSrgb(wbGains[0], 0.72f, 1.35f),
+            toSrgb(wbGains[1], 0.85f, 1.18f),
+            toSrgb(wbGains[2], 0.72f, 1.48f)
+        )
+    }
+
     private fun runVisionQuadPair(
         session: OrtSession,
         inName: String,
@@ -539,8 +594,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         val totalFloats = singleFloats * 4
         val arr = reusableNchwArr?.takeIf { it.size >= totalFloats }
             ?: FloatArray(totalFloats).also { reusableNchwArr = it }
+        val bodyFlipGains = computeMildWbSrgbGains(bodyPixels, w, h)
         fillDinoNchwArray(arr, 0, bodyPixels, w, h, flipHorizontal = false, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
-        fillDinoNchwArray(arr, singleFloats, bodyPixels, w, h, flipHorizontal = true, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
+        fillDinoNchwArray(arr, singleFloats, bodyPixels, w, h, flipHorizontal = true, pixelAlpha = null, chromaticGains = bodyFlipGains, useHalfRangeNorm = false)
         fillDinoNchwArray(arr, singleFloats * 2, headPixels, w, h, flipHorizontal = false, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
         fillDinoNchwArray(arr, singleFloats * 3, headPixels, w, h, flipHorizontal = true, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
         val buf4 = dinoChannels4?.takeIf { it.capacity() == totalFloats }
@@ -897,7 +953,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 }
                 if (headPixelsReady == null &&
                     !rtmRanAndConfirmedHiddenFace &&
-                    allowHybridMegaDescriptor && extractSeparateHead &&
+                    extractSeparateHead &&
                     petCrop.width >= 96 && petCrop.height >= 96 &&
                     (petCrop.width.toFloat() / petCrop.height.coerceAtLeast(1).toFloat()) <= 1.35f
                 ) {

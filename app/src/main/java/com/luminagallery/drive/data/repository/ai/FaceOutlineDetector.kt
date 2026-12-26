@@ -23,8 +23,12 @@ internal class FaceOutlineDetector(private val context: Context) {
     val isUsingQnnNpu: Boolean
         get() = qnnDelegate != null
     private var reusableCrop: Bitmap? = null
+    private var reusableCanvas: Canvas? = null
     private val pixels = IntArray(SIZE * SIZE)
+    private val histogram = IntArray(256)
+    private val inputFloats = FloatArray(SIZE * SIZE * 3)
     private val input by lazy { ByteBuffer.allocateDirect(pixels.size * 12).order(ByteOrder.nativeOrder()) }
+    private val inputFloatBuf by lazy { input.asFloatBuffer() }
     private val landmarks = ByteBuffer.allocateDirect(468 * 3 * 4).order(ByteOrder.nativeOrder())
     private val presence = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -88,7 +92,11 @@ internal class FaceOutlineDetector(private val context: Context) {
         val inverse = Matrix()
         if (!matrix.invert(inverse)) return null
         val crop = reusableCrop?.takeUnless { it.isRecycled }
-            ?: Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888).also { reusableCrop = it }
+            ?: Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888).also {
+                reusableCrop = it
+                reusableCanvas = Canvas(it)
+            }
+        val canvas = reusableCanvas ?: Canvas(crop).also { reusableCanvas = it }
         try {
             val detector = interpreter ?: context.assets.openFd("face_landmark.tflite").use { fd ->
                 FileInputStream(fd.fileDescriptor).use { stream ->
@@ -118,20 +126,19 @@ internal class FaceOutlineDetector(private val context: Context) {
                     val mirrored = BorderReflectionHelper.extractMirrorPaddedRoi(source, rL, rT, rR, rB)
                     try {
                         val mShift = Matrix(matrix).apply { preTranslate(rL.toFloat(), rT.toFloat()) }
-                        Canvas(crop).drawBitmap(mirrored, mShift, paint)
+                        canvas.drawBitmap(mirrored, mShift, paint)
                     } finally {
                         mirrored.recycle()
                     }
                 } else {
-                    Canvas(crop).drawBitmap(source, matrix, paint)
+                    canvas.drawBitmap(source, matrix, paint)
                 }
             } else {
-                Canvas(crop).drawBitmap(source, matrix, paint)
+                canvas.drawBitmap(source, matrix, paint)
             }
             crop.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
-            input.clear()
             if (normalizeContrast) {
-                val histogram = IntArray(256)
+                histogram.fill(0)
                 for (i in pixels.indices) {
                     val rgb = pixels[i]
                     val luma = (77 * ((rgb ushr 16) and 255) + 150 * ((rgb ushr 8) and 255) + 29 * (rgb and 255)) ushr 8
@@ -152,18 +159,26 @@ internal class FaceOutlineDetector(private val context: Context) {
                     above += histogram[high]
                 }
                 if (high - low < 24) return null
-                val range = (high - low).toFloat()
+                val invRange = 1f / (high - low).toFloat()
+                var o = 0
                 for (luma in pixels) {
-                    val value = ((luma - low) / range).coerceIn(0f, 1f)
-                    repeat(3) { input.putFloat(value) }
+                    val value = ((luma - low) * invRange).coerceIn(0f, 1f)
+                    inputFloats[o++] = value
+                    inputFloats[o++] = value
+                    inputFloats[o++] = value
                 }
             } else {
+                var o = 0
+                val inv255 = 1f / 255f
                 for (rgb in pixels) {
-                    input.putFloat(((rgb ushr 16) and 255) / 255f)
-                    input.putFloat(((rgb ushr 8) and 255) / 255f)
-                    input.putFloat((rgb and 255) / 255f)
+                    inputFloats[o++] = ((rgb ushr 16) and 255) * inv255
+                    inputFloats[o++] = ((rgb ushr 8) and 255) * inv255
+                    inputFloats[o++] = (rgb and 255) * inv255
                 }
             }
+            inputFloatBuf.clear()
+            inputFloatBuf.put(inputFloats)
+            inputFloatBuf.rewind()
             input.rewind()
             landmarks.clear()
             presence.clear()
@@ -241,6 +256,7 @@ internal class FaceOutlineDetector(private val context: Context) {
         qnnDelegate = null
         reusableCrop?.recycle()
         reusableCrop = null
+        reusableCanvas = null
         unavailable = false
     }
 

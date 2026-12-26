@@ -299,7 +299,15 @@ object FaceClusteringEngine {
         val lightingLumaDelta: Float = 0f,
         val lightingColorTempDelta: Float = 0f,
         val leftRightShadeAsym: Float = 0f,
-        val isBacklitScreenCue: Boolean = false
+        val isBacklitScreenCue: Boolean = false,
+        val scrfdScore: Float = 0f,
+        val matchedPersonArea: Float = 0f,
+        val matchedPersonBodySaliency: Float = -1f,
+        val saliencyConnectedToAnchor: Float = 0f,
+        val faceOnlyDepth: Float = -1f,
+        val torsoOnlySaliency: Float = -1f,
+        val matchedPersonBox: PersonMemoryEngine.FaceBox? = null,
+        val hasLive3DFaceDepth: Boolean = false
     )
 
     data class Point2D(val x: Float, val y: Float)
@@ -1469,7 +1477,12 @@ object FaceClusteringEngine {
             ((isGiantCloseup && (hasClassification || w >= 180f)) ||
                 (relWidth >= 0.15f && w >= 120f && hasClassification) ||
                 ((isGroupPhoto || isLargeForeground) && h >= 64f && (imageHeightPx <= 0f || h >= imageHeightPx * 0.10f)))
-        if (presentEyeCount < 2 && !(allowEdgeCroppedSingleEye && presentEyeCount == 1 && nose != null && mouth != null)) {
+        val allowOccludedSingleEyeWithFullAnatomy = allowPartialForegroundLandmarks &&
+            presentEyeCount == 1 && nose != null && mouth != null &&
+            (isGroupPhoto || isLargeForeground) && min(w, h) >= 36f
+        if (presentEyeCount < 2 &&
+            !((allowEdgeCroppedSingleEye || allowOccludedSingleEyeWithFullAnatomy) && presentEyeCount == 1 && nose != null && mouth != null)
+        ) {
             return false
         }
         val allowThreeLandmarks = allowPartialForegroundLandmarks &&
@@ -2712,7 +2725,8 @@ object FaceClusteringEngine {
         val sceneType: PhotoSceneType = PhotoSceneType.STANDARD_OR_CROWD,
         val isAnonymousCrowd: Boolean = false,
         val roleProb: Float = -1f,
-        val rawRoleProb: Float = -1f
+        val rawRoleProb: Float = -1f,
+        val roleSeedStd: Float = -1f
     )
 
     internal enum class SemanticGroupRoleAction {
@@ -5166,8 +5180,15 @@ object FaceClusteringEngine {
      */
     fun computeVideoSampleTimesUs(durationMs: Long): List<Long> {
         if (durationMs <= 0L) return listOf(500_000L)
-        if (durationMs < 2_500L) {
+        if (durationMs < 1_500L) {
             return listOf((durationMs * 500L).coerceAtMost(500_000L))
+        }
+        if (durationMs < 2_500L) {
+            val maxUs = (durationMs - 100L).coerceAtLeast(300L) * 1_000L
+            return listOf(300_000L, 900_000L, 1_600_000L)
+                .filter { it <= maxUs }
+                .ifEmpty { listOf((durationMs * 500L).coerceAtMost(500_000L)) }
+                .distinct()
         }
         val fractions = when {
             durationMs < 9_000L -> floatArrayOf(0.15f, 0.50f, 0.82f)
@@ -8324,12 +8345,11 @@ object FaceClusteringEngine {
                     // Mild protection for established multi-photo cores and user-confirmed prototypes
                     val corePenalty = (if (a.sampleCount >= 3 && b.sampleCount >= 3) 0.08f else 0f) +
                         (if (a.isUserConfirmed || b.isUserConfirmed) 0.15f else 0f)
-                    // Pet viewpoint diversity guard: reserve >= 2 slots per distinct canonical pose
-                    // (front, left_flank, right_flank, dorsal_curled) so abundant front shots never
-                    // evict rare flank or curled-up prototypes!
-                    val viewpointPenalty = if (isPet && a.viewpointCode != b.viewpointCode &&
+                    // Viewpoint diversity guard: reserve >= 2 slots per distinct canonical pose
+                    // (0.35f for pets; gentle 0.15f for humans so frontal shots never evict rare profile/sunglasses prototypes!)
+                    val viewpointPenalty = if (a.viewpointCode != b.viewpointCode &&
                         (a.viewpointCode > 0 || b.viewpointCode > 0)
-                    ) 0.35f else 0f
+                    ) (if (isPet) 0.35f else 0.15f) else 0f
                     val score = sim + sameEraBonus - crossEraPenalty - corePenalty - viewpointPenalty
                     if (score > bestPairScore) {
                         bestPairScore = score
@@ -12759,10 +12779,51 @@ object FaceClusteringEngine {
         return true
     }
 
+    /**
+     * Retroactive negative-feedback filter: returns IDs of unconfirmed faces whose embedding is
+     * closer to any user-rejected hard-negative prototype than to the person's positive centroid
+     * by at least [margin] (and clears a sanity similarity floor). Never flags confirmed anchors.
+     */
+    internal fun findNegativeFeedbackOutlierFaceIds(
+        positiveCentroid: FloatArray,
+        negativePrototypes: List<FloatArray>,
+        faces: List<Triple<String, FloatArray, Boolean>>, // (faceId, embedding, isProtectedConfirmed)
+        margin: Float = 0.03f,
+        minNegSim: Float = 0.42f
+    ): List<String> {
+        if (positiveCentroid.isEmpty() || negativePrototypes.isEmpty() || faces.isEmpty()) return emptyList()
+        val dim = positiveCentroid.size
+        val posInv = computeInvNorm(positiveCentroid)
+        if (posInv <= 0f) return emptyList()
+        val validNegs = negativePrototypes.mapNotNull { neg ->
+            if (neg.size != dim) return@mapNotNull null
+            val ni = computeInvNorm(neg)
+            if (ni > 0f) neg to ni else null
+        }
+        if (validNegs.isEmpty()) return emptyList()
+        val out = ArrayList<String>()
+        for ((faceId, emb, isConfirmed) in faces) {
+            if (isConfirmed || emb.size != dim) continue
+            val eInv = computeInvNorm(emb)
+            if (eInv <= 0f) continue
+            val posSim = fastCosineSimilarity(emb, eInv, positiveCentroid, posInv)
+            var maxNegSim = Float.NEGATIVE_INFINITY
+            for ((neg, ni) in validNegs) {
+                val ns = fastCosineSimilarity(emb, eInv, neg, ni)
+                if (ns > maxNegSim) maxNegSim = ns
+            }
+            if (maxNegSim >= minNegSim && maxNegSim >= posSim + margin) {
+                out.add(faceId)
+            }
+        }
+        return out
+    }
+
     internal fun isAutoConsolidationPairEligible(
         a: ClusterCandidate,
         b: ClusterCandidate,
-        rejectedPairs: Set<String>
+        rejectedPairs: Set<String>,
+        youthPersonIds: Set<String> = emptySet()
     ): Boolean {
         if (a.personId == b.personId) return false
         if (a.entityKind != b.entityKind) return false
@@ -12820,10 +12881,18 @@ object FaceClusteringEngine {
                 val sameBurst = a.recentMoments.isNotEmpty() && b.recentMoments.isNotEmpty() &&
                     hasSameOutingMomentOverlap(a, b, 30_000L, requireSceneConsistency = true)
                 // Chronological 60-day infant chain bridge for a single growing baby (requires
-                // multi-photo clusters on both sides, real timestamps, and ZERO sibling cannot-link!).
+                // multi-photo clusters on both sides, real timestamps, and ZERO sibling/youth cannot-link!).
+                // Adult parents/relatives in `cannotLinkPersonIds` no longer disable this bridge!
+                val hasYouthCannotLink = if (youthPersonIds.isNotEmpty()) {
+                    a.cannotLinkPersonIds.any { it in youthPersonIds } ||
+                        b.cannotLinkPersonIds.any { it in youthPersonIds }
+                } else {
+                    // When caller doesn't supply youth IDs, direct pair cannot-link was already checked above.
+                    false
+                }
                 val chronologicalInfantBridge = bothInfant &&
                     min(a.sampleCount, b.sampleCount) >= 2 &&
-                    a.cannotLinkPersonIds.isEmpty() && b.cannotLinkPersonIds.isEmpty() &&
+                    !hasYouthCannotLink &&
                     areClusterTimeSpansCompatible(
                         a.minPhotoEpochMs, a.maxPhotoEpochMs,
                         b.minPhotoEpochMs, b.maxPhotoEpochMs,
@@ -18280,7 +18349,7 @@ object FaceClusteringEngine {
         sightings: List<BackgroundMemorySighting>,
         minDistinctPhotos: Int = 3,
         minTimeSpanMs: Long = 10L * 60_000L,
-        maxCandidates: Int = 900
+        maxCandidates: Int = 30_000
     ): List<List<BackgroundMemorySighting>> {
         val eligible = sightings
             .filter {
@@ -18297,6 +18366,11 @@ object FaceClusteringEngine {
         if (lastTime <= 0L || lastTime - firstTime < minTimeSpanMs) return emptyList()
         val n = eligible.size
         val inv = FloatArray(n) { computeInvNorm(eligible[it].embedding) }
+        // Quantized INT8 embeddings for fast O(N * K) candidate filtering up to 30,000 rows!
+        val qVecs = if (n > 1_000) {
+            Array(n) { i -> SparseKnnClusterIndex.quantizeUnitInt8(eligible[i].embedding, inv[i]) }
+        } else null
+        val int8FilterThresh = (0.48f * 127f * 127f).toInt()
         fun similarity(i: Int, j: Int) =
             fastCosineSimilarity(eligible[i].embedding, inv[i], eligible[j].embedding, inv[j])
         val consumed = BooleanArray(n)
@@ -18313,8 +18387,12 @@ object FaceClusteringEngine {
             usedItems.add(seed.itemId)
 
             val candidates = ArrayList<Pair<Int, Float>>()
+            val qi = qVecs?.get(i)
             for (j in (i + 1) until n) {
                 if (consumed[j] || eligible[j].itemId in usedItems) continue
+                if (qi != null && qVecs != null) {
+                    if (SparseKnnClusterIndex.dotInt8(qi, qVecs[j]) < int8FilterThresh) continue
+                }
                 val sim = similarity(i, j)
                 if (sim >= minPairSim) candidates.add(j to sim)
             }

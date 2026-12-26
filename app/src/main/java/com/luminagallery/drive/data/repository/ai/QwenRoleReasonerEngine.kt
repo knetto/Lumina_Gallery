@@ -326,6 +326,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         }
         if (!needsFlip) return firstPass
 
+        val firstUsedDense = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
         val flippedBitmap = runCatching {
             val m = android.graphics.Matrix().apply { postScale(-1f, 1f, sourceBitmap.width * 0.5f, sourceBitmap.height * 0.5f) }
             Bitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, m, true)
@@ -339,18 +340,27 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 posterCue = payload.posterCue,
                 zoomedFaces = flippedZoomed
             ) ?: return firstPass
+            // Dual-polarity flip ensemble: run the OPPOSITE-polarity prompt on the mirrored view
+            // (v1 Subject-biased + v4b Bystander-biased) and combine via DEV-fitted Platt logits!
             val secondPass = executeSingleSomCall(
                 activePortNow = activePortNow,
                 jpegBytes = flippedJpeg,
                 payload = payload.copy(faces = flippedFaces, hasZoomedCropStrip = flippedZoomed.isNotEmpty()),
                 focused = focused,
-                galleryPriors = galleryPriors
+                galleryPriors = galleryPriors,
+                forceDenseCrowdOverride = if (focused) null else !firstUsedDense
             ) ?: return firstPass
             val combined = HashMap<Int, Float>(firstPass.size)
             for ((som, p1) in firstPass) {
                 val p2 = secondPass[som]
                 combined[som] = if (p2 != null) {
-                    QwenRoleReasonerCore.combineTwoViewLogOdds(p1, p2)
+                    if (focused) {
+                        QwenRoleReasonerCore.combineTwoViewLogOdds(p1, p2)
+                    } else {
+                        val pV1 = if (firstUsedDense) p2 else p1
+                        val pV4b = if (firstUsedDense) p1 else p2
+                        QwenRoleReasonerCore.combineDualPolarityPlatt(pV1, pV4b)
+                    }
                 } else p1
             }
             combined
@@ -364,7 +374,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         jpegBytes: ByteArray,
         payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
         focused: Boolean,
-        galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior>
+        galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior>,
+        forceDenseCrowdOverride: Boolean? = null
     ): Map<Int, Float>? {
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val totalFaces = payload.faces.size
@@ -379,7 +390,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 faces = payload.faces,
                 galleryPriors = galleryPriors,
                 hasZoomedCropStrip = payload.hasZoomedCropStrip,
-                useDenseCrowdPrompt = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
+                useDenseCrowdPrompt = forceDenseCrowdOverride ?: QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
             )
         }
         // Keep `cache_prompt = false` when running `-np 2` so Qwen3.5's hybrid Gated-DeltaNet
@@ -1031,6 +1042,14 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         private const val VULKAN_MIN_VERSION_1_1 = 0x401000
         private const val SERVER_BOOT_TIMEOUT_MS = 45_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
+        const val MODEL_4B_FILE_NAME = "qwen35_4b_q4_0.gguf"
+        const val MMPROJ_4B_FILE_NAME = "qwen35_4b_mmproj_f16.gguf"
+        const val MIN_4B_TOTAL_RAM_BYTES = 11_500_000_000L
+
+        /** Optional high-accuracy Qwen3.5-4B selection on >= 12 GB RAM devices when installed. */
+        fun shouldPrefer4BTier(totalRamBytes: Long, has4BModel: Boolean, has4BMmproj: Boolean): Boolean =
+            totalRamBytes >= MIN_4B_TOTAL_RAM_BYTES && has4BModel && has4BMmproj
 
         const val MODEL_FILE_NAME = "qwen35_2b_q4_0.gguf"
         const val MODEL_BYTES = 1_214_873_856L

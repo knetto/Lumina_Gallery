@@ -430,6 +430,22 @@ internal object PersonalLibraryCalibrator {
         )
     }
 
+    /** Maximum bounded personal role Platt logit shift learned from user rescue/demote corrections. */
+    internal const val MAX_ROLE_LOGIT_OFFSET = 0.55f
+
+    /**
+     * Computes a bounded `±0.55` logit personal role offset from explicit user role corrections
+     * (`rescuedCount` = user manually added/kept bystanders, `demotedCount` = user removed/hid
+     * detected faces). Requires `>= 5` total corrections to activate so 1-off tweaks never skew.
+     */
+    internal fun computePersonalRoleLogitOffset(rescuedCount: Int, demotedCount: Int): Float {
+        val total = rescuedCount + demotedCount
+        if (total < 5) return 0f
+        val smoothedRate = (rescuedCount + 2.0f) / (total + 4.0f)
+        val rawLogit = kotlin.math.ln(smoothedRate / (1f - smoothedRate)).toFloat() * 0.45f
+        return rawLogit.coerceIn(-MAX_ROLE_LOGIT_OFFSET, MAX_ROLE_LOGIT_OFFSET)
+    }
+
     private fun unitCopy(vec: FloatArray, invNorm: Float): FloatArray =
         FloatArray(vec.size) { i -> vec[i] * invNorm }
 

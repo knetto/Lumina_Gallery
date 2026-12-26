@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.util.Log
+import com.qualcomm.qti.QnnDelegate
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -202,13 +203,16 @@ internal object BodyPoseOrientationScorer {
 internal class BodyPoseOrientationEngine(private val context: Context) {
 
     @Volatile private var interpreter: Interpreter? = null
+    private var qnnDelegate: QnnDelegate? = null
     @Volatile private var initAttempted: Boolean = false
+    val isUsingQnnNpu: Boolean get() = qnnDelegate != null
     private var workBitmap: Bitmap? = null
     private var workCanvas: Canvas? = null
     private val workPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val srcRect = Rect()
     private val dstRect = RectF()
     private val pixels = IntArray(SIZE * SIZE)
+    private val inputBytes = ByteArray(SIZE * SIZE * 3)
     private val inputBuffer: ByteBuffer =
         ByteBuffer.allocateDirect(SIZE * SIZE * 3).order(ByteOrder.nativeOrder())
     private val outputTensor = Array(1) { Array(1) { Array(BodyPoseOrientationScorer.NUM_KEYPOINTS) { FloatArray(3) } } }
@@ -235,10 +239,27 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
         initAttempted = true
         return try {
             val modelBuf = loadModelBuffer() ?: return null
-            val opts = Interpreter.Options()
-                .setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
-                .setUseXNNPACK(true)
-            Interpreter(modelBuf, opts).also { interpreter = it }
+            val verified = QnnLiteRtSupport.createInterpreterWithQnnFallback(
+                context = context,
+                modelBuffer = modelBuf,
+                modelKey = MODEL_ASSET_NAME,
+                modelSizeBytes = modelBuf.capacity().toLong(),
+                quantizedInt8 = true,
+                cpuFallbackThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                probeOutputVector = { interp ->
+                    val probeIn = ByteBuffer.allocateDirect(SIZE * SIZE * 3).order(ByteOrder.nativeOrder())
+                    val probeArr = ByteArray(SIZE * SIZE * 3) { i -> ((i * 37) and 0xFF).toByte() }
+                    probeIn.put(probeArr)
+                    probeIn.rewind()
+                    val probeOut = Array(1) { Array(1) { Array(BodyPoseOrientationScorer.NUM_KEYPOINTS) { FloatArray(3) } } }
+                    interp.run(probeIn, probeOut)
+                    FloatArray(BodyPoseOrientationScorer.NUM_KEYPOINTS * 3) { k ->
+                        probeOut[0][0][k / 3][k % 3]
+                    }.takeIf { it.all(Float::isFinite) }
+                }
+            )
+            qnnDelegate = verified.qnnDelegate
+            verified.interpreter.also { interpreter = it }
         } catch (oom: OutOfMemoryError) {
             Log.w(TAG, "MoveNet Lightning OOM — skipping torso pose cue", oom)
             null
@@ -274,12 +295,14 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
             dstRect.set(dl * SIZE / side, dt * SIZE / side, (dl + cw) * SIZE / side, (dt + ch) * SIZE / side)
             canvas.drawBitmap(mirrorUpperBodyCrop, srcRect, dstRect, workPaint)
             bmp.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
-            inputBuffer.rewind()
+            var bIdx = 0
             for (px in pixels) {
-                inputBuffer.put(((px ushr 16) and 0xFF).toByte())
-                inputBuffer.put(((px ushr 8) and 0xFF).toByte())
-                inputBuffer.put((px and 0xFF).toByte())
+                inputBytes[bIdx++] = ((px ushr 16) and 0xFF).toByte()
+                inputBytes[bIdx++] = ((px ushr 8) and 0xFF).toByte()
+                inputBytes[bIdx++] = (px and 0xFF).toByte()
             }
+            inputBuffer.rewind()
+            inputBuffer.put(inputBytes)
             inputBuffer.rewind()
             interp.run(inputBuffer, outputTensor)
             val kps = outputTensor[0][0]
@@ -338,12 +361,14 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
             canvas.drawBitmap(source, srcRect, dstRect, workPaint)
 
             bmp.getPixels(pixels, 0, SIZE, 0, 0, SIZE, SIZE)
-            inputBuffer.clear()
+            var bIdx = 0
             for (px in pixels) {
-                inputBuffer.put(((px ushr 16) and 0xFF).toByte())
-                inputBuffer.put(((px ushr 8) and 0xFF).toByte())
-                inputBuffer.put((px and 0xFF).toByte())
+                inputBytes[bIdx++] = ((px ushr 16) and 0xFF).toByte()
+                inputBytes[bIdx++] = ((px ushr 8) and 0xFF).toByte()
+                inputBytes[bIdx++] = (px and 0xFF).toByte()
             }
+            inputBuffer.clear()
+            inputBuffer.put(inputBytes)
             inputBuffer.rewind()
             interp.run(inputBuffer, outputTensor)
 
@@ -378,7 +403,9 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
     @Synchronized
     fun close() {
         runCatching { interpreter?.close() }
+        runCatching { qnnDelegate?.close() }
         interpreter = null
+        qnnDelegate = null
         initAttempted = false
         workBitmap?.recycle()
         workBitmap = null

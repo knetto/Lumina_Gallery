@@ -1703,7 +1703,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             it.classId == COCO_CLASS_TV ||
                 it.classId == COCO_CLASS_LAPTOP ||
                 it.classId == COCO_CLASS_CELL_PHONE ||
-                it.classId == COCO_CLASS_BOOK
+                it.classId == COCO_CLASS_BOOK ||
+                it.classId == COCO_CLASS_CUP
         }
         if (surfaces.isEmpty()) return@synchronized emptySet()
         val found = mutableSetOf<PersonMemoryEngine.FaceBox>()
@@ -2506,9 +2507,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             classId == YOLOE_CLASS_PLUSH_TOY || classId == YOLOE_CLASS_STATUE
 
         /**
-         * Detects bimodal horizontal two-lobe masks where two cuddling cats or dogs merged into
-         * one wide COCO instance mask (`width >= height * 1.35`, `area >= 0.08`, valley `< 0.35`
-         * of the shorter lobe's peak vertical foreground density).
+         * Detects bimodal horizontal OR vertical two-lobe masks where two cuddling cats or dogs
+         * merged into one COCO instance mask (valley `< 0.35` of the shorter lobe's peak density).
          */
         internal fun detectMergedTwoLobePetSplit(
             mask: FloatArray,
@@ -2517,53 +2517,135 @@ class SemanticSegmentationEngine(private val context: Context) {
             box: PersonMemoryEngine.FaceBox
         ): Pair<PersonMemoryEngine.FaceBox, PersonMemoryEngine.FaceBox>? {
             if (maskW < 12 || maskH < 8 || mask.size < maskW * maskH || !box.isValidBox) return null
-            if (box.area < 0.08f || box.width < box.height * 1.35f) return null
-            val colDensity = FloatArray(maskW)
-            for (x in 0 until maskW) {
-                var fg = 0f
+            if (box.area < 0.08f) return null
+            // Try horizontal split first when wide (`w >= h * 1.35`)
+            if (box.width >= box.height * 1.35f) {
+                val colDensity = FloatArray(maskW)
+                for (x in 0 until maskW) {
+                    var fg = 0f
+                    for (y in 0 until maskH) if (mask[y * maskW + x] >= 0.48f) fg += 1f
+                    colDensity[x] = fg / maskH.toFloat()
+                }
+                val start = (maskW * 0.25f).toInt().coerceAtLeast(2)
+                val end = (maskW * 0.75f).toInt().coerceAtMost(maskW - 3)
+                if (end > start) {
+                    var valleyX = -1
+                    var valleyVal = Float.MAX_VALUE
+                    for (x in start..end) {
+                        val smooth = (colDensity[x - 1] + colDensity[x] + colDensity[x + 1]) / 3f
+                        if (smooth < valleyVal) {
+                            valleyVal = smooth
+                            valleyX = x
+                        }
+                    }
+                    if (valleyX >= 0) {
+                        var leftPeak = 0f
+                        for (x in 0 until valleyX) if (colDensity[x] > leftPeak) leftPeak = colDensity[x]
+                        var rightPeak = 0f
+                        for (x in (valleyX + 1) until maskW) if (colDensity[x] > rightPeak) rightPeak = colDensity[x]
+                        val minPeak = min(leftPeak, rightPeak)
+                        if (minPeak >= 0.35f && valleyVal <= minPeak * 0.35f) {
+                            val splitNormX = box.left + (valleyX.toFloat() / maskW.toFloat()) * box.width
+                            val padX = box.width * 0.03f
+                            val leftBox = PersonMemoryEngine.FaceBox(
+                                left = box.left,
+                                top = box.top,
+                                right = (splitNormX + padX).coerceAtMost(box.right),
+                                bottom = box.bottom
+                            )
+                            val rightBox = PersonMemoryEngine.FaceBox(
+                                left = (splitNormX - padX).coerceAtLeast(box.left),
+                                top = box.top,
+                                right = box.right,
+                                bottom = box.bottom
+                            )
+                            if (leftBox.isValidBox && rightBox.isValidBox && leftBox.width >= 0.08f && rightBox.width >= 0.08f) {
+                                return leftBox to rightBox
+                            }
+                        }
+                    }
+                }
+            }
+            // Try vertical split when tall (`h >= w * 1.35`, e.g., stacked/bunk-bed cuddling pets)
+            if (box.height >= box.width * 1.35f && maskH >= 12) {
+                val rowDensity = FloatArray(maskH)
                 for (y in 0 until maskH) {
-                    if (mask[y * maskW + x] >= 0.48f) fg += 1f
+                    var fg = 0f
+                    val rowOff = y * maskW
+                    for (x in 0 until maskW) if (mask[rowOff + x] >= 0.48f) fg += 1f
+                    rowDensity[y] = fg / maskW.toFloat()
                 }
-                colDensity[x] = fg / maskH.toFloat()
-            }
-            val start = (maskW * 0.25f).toInt().coerceAtLeast(2)
-            val end = (maskW * 0.75f).toInt().coerceAtMost(maskW - 3)
-            if (end <= start) return null
-            var valleyX = -1
-            var valleyVal = Float.MAX_VALUE
-            for (x in start..end) {
-                val smooth = (colDensity[x - 1] + colDensity[x] + colDensity[x + 1]) / 3f
-                if (smooth < valleyVal) {
-                    valleyVal = smooth
-                    valleyX = x
+                val start = (maskH * 0.25f).toInt().coerceAtLeast(2)
+                val end = (maskH * 0.75f).toInt().coerceAtMost(maskH - 3)
+                if (end > start) {
+                    var valleyY = -1
+                    var valleyVal = Float.MAX_VALUE
+                    for (y in start..end) {
+                        val smooth = (rowDensity[y - 1] + rowDensity[y] + rowDensity[y + 1]) / 3f
+                        if (smooth < valleyVal) {
+                            valleyVal = smooth
+                            valleyY = y
+                        }
+                    }
+                    if (valleyY >= 0) {
+                        var topPeak = 0f
+                        for (y in 0 until valleyY) if (rowDensity[y] > topPeak) topPeak = rowDensity[y]
+                        var botPeak = 0f
+                        for (y in (valleyY + 1) until maskH) if (rowDensity[y] > botPeak) botPeak = rowDensity[y]
+                        val minPeak = min(topPeak, botPeak)
+                        if (minPeak >= 0.35f && valleyVal <= minPeak * 0.35f) {
+                            val splitNormY = box.top + (valleyY.toFloat() / maskH.toFloat()) * box.height
+                            val padY = box.height * 0.03f
+                            val topBox = PersonMemoryEngine.FaceBox(
+                                left = box.left,
+                                top = box.top,
+                                right = box.right,
+                                bottom = (splitNormY + padY).coerceAtMost(box.bottom)
+                            )
+                            val botBox = PersonMemoryEngine.FaceBox(
+                                left = box.left,
+                                top = (splitNormY - padY).coerceAtLeast(box.top),
+                                right = box.right,
+                                bottom = box.bottom
+                            )
+                            if (topBox.isValidBox && botBox.isValidBox && topBox.height >= 0.08f && botBox.height >= 0.08f) {
+                                return topBox to botBox
+                            }
+                        }
+                    }
                 }
             }
-            if (valleyX < 0) return null
-            var leftPeak = 0f
-            for (x in 0 until valleyX) if (colDensity[x] > leftPeak) leftPeak = colDensity[x]
-            var rightPeak = 0f
-            for (x in (valleyX + 1) until maskW) if (colDensity[x] > rightPeak) rightPeak = colDensity[x]
-            val minPeak = min(leftPeak, rightPeak)
-            if (minPeak < 0.35f || valleyVal > minPeak * 0.35f) return null
-            val splitNormX = box.left + (valleyX.toFloat() / maskW.toFloat()) * box.width
-            val padX = box.width * 0.03f
-            val leftBox = PersonMemoryEngine.FaceBox(
-                left = box.left,
-                top = box.top,
-                right = (splitNormX + padX).coerceAtMost(box.right),
-                bottom = box.bottom
-            )
-            val rightBox = PersonMemoryEngine.FaceBox(
-                left = (splitNormX - padX).coerceAtLeast(box.left),
-                top = box.top,
-                right = box.right,
-                bottom = box.bottom
-            )
-            return if (leftBox.isValidBox && rightBox.isValidBox && leftBox.width >= 0.08f && rightBox.width >= 0.08f) {
-                leftBox to rightBox
-            } else {
-                null
+            return null
+        }
+
+        /** Slices a normalized sub-region out of a parent YOLO instance mask so split pets keep clean masks. */
+        internal fun sliceSubMaskForBox(
+            parentMask: FloatArray,
+            maskW: Int,
+            maskH: Int,
+            parentBox: PersonMemoryEngine.FaceBox,
+            childBox: PersonMemoryEngine.FaceBox
+        ): FloatArray? {
+            if (maskW <= 0 || maskH <= 0 || parentMask.size < maskW * maskH) return null
+            val pw = parentBox.width.coerceAtLeast(1e-4f)
+            val ph = parentBox.height.coerceAtLeast(1e-4f)
+            val x0 = (((childBox.left - parentBox.left) / pw) * maskW).toInt().coerceIn(0, maskW - 1)
+            val x1 = (((childBox.right - parentBox.left) / pw) * maskW).toInt().coerceIn(x0 + 1, maskW)
+            val y0 = (((childBox.top - parentBox.top) / ph) * maskH).toInt().coerceIn(0, maskH - 1)
+            val y1 = (((childBox.bottom - parentBox.top) / ph) * maskH).toInt().coerceIn(y0 + 1, maskH)
+            val cw = (x1 - x0).coerceAtLeast(1)
+            val ch = (y1 - y0).coerceAtLeast(1)
+            val out = FloatArray(maskW * maskH)
+            for (y in 0 until maskH) {
+                val sy = (y0 + (y * ch) / maskH).coerceIn(0, maskH - 1)
+                val sOff = sy * maskW
+                val dOff = y * maskW
+                for (x in 0 until maskW) {
+                    val sx = (x0 + (x * cw) / maskW).coerceIn(0, maskW - 1)
+                    out[dOff + x] = parentMask[sOff + sx]
+                }
             }
+            return out
         }
 
         internal val COCO_ANIMAL_CLASSES = intArrayOf(

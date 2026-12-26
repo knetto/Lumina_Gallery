@@ -726,7 +726,7 @@ class PhoneAuditFixesVerificationTest {
         )
         val fSpeck = fRecurring.copy(
             faceIndex = 2, somNumber = 3, faceId = "face_speck", bgFaceId = null,
-            beforePrimary = false, left = 0.8f, top = 0.2f, right = 0.83f, bottom = 0.24f, relW = 0.03f
+            beforePrimary = false, left = 0.8f, top = 0.2f, right = 0.812f, bottom = 0.215f, relW = 0.012f
         )
         val payload = QwenRoleReasonerCore.VlmPhotoReviewPayload(
             itemId = "item_1", totalFaces = 3, scenePersonCount = 3,

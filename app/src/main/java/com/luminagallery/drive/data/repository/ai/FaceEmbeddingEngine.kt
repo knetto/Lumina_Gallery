@@ -68,9 +68,9 @@ class FaceEmbeddingEngine(private val context: Context) {
     val isUsingQnnNpu: Boolean
         get() = OnnxRuntimeSupport.isQnnHtpActiveFor(loadedModelName ?: activeModelAssetName)
 
-    /** True when WebGPU Vulkan EP + dynamic batching are active so multi-face group chunks run in 1 dispatch. */
+    /** True when dynamic batching is available so multi-face group chunks run in 1 dispatch on WebGPU or CPU. */
     val isMultiFaceBatchPreferred: Boolean
-        get() = isUsingWebGpu && supportsDynamicBatch && !isUsingQnnNpu
+        get() = supportsDynamicBatch && !isUsingQnnNpu
 
     val isFlagshipR50Active: Boolean
         get() {
