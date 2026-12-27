@@ -1548,20 +1548,21 @@ class FaceEmbeddingEngine(private val context: Context) {
 
             // Fill missing horizontal border pixels via canonical bilateral mirror (u -> outSize - 1 - u)
             // with 3-pixel linear feather ramp across the validity seam.
+            val origValid = valid.copyOf()
             for (v in 0 until outSize) {
                 val rowOff = v * outSize
                 for (u in 0 until outSize) {
-                    if (valid[rowOff + u]) continue
+                    if (origValid[rowOff + u]) continue
                     val mu = (outSize - 1) - u
-                    if (valid[rowOff + mu]) {
+                    if (origValid[rowOff + mu]) {
                         val mp = out[rowOff + mu]
                         var nearestDist = 999
                         var nearestPx = mp
                         for (d in 1..3) {
-                            if (u - d >= 0 && valid[rowOff + u - d]) {
+                            if (u - d >= 0 && origValid[rowOff + u - d]) {
                                 nearestDist = d; nearestPx = out[rowOff + u - d]; break
                             }
-                            if (u + d < outSize && valid[rowOff + u + d]) {
+                            if (u + d < outSize && origValid[rowOff + u + d]) {
                                 nearestDist = d; nearestPx = out[rowOff + u + d]; break
                             }
                         }

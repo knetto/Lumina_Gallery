@@ -7,6 +7,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -203,17 +204,35 @@ internal class LvFaceVerifier(
         }
         val avatar = BitmapFactory.decodeFile(path) ?: return null
         val vector = try {
-            val halfHits = detector.detect(
-                avatar,
-                minScore = .60f,
-                contentSize = ScrfdFaceDetector.HALF_INPUT_SIZE,
-                inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
-            ) ?: return null
-            val detected = if (halfHits.isNotEmpty()) halfHits else (detector.detect(avatar, minScore = .60f) ?: return null)
-            val hit = selectCenteredDominantAvatarFace(detected, avatar.width.toFloat(), avatar.height.toFloat())
-                ?: return null
-            if (hit.landmarkCompletenessCount < 4 || hit.width < avatar.width * .25f) return null
-            embed(avatar, hit) ?: return null
+            fun detectAndEmbed(bmp: Bitmap, minScore: Float, contentSize: Int): FloatArray? {
+                val detected = detector.detect(
+                    bmp,
+                    minScore = minScore,
+                    contentSize = contentSize,
+                    inputSize = ScrfdFaceDetector.HALF_INPUT_SIZE
+                ) ?: return null
+                val hit = selectCenteredDominantAvatarFace(detected, bmp.width.toFloat(), bmp.height.toFloat())
+                    ?: return null
+                if (hit.landmarkCompletenessCount < 4 || hit.width < bmp.width * .25f) return null
+                return embed(bmp, hit)
+            }
+            var found = detectAndEmbed(avatar, minScore = .50f, contentSize = 192)
+                ?: detectAndEmbed(avatar, minScore = .45f, contentSize = 144)
+            if (found == null) {
+                for (angle in floatArrayOf(90f, 270f, 180f)) {
+                    val m = Matrix().apply { postRotate(angle) }
+                    val rotated = runCatching {
+                        Bitmap.createBitmap(avatar, 0, 0, avatar.width, avatar.height, m, true)
+                    }.getOrNull() ?: continue
+                    try {
+                        found = detectAndEmbed(rotated, minScore = .50f, contentSize = 192)
+                    } finally {
+                        if (rotated !== avatar) rotated.recycle()
+                    }
+                    if (found != null) break
+                }
+            }
+            found ?: return null
         } finally {
             avatar.recycle()
         }
@@ -239,7 +258,8 @@ internal class LvFaceVerifier(
             // Resolve references FIRST (usually instant disk-cache hits) so we skip the expensive
             // 304 MB ViT live query pass if no reference crop is usable!
             val refVecs = ArrayList<FloatArray>(3)
-            for (path in paths.distinct().take(3)) {
+            for (path in paths.distinct()) {
+                if (refVecs.size >= 3) break
                 embedCachedCropFile(path)?.let(refVecs::add)
             }
             if (refVecs.isEmpty()) return null
@@ -267,9 +287,17 @@ internal class LvFaceVerifier(
         if (failed || pathsA.isEmpty() || pathsB.isEmpty()) return null
         return try {
             if (!canRunWithinMemoryBudget()) return null
-            val vecsA = pathsA.distinct().take(3).mapNotNull { embedCachedCropFile(it) }
+            val vecsA = ArrayList<FloatArray>(3)
+            for (path in pathsA.distinct()) {
+                if (vecsA.size >= 3) break
+                embedCachedCropFile(path)?.let(vecsA::add)
+            }
             if (vecsA.isEmpty()) return null
-            val vecsB = pathsB.distinct().take(3).mapNotNull { embedCachedCropFile(it) }
+            val vecsB = ArrayList<FloatArray>(3)
+            for (path in pathsB.distinct()) {
+                if (vecsB.size >= 3) break
+                embedCachedCropFile(path)?.let(vecsB::add)
+            }
             if (vecsB.isEmpty()) return null
             var best = -1f
             for (va in vecsA) {
@@ -397,7 +425,14 @@ internal class LvFaceVerifier(
             }
             val winner = centered.singleOrNull() ?: return null
             val clearlyDominant = detected.all { other ->
-                other === winner || winner.width >= other.width * 1.60f
+                if (other === winner) true
+                else {
+                    val otherCx = ((other.left + other.right) * 0.5f) / avatarWidth
+                    val otherCy = ((other.top + other.bottom) * 0.5f) / avatarHeight
+                    val isPeripheralSliver = otherCx < 0.22f || otherCx > 0.78f || otherCy < 0.22f || otherCy > 0.78f
+                    val minRatio = if (isPeripheralSliver) 1.10f else 1.60f
+                    winner.width >= other.width * minRatio
+                }
             }
             return winner.takeIf { clearlyDominant }
         }

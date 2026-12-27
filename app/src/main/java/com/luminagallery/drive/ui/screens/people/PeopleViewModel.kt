@@ -797,10 +797,17 @@ class PeopleViewModel(
                     faces = allFaces
                 )
                 val petIds = nonHidden.filter { it.isPet }.map { it.personId }
-                val petHeadCentroids = if (petIds.isNotEmpty()) {
-                    smartRecognitionManager.loadPetHeadCentroidsByPersonId(petIds)
+                val petHeadBanks = if (petIds.isNotEmpty()) {
+                    smartRecognitionManager.loadPetHeadBanksByPersonId(petIds)
                 } else {
                     emptyMap()
+                }
+                val verifiedCollageIds = smartRecognitionManager.loadVerifiedCollageItemIds()
+                val cleanPhotoIdsByPerson = HashMap<String, HashSet<String>>(nonHidden.size)
+                for (lf in allFaces) {
+                    val pid = lf.personId ?: continue
+                    if (lf.itemId in verifiedCollageIds || SmartRecognitionManager.isBodyOnlyFaceId(lf.faceId)) continue
+                    cleanPhotoIdsByPerson.getOrPut(pid) { HashSet() }.add(lf.itemId)
                 }
                 val candidates = nonHidden.mapNotNull { s ->
                     val entity = entityById[s.personId] ?: return@mapNotNull null
@@ -816,12 +823,15 @@ class PeopleViewModel(
                     } else {
                         emptyList()
                     }
+                    val cleanPhotoIds = cleanPhotoIdsByPerson[s.personId]?.takeIf { it.isNotEmpty() }
+                        ?: if (verifiedCollageIds.isEmpty()) s.photoIds else s.photoIds.filterNotTo(HashSet()) { it in verifiedCollageIds }
+                    val petBank = petHeadBanks[s.personId]
                     FaceClusteringEngine.ClusterCandidate(
                         personId = s.personId,
                         centroid = centroid,
                         sampleCount = s.photoCount,
                         isNamed = s.isNamed,
-                        photoIds = s.photoIds,
+                        photoIds = cleanPhotoIds,
                         memoryId = entity.memoryId,
                         entityKind = entity.entityKind,
                         ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
@@ -830,39 +840,56 @@ class PeopleViewModel(
                         prototypes = protos,
                         negativePrototypes = negatives,
                         companionAdultCounts = companionsByPerson[s.personId].orEmpty(),
-                        petHeadCentroid = petHeadCentroids[s.personId],
+                        petHeadCentroid = petBank?.first,
+                        petHeadPrototypes = petBank?.second.orEmpty(),
                         embeddingModelVersion = entity.embeddingModelVersion
                     )
                 }
                 val preferredOrder = mergeQueueStateRef.get().orderKeys
-                val suggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(
-                    clusters = candidates,
-                    rejectedPairs = effectiveBlockedPairs,
-                    maxSuggestions = 24,
-                    preferredPairKeys = preferredOrder
-                ).mapNotNull { m ->
+                val pairFilter: (FaceClusteringEngine.ClusterCandidate, FaceClusteringEngine.ClusterCandidate, Float, FaceClusteringEngine.MergeSuggestionReason) -> Boolean =
+                    filter@{ cA, cB, sim, reason ->
+                        val rawTarget = summaryById[cA.personId] ?: return@filter false
+                        val rawSource = summaryById[cB.personId] ?: return@filter false
+                        val pairKey = FaceClusteringEngine.canonicalPairKey(rawTarget.personId, rawSource.personId)
+                        if (pairKey in qwenSuppressedPairs) return@filter false
+                        if (!rawTarget.isPet && !rawSource.isPet &&
+                            !rawTarget.isNamed && !rawSource.isNamed &&
+                            rawTarget.photoCount <= 1 && rawSource.photoCount <= 1 &&
+                            rawTarget.ageBand == rawSource.ageBand &&
+                            reason != FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
+                        ) {
+                            return@filter false
+                        }
+                        val targetDim = entityById[rawTarget.personId]?.centroidBlob?.size?.div(4) ?: 512
+                        val pairModelVersion = minOf(
+                            entityById[rawTarget.personId]?.embeddingModelVersion ?: 0,
+                            entityById[rawSource.personId]?.embeddingModelVersion ?: 0
+                        )
+                        shouldSurfaceMergeSuggestion(rawTarget, rawSource, sim, targetDim, reason, pairModelVersion)
+                    }
+                val humanCandidates = candidates.filter { it.entityKind == PersonClusterEntity.KIND_HUMAN }
+                val petCandidates = candidates.filter { it.entityKind != PersonClusterEntity.KIND_HUMAN }
+                val humanSuggestions = if (humanCandidates.size >= 2) {
+                    FaceClusteringEngine.findInteractiveMergeSuggestions(
+                        clusters = humanCandidates,
+                        rejectedPairs = effectiveBlockedPairs,
+                        maxSuggestions = 24,
+                        preferredPairKeys = preferredOrder,
+                        pairFilter = pairFilter
+                    )
+                } else emptyList()
+                val petSuggestions = if (petCandidates.size >= 2) {
+                    FaceClusteringEngine.findInteractiveMergeSuggestions(
+                        clusters = petCandidates,
+                        rejectedPairs = effectiveBlockedPairs,
+                        maxSuggestions = 16,
+                        preferredPairKeys = preferredOrder,
+                        pairFilter = pairFilter
+                    )
+                } else emptyList()
+                val suggestions = (humanSuggestions + petSuggestions).mapNotNull { m ->
                     val rawTarget = summaryById[m.targetPersonId] ?: return@mapNotNull null
                     val rawSource = summaryById[m.sourcePersonId] ?: return@mapNotNull null
-                    val pairKey = FaceClusteringEngine.canonicalPairKey(rawTarget.personId, rawSource.personId)
-                    if (pairKey in qwenSuppressedPairs) return@mapNotNull null
-                    // Skip low-value unnamed 1-photo <-> 1-photo same-age human singleton noise:
-                    // those are handled automatically by graph consolidation & Qwen instead of nagging the user.
-                    if (!rawTarget.isPet && !rawSource.isPet &&
-                        !rawTarget.isNamed && !rawSource.isNamed &&
-                        rawTarget.photoCount <= 1 && rawSource.photoCount <= 1 &&
-                        rawTarget.ageBand == rawSource.ageBand &&
-                        m.reason != FaceClusteringEngine.MergeSuggestionReason.AGE_PROGRESSION_BRIDGE
-                    ) {
-                        return@mapNotNull null
-                    }
-                    val targetDim = entityById[rawTarget.personId]?.centroidBlob?.size?.div(4) ?: 512
-                    val pairModelVersion = minOf(
-                        entityById[rawTarget.personId]?.embeddingModelVersion ?: 0,
-                        entityById[rawSource.personId]?.embeddingModelVersion ?: 0
-                    )
-                    if (!shouldSurfaceMergeSuggestion(rawTarget, rawSource, m.similarity, targetDim, m.reason, pairModelVersion)) {
-                        return@mapNotNull null
-                    }
                     val (target, source) = orderMergeSuggestionPair(rawTarget, rawSource)
                     val memA = entityById[target.personId]?.memoryId?.takeIf { it.isNotBlank() }
                     val memB = entityById[source.personId]?.memoryId?.takeIf { it.isNotBlank() }
@@ -2480,6 +2507,8 @@ class PersonDetailViewModel(
     private val hadWarmUncertainFacesCache: Boolean =
         smartRecognitionManager.getCachedUncertainFacesForPerson(personId) != null
     private val folderDeckEpochFlow = MutableStateFlow(0)
+    private val latestLiveFolderSuggestionsRef =
+        java.util.concurrent.atomic.AtomicReference<List<PersonMergeSuggestionUi>>(emptyList())
     private val folderDeckStateFlow = MutableStateFlow(
         if (initialInstantSnapshot.folderMergeSuggestions.isNotEmpty()) {
             FrozenReviewDeckState(activeItems = initialInstantSnapshot.folderMergeSuggestions)
@@ -2574,11 +2603,18 @@ class PersonDetailViewModel(
 
         // Memoize decoded ClusterCandidates ONCE per emission for folderMergeRaw.
         val entityById = rawPersons.associateBy { it.personId }
-        val petHeadCentroids = if (current?.isPet == true) {
+        val petHeadBanks = if (current?.isPet == true) {
             val petIds = (listOf(current) + nonHiddenOthers.filter { it.isPet }).map { it.personId }
-            runCatching { smartRecognitionManager.loadPetHeadCentroidsByPersonId(petIds) }.getOrDefault(emptyMap())
+            runCatching { smartRecognitionManager.loadPetHeadBanksByPersonId(petIds) }.getOrDefault(emptyMap())
         } else {
             emptyMap()
+        }
+        val verifiedCollageIds = smartRecognitionManager.loadVerifiedCollageItemIds()
+        val cleanPhotoIdsByPerson = HashMap<String, HashSet<String>>(allPersons.size)
+        for (lf in allFaces) {
+            val pid = lf.personId ?: continue
+            if (lf.itemId in verifiedCollageIds || SmartRecognitionManager.isBodyOnlyFaceId(lf.faceId)) continue
+            cleanPhotoIdsByPerson.getOrPut(pid) { HashSet() }.add(lf.itemId)
         }
         val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
             persons = rawPersons,
@@ -2596,12 +2632,15 @@ class PersonDetailViewModel(
                 val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
                     FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
                 } else emptyList()
+                val cleanPhotoIds = cleanPhotoIdsByPerson[summary.personId]?.takeIf { it.isNotEmpty() }
+                    ?: if (verifiedCollageIds.isEmpty()) summary.photoIds else summary.photoIds.filterNotTo(HashSet()) { it in verifiedCollageIds }
+                val petBank = petHeadBanks[summary.personId]
                 FaceClusteringEngine.ClusterCandidate(
                     personId = summary.personId,
                     centroid = centroid,
                     sampleCount = summary.photoCount,
                     isNamed = summary.isNamed,
-                    photoIds = summary.photoIds,
+                    photoIds = cleanPhotoIds,
                     memoryId = entity.memoryId,
                     entityKind = entity.entityKind,
                     ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
@@ -2610,7 +2649,8 @@ class PersonDetailViewModel(
                     prototypes = protos,
                     negativePrototypes = negatives,
                     companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
-                    petHeadCentroid = petHeadCentroids[summary.personId],
+                    petHeadCentroid = petBank?.first,
+                    petHeadPrototypes = petBank?.second.orEmpty(),
                     embeddingModelVersion = entity.embeddingModelVersion
                 )
             }
@@ -2631,20 +2671,23 @@ class PersonDetailViewModel(
                     rejectedPairs = rejectedPairs,
                     maxSuggestions = 12,
                     preferredPairKeys = prefKeys,
-                    focusPersonId = current.personId
+                    focusPersonId = current.personId,
+                    pairFilter = filter@{ cA, cB, sim, reason ->
+                        if (cA.personId != current.personId && cB.personId != current.personId) return@filter false
+                        val otherId = if (cA.personId == current.personId) cB.personId else cA.personId
+                        val otherSummary = summaryMap[otherId] ?: return@filter false
+                        val pairModelVersion = minOf(
+                            entityById[current.personId]?.embeddingModelVersion ?: 0,
+                            entityById[otherSummary.personId]?.embeddingModelVersion ?: 0
+                        )
+                        PeopleViewModel.shouldSurfaceMergeSuggestion(current, otherSummary, sim, dim, reason, pairModelVersion)
+                    }
                 ).mapNotNull { m ->
                     if (m.targetPersonId != current.personId && m.sourcePersonId != current.personId) {
                         return@mapNotNull null
                     }
                     val otherId = if (m.targetPersonId == current.personId) m.sourcePersonId else m.targetPersonId
                     val otherSummary = summaryMap[otherId] ?: return@mapNotNull null
-                    val pairModelVersion = minOf(
-                        entityById[current.personId]?.embeddingModelVersion ?: 0,
-                        entityById[otherSummary.personId]?.embeddingModelVersion ?: 0
-                    )
-                    if (!PeopleViewModel.shouldSurfaceMergeSuggestion(current, otherSummary, m.similarity, dim, m.reason, pairModelVersion)) {
-                        return@mapNotNull null
-                    }
                     val memA = entityById[current.personId]?.memoryId?.takeIf { it.isNotBlank() }
                     val memB = entityById[otherSummary.personId]?.memoryId?.takeIf { it.isNotBlank() }
                     val memKey = if (memA != null && memB != null && memA != memB) {
@@ -2753,20 +2796,70 @@ class PersonDetailViewModel(
                     allVisiblePersonsFlow,
                     smartRecognitionManager.allPersonsFlow,
                     smartRecognitionManager.allActiveLightFacesFlow,
-                    smartRecognitionManager.rejectedMergePairsFlow,
-                    smartRecognitionManager.qwenSuppressedMergePairsFlow
-                ) { allPersons, rawPersons, allFaces, rejected, qwenSuppressed ->
+                    smartRecognitionManager.rejectedMergePairsFlow
+                ) { allPersons, rawPersons, allFaces, rejected ->
                     val current = allPersons.firstOrNull { it.personId == personId } ?: return@combine emptyList()
                     val sameKindOthers = allPersons.filter {
                         it.personId != personId && !it.isHidden && it.isPet == current.isPet
                     }
                     if (sameKindOthers.isEmpty()) return@combine emptyList()
+                    val verifiedCollageIds = smartRecognitionManager.loadVerifiedCollageItemIds()
+                    val cleanPhotoIdsByPerson = HashMap<String, HashSet<String>>(allPersons.size)
+                    for (lf in allFaces) {
+                        val pid = lf.personId ?: continue
+                        if (lf.itemId in verifiedCollageIds || SmartRecognitionManager.isBodyOnlyFaceId(lf.faceId)) continue
+                        cleanPhotoIdsByPerson.getOrPut(pid) { HashSet() }.add(lf.itemId)
+                    }
+                    val petHeadBanks = if (current.isPet) {
+                        val petIds = (listOf(current) + sameKindOthers).map { it.personId }
+                        runCatching { smartRecognitionManager.loadPetHeadBanksByPersonId(petIds) }.getOrDefault(emptyMap())
+                    } else {
+                        emptyMap()
+                    }
+                    val entityById = rawPersons.associateBy { it.personId }
+                    val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(
+                        persons = rawPersons,
+                        faces = allFaces
+                    )
                     buildRankedCombineCandidates(
                         current = current,
                         sameKindOthers = sameKindOthers,
                         rawPersons = rawPersons,
                         allFaces = allFaces,
-                        rejectedPairs = rejected + qwenSuppressed
+                        rejectedPairs = rejected,
+                        precomputedCompanionsByPerson = companionsByPerson,
+                        precomputedCandidateProvider = { summary ->
+                            val entity = entityById[summary.personId] ?: return@buildRankedCombineCandidates null
+                            val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
+                            if (centroid.isEmpty()) return@buildRankedCombineCandidates null
+                            val protos = if (entity.prototypesBlob.isNotEmpty()) {
+                                FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+                            } else emptyList()
+                            val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
+                                FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
+                            } else emptyList()
+                            val cleanPhotoIds = cleanPhotoIdsByPerson[summary.personId]?.takeIf { it.isNotEmpty() }
+                                ?: if (verifiedCollageIds.isEmpty()) summary.photoIds else summary.photoIds.filterNotTo(HashSet()) { it in verifiedCollageIds }
+                            val petBank = petHeadBanks[summary.personId]
+                            FaceClusteringEngine.ClusterCandidate(
+                                personId = summary.personId,
+                                centroid = centroid,
+                                sampleCount = summary.photoCount,
+                                isNamed = summary.isNamed,
+                                photoIds = cleanPhotoIds,
+                                memoryId = entity.memoryId,
+                                entityKind = entity.entityKind,
+                                ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
+                                minPhotoEpochMs = entity.minPhotoEpochMs,
+                                maxPhotoEpochMs = entity.maxPhotoEpochMs,
+                                prototypes = protos,
+                                negativePrototypes = negatives,
+                                companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
+                                petHeadCentroid = petBank?.first,
+                                petHeadPrototypes = petBank?.second.orEmpty(),
+                                embeddingModelVersion = entity.embeddingModelVersion
+                            )
+                        }
                     )
                 }.flowOn(Dispatchers.Default)
             }
@@ -3283,19 +3376,36 @@ class PersonDetailViewModel(
             ) { live, _, handled, rejected, inFlight ->
                 Triple(live, handled + rejected, inFlight)
             }.collectLatest { (live, blockedKeys, inFlight) ->
+                fun keyOf(item: PersonMergeSuggestionUi): String =
+                    FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
+                fun isInvalid(item: PersonMergeSuggestionUi): Boolean {
+                    val pk = keyOf(item)
+                    return pk in blockedKeys ||
+                        (item.memoryPairKey != null && item.memoryPairKey in blockedKeys) ||
+                        item.target.personId in inFlight ||
+                        item.source.personId in inFlight
+                }
+                val validLive = live.filter { item ->
+                    (item.target.personId == personId || item.source.personId == personId) && !isInvalid(item)
+                }
+                latestLiveFolderSuggestionsRef.set(validLive)
                 folderDeckStateFlow.update { state ->
-                    PeopleReviewDeckEngine.onLiveCandidatesUpdated(
+                    val updated = PeopleReviewDeckEngine.onLiveCandidatesUpdated(
                         state = state,
                         liveCandidates = live,
-                        keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
-                        isInvalidated = { item ->
-                            val pk = FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
-                            pk in blockedKeys ||
-                                (item.memoryPairKey != null && item.memoryPairKey in blockedKeys) ||
-                                item.target.personId in inFlight ||
-                                item.source.personId in inFlight
-                        }
+                        keyOf = ::keyOf,
+                        isInvalidated = ::isInvalid
                     )
+                    if (updated.activeItems.isNotEmpty()) {
+                        val existingKeys = updated.activeItems.mapTo(HashSet()) { keyOf(it) }
+                        val extras = validLive.filter { keyOf(it) !in existingKeys }
+                        if (extras.isEmpty()) updated
+                        else updated.copy(activeItems = updated.activeItems + extras, batchCompleted = false)
+                    } else if (updated.batchCompleted && validLive.isNotEmpty()) {
+                        updated.copy(activeItems = validLive, batchCompleted = false)
+                    } else {
+                        updated
+                    }
                 }
             }
         }
@@ -4083,7 +4193,7 @@ class PersonDetailViewModel(
             isFavorite = suggestion.target.isFavorite || suggestion.source.isFavorite
         )
         val nextFolderDeck = folderDeckStateFlow.updateAndGet { state ->
-            PeopleReviewDeckEngine.onTapAdvance(
+            val advanced = PeopleReviewDeckEngine.onTapAdvance(
                 state = state,
                 actedKey = pairKey,
                 keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
@@ -4103,6 +4213,31 @@ class PersonDetailViewModel(
                     }
                 }
             )
+            if (advanced.activeItems.isEmpty()) {
+                val blocked = smartRecognitionManager.handledMergePairKeysFlow.value +
+                    smartRecognitionManager.rejectedMergePairsFlow.value
+                val inFlight = smartRecognitionManager.inFlightMergePersonIdsFlow.value
+                val remainingLive = latestLiveFolderSuggestionsRef.get().mapNotNull { item ->
+                    val pk = FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
+                    if (pk == pairKey ||
+                        pk in blocked ||
+                        (suggestion.memoryPairKey != null && item.memoryPairKey == suggestion.memoryPairKey) ||
+                        (item.memoryPairKey != null && item.memoryPairKey in blocked) ||
+                        item.source.personId == targetId ||
+                        item.source.personId == sourceId ||
+                        item.source.personId in inFlight ||
+                        item.target.personId in inFlight ||
+                        item.source.photoIds.any { it in combinedPhotoIds }
+                    ) null else item.copy(target = updatedTarget)
+                }
+                if (remainingLive.isNotEmpty()) {
+                    advanced.copy(activeItems = remainingLive, batchCompleted = false)
+                } else {
+                    advanced
+                }
+            } else {
+                advanced
+            }
         }
         if (nextFolderDeck.activeItems.isEmpty() && nextFolderDeck.batchCompleted) {
             flushDetailDeferredSweeps()
@@ -4130,7 +4265,7 @@ class PersonDetailViewModel(
             extraPairKeys = listOfNotNull(suggestion.memoryPairKey)
         )
         val nextFolderDeck = folderDeckStateFlow.updateAndGet { state ->
-            PeopleReviewDeckEngine.onTapAdvance(
+            val advanced = PeopleReviewDeckEngine.onTapAdvance(
                 state = state,
                 actedKey = pairKey,
                 keyOf = { FaceClusteringEngine.canonicalPairKey(it.target.personId, it.source.personId) },
@@ -4141,6 +4276,27 @@ class PersonDetailViewModel(
                     }
                 }
             )
+            if (advanced.activeItems.isEmpty()) {
+                val blocked = smartRecognitionManager.handledMergePairKeysFlow.value +
+                    smartRecognitionManager.rejectedMergePairsFlow.value
+                val inFlight = smartRecognitionManager.inFlightMergePersonIdsFlow.value
+                val remainingLive = latestLiveFolderSuggestionsRef.get().filterNot { item ->
+                    val pk = FaceClusteringEngine.canonicalPairKey(item.target.personId, item.source.personId)
+                    pk == pairKey ||
+                        pk in blocked ||
+                        (suggestion.memoryPairKey != null && item.memoryPairKey == suggestion.memoryPairKey) ||
+                        (item.memoryPairKey != null && item.memoryPairKey in blocked) ||
+                        item.source.personId in inFlight ||
+                        item.target.personId in inFlight
+                }
+                if (remainingLive.isNotEmpty()) {
+                    advanced.copy(activeItems = remainingLive, batchCompleted = false)
+                } else {
+                    advanced
+                }
+            } else {
+                advanced
+            }
         }
         if (nextFolderDeck.activeItems.isEmpty() && nextFolderDeck.batchCompleted) {
             flushDetailDeferredSweeps()

@@ -138,17 +138,21 @@ internal object SparseKnnClusterIndex {
                 quantizeUnitInt8(c.centroid, invNorms[i])
             } else null
         }
-        // Optional single quantized secondary prototype per multi-photo cluster for pose/age recall
-        val qAltProto = Array<ByteArray?>(n) { i ->
+        // Quantize up to 3 diverse prototypes/exemplars per cluster for pose/age/angle recall
+        val qAltProtos = Array<List<ByteArray>>(n) { i ->
             val c = nodes[i]
-            val alt = c.exemplarEmbeddings.firstOrNull { ex ->
-                ex.size == majorityDim &&
-                    FaceClusteringEngine.cosineSimilarity(ex, c.centroid) < 0.85f
+            val selected = ArrayList<ByteArray>(3)
+            val candidates = ArrayList<FloatArray>(c.prototypes.size + c.exemplarEmbeddings.size)
+            for (p in c.prototypes) if (p.embedding.size == majorityDim) candidates.add(p.embedding)
+            for (ex in c.exemplarEmbeddings) if (ex.size == majorityDim) candidates.add(ex)
+            for (vec in candidates) {
+                if (selected.size >= 3) break
+                if (FaceClusteringEngine.cosineSimilarity(vec, c.centroid) < 0.85f) {
+                    val vi = FaceClusteringEngine.computeInvNorm(vec)
+                    if (vi > 0f) selected.add(quantizeUnitInt8(vec, vi))
+                }
             }
-            if (alt != null) {
-                val ai = FaceClusteringEngine.computeInvNorm(alt)
-                if (ai > 0f) quantizeUnitInt8(alt, ai) else null
-            } else null
+            selected
         }
         val validIndices = IntArrayList(n)
         for (i in 0 until n) if (qCentroids[i] != null) validIndices.add(i)
@@ -161,7 +165,7 @@ internal object SparseKnnClusterIndex {
         val neighbors = Array(n) { i ->
             val qi = qCentroids[i] ?: return@Array NeighborList(IntArray(0), FloatArray(0), 0)
             val ci = nodes[i]
-            val qAltI = qAltProto[i]
+            val qAltsI = qAltProtos[i]
 
             // Step 1: exact INT8 shortlist scan (fast 128-byte SIMD-friendly integer dot)
             var sFilled = 0
@@ -174,13 +178,13 @@ internal object SparseKnnClusterIndex {
                     if (j == i) continue
                     val qj = qCentroids[j] ?: continue
                     var sc = dotInt8(qi, qj)
-                    val qAltJ = qAltProto[j]
-                    if (qAltJ != null) {
-                        val s2 = dotInt8(qi, qAltJ)
+                    val qAltsJ = qAltProtos[j]
+                    for (aj in qAltsJ) {
+                        val s2 = dotInt8(qi, aj)
                         if (s2 > sc) sc = s2
                     }
-                    if (qAltI != null) {
-                        val s3 = dotInt8(qAltI, qj)
+                    for (ai in qAltsI) {
+                        val s3 = dotInt8(ai, qj)
                         if (s3 > sc) sc = s3
                     }
                     if (sFilled < shortCap) {
@@ -211,7 +215,7 @@ internal object SparseKnnClusterIndex {
                 }
             }
 
-            // Step 2: exact float cosine re-ranking to top-K
+            // Step 2: exact float cosine re-ranking to top-K (preserving strong pose/lighting sub-prototypes)
             val topIdx = IntArray(min(kCap, sFilled))
             val topSim = FloatArray(min(kCap, sFilled)) { -2f }
             var filled = 0
@@ -220,9 +224,23 @@ internal object SparseKnnClusterIndex {
             for (sPos in 0 until sFilled) {
                 val j = shortIdx[sPos]
                 val cj = nodes[j]
-                val s = FaceClusteringEngine.fastCosineSimilarity(
+                var s = FaceClusteringEngine.fastCosineSimilarity(
                     ci.centroid, invNorms[i], cj.centroid, invNorms[j]
                 )
+                if (ci.prototypes.isNotEmpty() || cj.prototypes.isNotEmpty()) {
+                    for (p in ci.prototypes) {
+                        if (p.embedding.size == cj.centroid.size) {
+                            val ps = FaceClusteringEngine.fastCosineSimilarity(p.embedding, p.invNorm, cj.centroid, invNorms[j])
+                            if (ps > s) s = ps
+                        }
+                    }
+                    for (p in cj.prototypes) {
+                        if (p.embedding.size == ci.centroid.size) {
+                            val ps = FaceClusteringEngine.fastCosineSimilarity(ci.centroid, invNorms[i], p.embedding, p.invNorm)
+                            if (ps > s) s = ps
+                        }
+                    }
+                }
                 if (filled < topIdx.size) {
                     topIdx[filled] = j
                     topSim[filled] = s
@@ -340,11 +358,28 @@ internal object SparseKnnClusterIndex {
             return inter.toFloat() / union.toFloat()
         }
 
+        val outingIndex = if (n >= 3) FaceClusteringEngine.OutingClusterIndex(rawKindClusters) else null
+        fun hasHardConflict(a: FaceClusteringEngine.ClusterCandidate, b: FaceClusteringEngine.ClusterCandidate): Boolean {
+            if (a.isNamed && b.isNamed) return true
+            if (FaceClusteringEngine.isRejectedPair(a, b, rejectedPairs)) return true
+            if (b.personId in a.cannotLinkPersonIds || a.personId in b.cannotLinkPersonIds) return true
+            if (a.excludedPhotoIds.isNotEmpty() && b.photoIds.any { it in a.excludedPhotoIds }) return true
+            if (b.excludedPhotoIds.isNotEmpty() && a.photoIds.any { it in b.excludedPhotoIds }) return true
+            val sharesNonVideoPhoto = if (a.photoIds.isNotEmpty() && b.photoIds.isNotEmpty()) {
+                val ignoreA = a.multiFrameVideoItemIds
+                val ignoreB = b.multiFrameVideoItemIds
+                val (smaller, larger) = if (a.photoIds.size <= b.photoIds.size) a.photoIds to b.photoIds else b.photoIds to a.photoIds
+                smaller.any { it !in ignoreA && it !in ignoreB && it in larger }
+            } else false
+            return sharesNonVideoPhoto
+        }
         fun hasAmbiguousRival(node: Int, partner: Int, edgeSim: Float): Boolean {
             val cNode = rawKindClusters[node]
             val cPartner = rawKindClusters[partner]
             val isYouthEdge = isHuman && (cNode.ageBand.isYouth || cPartner.ageBand.isYouth)
             val margin = if (isYouthEdge) 0.06f else 0.045f
+            val crossFloor = FaceClusteringEngine.graphPairThresholds(cNode, cPartner, isHuman, entityKind).third
+            val hardFloor = if (isHuman && !cNode.ageBand.isYouth && !cPartner.ageBand.isYouth) 0.36f else crossFloor
             val nb = index.neighbors[node]
             for (k in 0 until min(10, nb.count)) {
                 val r = nb.indices[k]
@@ -354,6 +389,9 @@ internal object SparseKnnClusterIndex {
                 if (!nodeEligibleWithRival) continue
                 val partnerIncompatible = !FaceClusteringEngine.isAutoConsolidationPairEligible(cPartner, cr, rejectedPairs, effYouthIds)
                 if (!partnerIncompatible) continue
+                val temporalOnlySeparation = !hasHardConflict(cPartner, cr) &&
+                    nb.sims[k] >= min(edgeSim - 0.12f, hardFloor)
+                if (temporalOnlySeparation) continue
                 if (nb.sims[k] >= edgeSim - margin) return true
             }
             return false
@@ -370,26 +408,22 @@ internal object SparseKnnClusterIndex {
                 val ci = rawKindClusters[lo]
                 val cj = rawKindClusters[hi]
                 if (!FaceClusteringEngine.isAutoConsolidationPairEligible(ci, cj, rejectedPairs, effYouthIds)) continue
-                val (_, sim) = FaceClusteringEngine.combinedAutoConsolidationSim(ci, cj, isHuman, dogCache = dogCache)
+                val (centroidSim, sim) = FaceClusteringEngine.combinedAutoConsolidationSim(ci, cj, isHuman, dogCache = dogCache)
                 if (sim < 0f) continue
                 val (edgeTh, exFloor, _) = FaceClusteringEngine.graphPairThresholds(ci, cj, isHuman, entityKind)
                 val jaccard = reciprocalJaccard(lo, hi)
-                val outingBoost = if (isHuman && ci.recentMoments.isNotEmpty() && cj.recentMoments.isNotEmpty()) {
+                val outingBoost = if (ci.recentMoments.isNotEmpty() && cj.recentMoments.isNotEmpty()) {
                     FaceClusteringEngine.computeClusterPairOutingContextBoost(
-                        a = ci, b = cj, isHuman = true, rawSim = sim, allClusters = rawKindClusters
-                    ).coerceIn(0f, 0.030f)
+                        a = ci, b = cj, isHuman = isHuman, rawSim = sim,
+                        allClusters = rawKindClusters, outingIndex = outingIndex
+                    )
                 } else 0f
-                val centroidSim = FaceClusteringEngine.fastCosineSimilarity(
-                    ci.centroid, ci.centroidInvNorm, cj.centroid, cj.centroidInvNorm
-                )
-                // Gentle bounded bonus for strong mutual k-reciprocal neighborhoods & same-outing context
                 val ctxDiscount = (if (jaccard >= 0.35f) 0.015f else 0f) + outingBoost
-                val effEdgeTh = (if (centroidSim < edgeTh) edgeTh + 0.015f else edgeTh) - ctxDiscount.coerceAtMost(0.030f)
+                val effEdgeTh = (if (sim > centroidSim + 0.001f && centroidSim < edgeTh) edgeTh + 0.015f else edgeTh) - ctxDiscount
                 if (sim < effEdgeTh) continue
                 if (hasAmbiguousRival(lo, hi, sim) || hasAmbiguousRival(hi, lo, sim)) continue
-                if (!isHuman && !PetRecognitionEngine.passesCoatAndMarkingCompatibility(
-                        PetRecognitionEngine.PetSpecies.fromEntityKind(entityKind),
-                        ci.centroid, cj.centroid, sim
+                if (!isHuman && !FaceClusteringEngine.isPetClusterCoatCompatible(
+                        ci, cj, sim, entityKind, PetRecognitionEngine.computePetAppearanceComponents(ci.centroid, cj.centroid)
                     )
                 ) continue
                 if (FaceClusteringEngine.isGraphNegativeVetoed(ci, cj, sim, isHuman)) continue
@@ -403,10 +437,36 @@ internal object SparseKnnClusterIndex {
                     !isHuman -> 0.52f
                     else -> 0.62f
                 }
-                if (!FaceClusteringEngine.verifyExemplarConsistency(
-                        ci.exemplarEmbeddings, cj.exemplarEmbeddings, exFloor, minCohesion = minCoh
-                    )
-                ) continue
+                val effExFloor = (exFloor - ctxDiscount).coerceAtLeast(if (isHuman && FaceClusteringEngine.isArcFace512(ci.centroid.size)) 0.34f else 0.30f)
+                var okEx = FaceClusteringEngine.verifyExemplarConsistency(
+                    ci.exemplarEmbeddings, cj.exemplarEmbeddings, effExFloor, minCohesion = minCoh
+                )
+                if (!okEx) {
+                    val adultDelta = if (isHuman) FaceClusteringEngine.pairAdultCosineDelta(ci.centroid.size, ci.embeddingModelVersion, cj.embeddingModelVersion) else 0f
+                    okEx = ci.prototypes.any { p ->
+                        (p.sampleCount >= 2 || p.isUserConfirmed) &&
+                            p.ageBand != FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER &&
+                            p.embedding.size == cj.centroid.size &&
+                            FaceClusteringEngine.fastCosineSimilarity(p.embedding, p.invNorm, cj.centroid, cj.centroidInvNorm) + outingBoost >= (if (sim > centroidSim + 0.001f && centroidSim < edgeTh) edgeTh + 0.015f else edgeTh) &&
+                            FaceClusteringEngine.verifyExemplarConsistency(listOf(p.embedding), cj.exemplarEmbeddings, effExFloor, minCoh)
+                    } || cj.prototypes.any { p ->
+                        (p.sampleCount >= 2 || p.isUserConfirmed) &&
+                            p.ageBand != FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER &&
+                            p.embedding.size == ci.centroid.size &&
+                            FaceClusteringEngine.fastCosineSimilarity(p.embedding, p.invNorm, ci.centroid, ci.centroidInvNorm) + outingBoost >= (if (sim > centroidSim + 0.001f && centroidSim < edgeTh) edgeTh + 0.015f else edgeTh) &&
+                            FaceClusteringEngine.verifyExemplarConsistency(ci.exemplarEmbeddings, listOf(p.embedding), effExFloor, minCoh)
+                    } || (isHuman && centroidSim >= 0.34f + adultDelta && ci.prototypes.any { pA ->
+                        (pA.sampleCount >= 2 || pA.isUserConfirmed) &&
+                            pA.ageBand != FaceClusteringEngine.FaceAgeBand.INFANT_OR_TODDLER &&
+                            cj.prototypes.any { pB ->
+                                (pB.sampleCount >= 2 || pB.isUserConfirmed) &&
+                                    pB.ageBand == pA.ageBand &&
+                                    pA.embedding.size == pB.embedding.size &&
+                                    FaceClusteringEngine.fastCosineSimilarity(pA.embedding, pA.invNorm, pB.embedding, pB.invNorm) + outingBoost >= (if (sim > centroidSim + 0.001f && centroidSim < edgeTh) edgeTh + 0.015f else edgeTh)
+                            }
+                    })
+                }
+                if (!okEx) continue
                 val csls = sim - 0.20f * (hubVals[lo] + hubVals[hi]) + 0.05f * jaccard
                 edges.add(CandidateEdge(lo, hi, sim, csls))
             }
@@ -453,9 +513,8 @@ internal object SparseKnnClusterIndex {
                     val (_, crossSim) = FaceClusteringEngine.combinedAutoConsolidationSim(ca, cb, isHuman, dogCache = dogCache)
                     val crossFloor = FaceClusteringEngine.graphPairThresholds(ca, cb, isHuman, entityKind).third
                     if (crossSim < crossFloor ||
-                        (!isHuman && !PetRecognitionEngine.passesCoatAndMarkingCompatibility(
-                            PetRecognitionEngine.PetSpecies.fromEntityKind(entityKind),
-                            ca.centroid, cb.centroid, crossSim
+                        (!isHuman && !FaceClusteringEngine.isPetClusterCoatCompatible(
+                            ca, cb, crossSim, entityKind, PetRecognitionEngine.computePetAppearanceComponents(ca.centroid, cb.centroid)
                         )) ||
                         FaceClusteringEngine.isGraphNegativeVetoed(ca, cb, crossSim, isHuman)
                     ) {

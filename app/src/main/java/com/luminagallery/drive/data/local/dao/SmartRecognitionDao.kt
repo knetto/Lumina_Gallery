@@ -30,7 +30,8 @@ data class ClusterFaceRow(
     val ageBand: String,
     val embeddingSize: Int,
     val isNoDrift: Boolean = false,
-    val torsoBlob: ByteArray = ByteArray(0)
+    val torsoBlob: ByteArray = ByteArray(0),
+    val isUserConfirmed: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -43,6 +44,7 @@ data class ClusterFaceRow(
             ageBand == other.ageBand &&
             embeddingSize == other.embeddingSize &&
             isNoDrift == other.isNoDrift &&
+            isUserConfirmed == other.isUserConfirmed &&
             torsoBlob.contentEquals(other.torsoBlob)
     }
 
@@ -55,6 +57,7 @@ data class ClusterFaceRow(
         result = 31 * result + ageBand.hashCode()
         result = 31 * result + embeddingSize
         result = 31 * result + isNoDrift.hashCode()
+        result = 31 * result + isUserConfirmed.hashCode()
         result = 31 * result + torsoBlob.contentHashCode()
         return result
     }
@@ -353,13 +356,13 @@ interface SmartRecognitionDao {
     suspend fun getFacesForPersons(personIds: List<String>): List<DetectedFaceEntity>
 
     @Query("""
-        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob, isUserConfirmed
         FROM detected_faces WHERE personId IN (:personIds) AND isExcludedByUser = 0
     """)
     suspend fun getClusterFaceRows(personIds: List<String>): List<ClusterFaceRow>
 
     @Query("""
-        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob, isUserConfirmed
         FROM detected_faces
         WHERE personId IS NOT NULL AND isExcludedByUser = 0 AND isNoDrift = 0 AND photoEpochMs > 0 AND length(torsoBlob) >= 32
         ORDER BY photoEpochMs DESC LIMIT :limit
@@ -367,7 +370,7 @@ interface SmartRecognitionDao {
     suspend fun getRecentTorsoMomentsByPhotoEpoch(limit: Int = 256): List<ClusterFaceRow>
 
     @Query("""
-        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob
+        SELECT faceId, itemId, personId, qualityScore, photoEpochMs, ageBand, length(embeddingBlob) AS embeddingSize, isNoDrift, torsoBlob, isUserConfirmed
         FROM detected_faces
         WHERE personId IS NOT NULL AND isExcludedByUser = 0 AND isNoDrift = 0 AND photoEpochMs > 0 AND length(torsoBlob) >= 32
         ORDER BY detectedAtEpochMs DESC LIMIT :limit

@@ -47,13 +47,20 @@ internal object FaceSecondOpinion {
         val winnerAdultDelta = if (!winner.ageBand.isYouth) {
             engine.adultCosineDeltaForModelVersion(512, winner.embeddingModelVersion)
         } else 0f
-        val floor = when {
+        val qualityPenalty = if (face.qualityScore < 0.35f) engine.SMALL_FACE_MATCH_PENALTY else 0f
+        val baseRawFloor = when {
             face.isSideProfileOnly -> engine.ARCFACE_CLUSTER_MATCH_THRESHOLD
             isDegradedOrBg -> engine.ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM
             else -> engine.ARCFACE_CLUSTER_MATCH_THRESHOLD
         } + winnerAdultDelta
-        val minBand = if (isDegradedOrBg) floor - 0.055f else floor - engine.MAX_CALIBRATION_RELAXATION
-        if (best < minBand || best >= floor ||
+        val upperFloor = when {
+            face.isSideProfileOnly -> maxOf(engine.ARCFACE_SIDE_PROFILE_MIN_EFF_SIM, engine.ARCFACE_CLUSTER_MATCH_THRESHOLD + qualityPenalty)
+            isDegradedOrBg -> maxOf(engine.ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM, engine.ARCFACE_CLUSTER_MATCH_THRESHOLD + qualityPenalty)
+            else -> engine.ARCFACE_CLUSTER_MATCH_THRESHOLD + qualityPenalty
+        } + winnerAdultDelta
+        val baseBand = if (isDegradedOrBg) 0.055f else engine.MAX_CALIBRATION_RELAXATION
+        val minBand = baseRawFloor - baseBand
+        if (best < minBand || best >= upperFloor ||
             best - runnerUp < (if (isDegradedOrBg) .10f else .09f) || id in unavailable || id in face.forbiddenPersonIds ||
             winner.ageBand.isYouth || winner.prototypes.any { it.ageBand.isYouth } ||
             winner.sampleCount < 2 || !(winner.isNamed || winner.isFavorite) ||
@@ -65,7 +72,8 @@ internal object FaceSecondOpinion {
         val original = calibrate(winner)
         if (original.thresholdDelta > 0f || original.extraAmbiguityMargin > 0f) return null
         // Run all the usual negative-prototype, ambiguity and calibration checks before inference.
-        val relaxDelta = if (isDegradedOrBg) -0.055f else -engine.MAX_CALIBRATION_RELAXATION
+        val relaxBand = baseBand + qualityPenalty
+        val relaxDelta = -relaxBand
         val match = engine.findBestMatchingCluster(
             embedding = face.embedding, candidates = candidates,
             forbiddenPersonIds = face.forbiddenPersonIds + unavailable,
@@ -75,8 +83,8 @@ internal object FaceSecondOpinion {
                 if (candidate.personId == id) original.copy(thresholdDelta = relaxDelta)
                 else calibrate(candidate)
             },
-            maxCalibrationRelaxationOverride = if (isDegradedOrBg) 0.055f else engine.MAX_CALIBRATION_RELAXATION,
-            minAdultAllowedOverride = if (isDegradedOrBg) minBand else null
+            maxCalibrationRelaxationOverride = relaxBand,
+            minAdultAllowedOverride = minBand
         ) ?: return null
         if (match.personId != id || match.rawVisualSimilarity < minBand) return null
         val second = verify(id) ?: return null
