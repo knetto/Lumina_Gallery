@@ -260,6 +260,11 @@ object SmartObjectVocabulary {
             score >= 0.50f && label.trim().lowercase(Locale.US) in EXPLICIT_POSTER_OR_PRINT_MEDIA_SCENE_LABELS
         }
 
+    internal fun maxExplicitPosterOrPrintSceneLabelScore(labels: List<Pair<String, Float>>): Float =
+        labels.asSequence()
+            .filter { (label, _) -> label.trim().lowercase(Locale.US) in EXPLICIT_POSTER_OR_PRINT_MEDIA_SCENE_LABELS }
+            .maxOfOrNull { (_, score) -> score } ?: 0f
+
     internal fun hasLocalizedToyEvidence(labels: List<Pair<String, Float>>): Boolean {
         val toy = labels.filter { matchesAnyKeyword(it.first.lowercase(Locale.US), FIGURINE_OR_TOY_SCENE_KEYWORDS) }
             .maxOfOrNull { it.second } ?: return false

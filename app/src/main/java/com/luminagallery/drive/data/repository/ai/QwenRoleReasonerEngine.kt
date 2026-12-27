@@ -139,8 +139,23 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         runCatching { activeProcess?.destroyForcibly() }
     }
 
+    data class EvaluatedPhotoProbs(
+        val probs: Map<Int, Float>,
+        val realLogprobKeys: Set<Int>
+    )
+
+    private fun vulkanBlockFlagFile(): File = File(
+        AiModelStorage.modelsDir(context),
+        "qwen_vulkan_disabled_${Build.FINGERPRINT.hashCode().toUInt().toString(16)}.flag"
+    )
+
+    private fun markVulkanDisabledForBuild(reason: String) {
+        vulkanGpuFailedForSession = true
+        runCatching { vulkanBlockFlagFile().writeText(reason) }
+    }
+
     fun isVulkanGpuAvailable(): Boolean {
-        if (vulkanGpuFailedForSession) return false
+        if (vulkanGpuFailedForSession || vulkanBlockFlagFile().isFile) return false
         val nativeDir = context.applicationInfo.nativeLibraryDir
         if (!File(nativeDir, VULKAN_BACKEND_LIB_NAME).isFile) return false
         return runCatching {
@@ -190,7 +205,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         ) {
             return true
         }
-        if (requestedSlots > 1 && tryVulkan && !stopRequested) {
+        if (requestedSlots > 1 && tryVulkan && !vulkanGpuFailedForSession && !stopRequested) {
             Log.w(TAG, "Vulkan 2-slot boot failed — retrying with 1 slot (-np 1)")
             parallel2SlotFailedForSession = true
             if (launchServerProcess(
@@ -254,6 +269,12 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                     return false
                 }
                 if (isServerHealthy(port)) {
+                    if (useVulkanGpu && !runStartupLogprobsSelfTest(port)) {
+                        Log.w(TAG, "Vulkan GPU failed logprobs self-test — disabling Vulkan for this build and falling back to CPU")
+                        markVulkanDisabledForBuild("failed startup logprobs self-test")
+                        stopSession()
+                        return false
+                    }
                     val backend = if (useVulkanGpu) "Vulkan GPU (-ngl 99, -np $slots)" else "CPU (-ngl 0)"
                     Log.i(TAG, "Qwen3.5-2B session ready on 127.0.0.1:$port (threads=$threads, backend=$backend)")
                     return true
@@ -285,6 +306,61 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         )
     }
 
+    /**
+     * One-shot text-only probe verifying `llama-server` returns real continuous `top_logprobs`
+     * (catching broken Adreno Vulkan builds where `top_logprobs` is null / `0.95f` fallback).
+     */
+    private fun runStartupLogprobsSelfTest(port: Int): Boolean {
+        val requestJson = buildJsonObject {
+            put("model", "local")
+            put("temperature", 0.0)
+            put("max_tokens", 12)
+            put("cache_prompt", false)
+            put("logprobs", true)
+            put("top_logprobs", 6)
+            put("grammar", QwenRoleReasonerCore.buildRoleGrammar(1))
+            put(
+                "messages",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("role", "system")
+                            put("content", QwenRoleReasonerCore.SYSTEM_PROMPT)
+                        }
+                    )
+                    add(
+                        buildJsonObject {
+                            put("role", "user")
+                            put("content", "Classify face #1 (a distant blurry tourist walking past a monument). Respond JSON only: {\"roles\":{\"1\":\"B\"}}")
+                        }
+                    )
+                }
+            )
+        }
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$port/v1/chat/completions")
+            .post(requestJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return runCatching {
+            loopbackClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use false
+                val rawBody = resp.body?.string().orEmpty()
+                if (rawBody.isBlank()) return@use false
+                val root = jsonParser.parseToJsonElement(rawBody).jsonObject
+                val firstChoice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return@use false
+                val msg = firstChoice["message"]?.jsonObject ?: return@use false
+                val content = (msg["content"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                val lpContent: JsonArray? = runCatching {
+                    firstChoice["logprobs"]?.jsonObject?.get("content")?.jsonArray
+                }.getOrNull()
+                val parsed = QwenRoleReasonerCore.parseJsonLogprobsDetailed(content, lpContent, expectedCount = 1)
+                val ok = QwenRoleReasonerCore.isSelfTestLogprobsHealthy(parsed, expectedKey = 1)
+                Log.i(TAG, "Qwen startup logprobs self-test: ok=$ok realKeys=${parsed.realLogprobKeys} probs=${parsed.probs}")
+                ok
+            }
+        }.getOrDefault(false)
+    }
+
     fun evaluatePhoto(
         sourceBitmap: Bitmap,
         payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
@@ -292,7 +368,23 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior> = emptyMap(),
         preRenderedJpegBytes: ByteArray? = null,
         allowTwoViewFlip: Boolean = true
-    ): Map<Int, Float>? {
+    ): Map<Int, Float>? = evaluatePhotoDetailed(
+        sourceBitmap = sourceBitmap,
+        payload = payload,
+        focused = focused,
+        galleryPriors = galleryPriors,
+        preRenderedJpegBytes = preRenderedJpegBytes,
+        allowTwoViewFlip = allowTwoViewFlip
+    )?.probs
+
+    fun evaluatePhotoDetailed(
+        sourceBitmap: Bitmap,
+        payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
+        focused: Boolean = false,
+        galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior> = emptyMap(),
+        preRenderedJpegBytes: ByteArray? = null,
+        allowTwoViewFlip: Boolean = true
+    ): EvaluatedPhotoProbs? {
         if (payload.faces.isEmpty() || (preRenderedJpegBytes == null && sourceBitmap.isRecycled)) return null
         val port = activePort
         val proc = activeProcess
@@ -307,30 +399,32 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val jpegBytes = preRenderedJpegBytes
             ?: renderSetOfMarkJpeg(sourceBitmap, payload.faces, posterCue = payload.posterCue, zoomedFaces = zoomedFaces)
             ?: return null
-        val firstPass = executeSingleSomCall(
+        val firstPass = executeSingleSomCallDetailed(
             activePortNow = activePortNow,
             jpegBytes = jpegBytes,
             payload = payload.copy(hasZoomedCropStrip = hasStrip),
             focused = focused,
             galleryPriors = galleryPriors
         ) ?: return null
+        val firstResult = EvaluatedPhotoProbs(firstPass.probs, firstPass.realLogprobKeys)
 
         // Selective 2-view horizontal-flip ensembling ONLY on uncertain / SRS-conflicting cases
         if (!allowTwoViewFlip || stopRequested || sourceBitmap.isRecycled || sourceBitmap.width < 64) {
-            return firstPass
+            return firstResult
         }
         val needsFlip = payload.faces.any { f ->
-            val p1 = firstPass[f.somNumber] ?: return@any false
+            if (f.somNumber !in firstPass.realLogprobKeys) return@any false
+            val p1 = firstPass.probs[f.somNumber] ?: return@any false
             val srsP = galleryPriors[f.faceIndex]?.setTransformerProb ?: f.setTransformerProb
             QwenRoleReasonerCore.needsSecondViewEnsemble(p1, srsP)
         }
-        if (!needsFlip) return firstPass
+        if (!needsFlip) return firstResult
 
         val firstUsedDense = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
         val flippedBitmap = runCatching {
             val m = android.graphics.Matrix().apply { postScale(-1f, 1f, sourceBitmap.width * 0.5f, sourceBitmap.height * 0.5f) }
             Bitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, m, true)
-        }.getOrNull() ?: return firstPass
+        }.getOrNull() ?: return firstResult
         return try {
             val flippedFaces = QwenRoleReasonerCore.mirrorFacesHorizontally(payload.faces)
             val flippedZoomed = QwenRoleReasonerCore.selectZoomedCropFaces(flippedFaces, posterCue = payload.posterCue)
@@ -339,44 +433,57 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 faces = flippedFaces,
                 posterCue = payload.posterCue,
                 zoomedFaces = flippedZoomed
-            ) ?: return firstPass
+            ) ?: return firstResult
             // Dual-polarity flip ensemble: run the OPPOSITE-polarity prompt on the mirrored view
             // (v1 Subject-biased + v4b Bystander-biased) and combine via DEV-fitted Platt logits!
-            val secondPass = executeSingleSomCall(
+            val secondPass = executeSingleSomCallDetailed(
                 activePortNow = activePortNow,
                 jpegBytes = flippedJpeg,
                 payload = payload.copy(faces = flippedFaces, hasZoomedCropStrip = flippedZoomed.isNotEmpty()),
                 focused = focused,
                 galleryPriors = galleryPriors,
                 forceDenseCrowdOverride = if (focused) null else !firstUsedDense
-            ) ?: return firstPass
-            val combined = HashMap<Int, Float>(firstPass.size)
-            for ((som, p1) in firstPass) {
-                val p2 = secondPass[som]
-                combined[som] = if (p2 != null) {
-                    if (focused) {
+            ) ?: return firstResult
+            val combined = HashMap<Int, Float>(firstPass.probs.size)
+            val combinedRealKeys = HashSet<Int>(firstPass.realLogprobKeys.size)
+            for ((som, p1) in firstPass.probs) {
+                val p1Real = som in firstPass.realLogprobKeys
+                val p2Real = som in secondPass.realLogprobKeys
+                val p2 = secondPass.probs[som]
+                // Never blend fallback 0.95/0.05 answers with each other into a fake 0.50 tie!
+                if (p1Real && p2Real && p2 != null) {
+                    combined[som] = if (focused) {
                         QwenRoleReasonerCore.combineTwoViewLogOdds(p1, p2)
                     } else {
                         val pV1 = if (firstUsedDense) p2 else p1
                         val pV4b = if (firstUsedDense) p1 else p2
                         QwenRoleReasonerCore.combineDualPolarityPlatt(pV1, pV4b)
                     }
-                } else p1
+                    combinedRealKeys.add(som)
+                } else if (p1Real) {
+                    combined[som] = p1
+                    combinedRealKeys.add(som)
+                } else if (p2Real && p2 != null) {
+                    combined[som] = p2
+                    combinedRealKeys.add(som)
+                } else {
+                    combined[som] = p1
+                }
             }
-            combined
+            EvaluatedPhotoProbs(combined, combinedRealKeys)
         } finally {
             if (flippedBitmap !== sourceBitmap && !flippedBitmap.isRecycled) flippedBitmap.recycle()
         }
     }
 
-    private fun executeSingleSomCall(
+    private fun executeSingleSomCallDetailed(
         activePortNow: Int,
         jpegBytes: ByteArray,
         payload: QwenRoleReasonerCore.VlmPhotoReviewPayload,
         focused: Boolean,
         galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior>,
         forceDenseCrowdOverride: Boolean? = null
-    ): Map<Int, Float>? {
+    ): QwenRoleReasonerCore.ParsedRoleProbs? {
         val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         val totalFaces = payload.faces.size
         val grammar = QwenRoleReasonerCore.buildRoleGrammar(totalFaces)
@@ -464,11 +571,17 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 val lpContent: JsonArray? = runCatching {
                     firstChoice["logprobs"]?.jsonObject?.get("content")?.jsonArray
                 }.getOrNull()
-                QwenRoleReasonerCore.parseJsonLogprobsResponse(
+                val parsed = QwenRoleReasonerCore.parseJsonLogprobsDetailed(
                     content = content,
                     logprobsContent = lpContent,
                     expectedCount = totalFaces
                 )
+                if (activeUsingVulkan && !parsed.hasAnyRealLogprobs && parsed.probs.isNotEmpty()) {
+                    Log.w(TAG, "Vulkan session returned fallback-only probabilities without real logprobs on ${payload.itemId} — disabling Vulkan for this build")
+                    markVulkanDisabledForBuild("missing real logprobs during inference")
+                    stopSession()
+                }
+                parsed
             }
         } catch (e: Exception) {
             Log.w(TAG, "VLM inference error on ${payload.itemId}: ${e.message}")
@@ -813,7 +926,9 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 val lpContent: JsonArray? = runCatching {
                     firstChoice["logprobs"]?.jsonObject?.get("content")?.jsonArray
                 }.getOrNull()
-                QwenRoleReasonerCore.parsePairJudgeLogprobsResponse(content, lpContent)
+                QwenRoleReasonerCore.parsePairJudgeLogprobsDetailed(content, lpContent)
+                    ?.takeIf { it.usedRealLogprobs }
+                    ?.prob
             }
         } catch (e: Exception) {
             Log.w(TAG, "Qwen pair judge failed: ${e.message}")
@@ -959,7 +1074,9 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 val lpContent: JsonArray? = runCatching {
                     firstChoice["logprobs"]?.jsonObject?.get("content")?.jsonArray
                 }.getOrNull()
-                QwenRoleReasonerCore.parsePosterJudgeLogprobsResponse(content, lpContent)
+                QwenRoleReasonerCore.parsePosterJudgeLogprobsDetailed(content, lpContent)
+                    ?.takeIf { it.usedRealLogprobs }
+                    ?.prob
             }
         } catch (e: Exception) {
             Log.w(TAG, "Qwen poster judge failed: ${e.message}")

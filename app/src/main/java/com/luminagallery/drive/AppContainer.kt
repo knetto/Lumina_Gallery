@@ -172,19 +172,21 @@ class AppContainer(context: Context) {
     // WorkManager's configuration reads LuminaApplication.container, so start after assignment.
     fun startRecognitionSettings() {
         val preferences = preferencesManager.preferencesFlow
-        aiModelPackManager.observeOptionalPack(true, preferences.map { it.qwenSceneReasoningEnabled })
+        aiModelPackManager.observeOptionalPack(
+            true,
+            kotlinx.coroutines.flow.flowOf(smartRecognitionManager.isQwenDeviceEligible())
+        )
         aiModelPackManager.observeOptionalPack(
             false,
             combine(
-                preferences.map { it.adaFaceEnabled == true },
+                preferences.map { it.adaFaceEnabled != false },
                 aiModelPackManager.state
             ) { enabled, _ -> enabled && !smartRecognitionManager.isAdaFace101Active() }
         )
         aiModelPackManager.observeLvFacePack(
-            combine(
-                preferences.map { it.lvFaceVerifierEnabled },
-                aiModelPackManager.state
-            ) { enabled, _ -> enabled && smartRecognitionManager.isAdaFace101Active() }
+            aiModelPackManager.state.map {
+                smartRecognitionManager.isAdaFace101Active() && smartRecognitionManager.isLvFaceDeviceEligible()
+            }
         )
 
         // Scrub any already-resolved Qwen queue rows on startup (~40 ms, zero VLM) so the queue

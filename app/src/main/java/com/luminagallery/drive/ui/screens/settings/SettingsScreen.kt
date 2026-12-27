@@ -605,71 +605,46 @@ fun SettingsScreen(
             }
 
             item(key = "recognition_options") {
-                val adaOn = prefs.adaFaceEnabled ?: (adaPack is AiModelPackState.Ready)
                 val hasAdaFace101 = uiState.aiDiagnostics.activeModelsSummary.contains("AdaFace IR101")
-                val hasFaceModel = hasAdaFace101 || uiState.aiDiagnostics.activeModelsSummary.contains("ArcFace R100")
+                val qwenPack = qwenModelPackState
+                val qwenCount = uiState.pendingVlmReviewCount
+                val aiAutoSubtitle = when {
+                    !uiState.isQwenDeviceEligible ->
+                        if (hasAdaFace101) "Best available on-device models active automatically"
+                        else "On-device face & pet recognition active automatically"
+                    uiState.isQwenReviewRunning ->
+                        uiState.qwenReviewStatus ?: "Refining ambiguous group photos…"
+                    qwenPack is AiModelPackState.Downloading ->
+                        "Downloading accuracy pack (${(qwenPack.progress * 100).toInt()}%) · Wi-Fi only"
+                    qwenPack is AiModelPackState.Error ->
+                        "Accuracy pack download paused · tap to retry"
+                    qwenPack is AiModelPackState.NeedsDownload ->
+                        "Waiting for Wi-Fi to finish accuracy setup"
+                    qwenCount > 0 && uiState.smartProgress.isPausedByUser ->
+                        "$qwenCount queued · scanning paused"
+                    qwenCount > 0 ->
+                        "$qwenCount queued · refines automatically while charging · tap to run now"
+                    else ->
+                        "Active automatically · refines ambiguous scenes while charging"
+                }
+                val canRunQwenNow = uiState.isQwenDeviceEligible &&
+                    qwenCount > 0 &&
+                    !uiState.isQwenReviewRunning &&
+                    qwenPack is AiModelPackState.Ready
                 OneUiSettingsSection(title = "People & groups") {
-                    OptionalRecognitionRow(
-                        title = "Group photos · Qwen",
-                        description = "Checks who belongs in People and who is a bystander.",
-                        unavailable = if (!uiState.isQwenDeviceEligible) "Requires a 64-bit ARM phone with at least 8 GB of RAM." else null,
-                        state = qwenModelPackState,
-                        checked = prefs.qwenSceneReasoningEnabled,
-                        onRetry = { viewModel.retryOptionalModel(true) },
-                        onChange = viewModel::setQwenSceneReasoningEnabled
+                    OneUiActionRow(
+                        title = "Automatic AI accuracy",
+                        subtitle = aiAutoSubtitle,
+                        subtitleAccent = uiState.isQwenReviewRunning || (qwenCount > 0 && qwenPack is AiModelPackState.Ready),
+                        enabled = canRunQwenNow || qwenPack is AiModelPackState.Error,
+                        dimWhenDisabled = false,
+                        onClick = {
+                            when {
+                                qwenPack is AiModelPackState.Error -> viewModel.retryOptionalModel(true)
+                                canRunQwenNow -> viewModel.runQwenReviewNow()
+                            }
+                        }
                     )
-                    if (prefs.qwenSceneReasoningEnabled && uiState.isQwenDeviceEligible) {
-                        val count = uiState.pendingVlmReviewCount
-                        val queue = when {
-                            uiState.isQwenReviewRunning -> uiState.qwenReviewStatus ?: "Reviewing photos…"
-                            count == 0 -> "No photos waiting"
-                            uiState.smartProgress.isPausedByUser -> "$count queued · scanning paused"
-                            qwenModelPackState !is AiModelPackState.Ready -> "$count queued · waiting for download"
-                            else -> "$count queued"
-                        }
-                        OneUiToggleRow(
-                            title = "Review only while charging",
-                            subtitle = queue + if (uiState.isQwenReviewRunning) "" else if (prefs.qwenChargingOnly)
-                                " · New photos wait for power" else " · Can run on battery",
-                            checked = prefs.qwenChargingOnly,
-                            onCheckedChange = viewModel::setQwenChargingOnly
-                        )
-                        if (count > 0 && !uiState.isQwenReviewRunning && qwenModelPackState is AiModelPackState.Ready) {
-                            OneUiDivider()
-                            OneUiActionRow(
-                                title = "Review Qwen queue now",
-                                subtitle = "Clears settled photos & refines $count queued in safe slices",
-                                onClick = viewModel::runQwenReviewNow
-                            )
-                        }
-                    }
-                    if (!hasAdaFace101) {
-                        OneUiDivider()
-                        OptionalRecognitionRow(
-                            title = "Double-check face matches · AdaFace",
-                            description = "Uses a second model to check uncertain matches and recheck split groups when enabled.",
-                            unavailable = when {
-                                !viewModel.isAdaFaceEligible -> "This device has too little memory for AdaFace."
-                                !hasFaceModel -> "Requires the face model in the recognition pack below."
-                                else -> null
-                            },
-                            state = adaPack,
-                            checked = adaOn,
-                            onRetry = { viewModel.retryOptionalModel(false) },
-                            onChange = viewModel::setAdaFaceEnabled
-                        )
-                    } else {
-                        OneUiDivider()
-                        OptionalRecognitionRow(
-                            title = "Double-check face matches · LVFace-S",
-                            description = "Uses a second ViT model on borderline merges to cut split people (zero scan slowdown).",
-                            unavailable = if (!viewModel.isLvFaceEligible) "This device has too little memory for LVFace-S." else null,
-                            state = lvFacePack,
-                            checked = prefs.lvFaceVerifierEnabled,
-                            onRetry = viewModel::retryLvFaceModel,
-                            onChange = viewModel::setLvFaceVerifierEnabled
-                        )
-                    }
                     OneUiDivider()
                     OneUiToggleRow(
                         title = "Hide unnamed babies and toddlers",
@@ -782,24 +757,12 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    if (!prefs.qwenSceneReasoningEnabled && qwenModelPackState is AiModelPackState.Ready) {
-                        OneUiDivider()
-                        OneUiActionRow("Remove Qwen download", "Free up space. Queued photos are kept.") {
-                            viewModel.removeOptionalModel(true)
-                        }
-                    }
                     if (adaPack is AiModelPackState.Ready &&
                         (prefs.adaFaceEnabled == false || uiState.aiDiagnostics.activeModelsSummary.contains("AdaFace IR101"))
                     ) {
                         OneUiDivider()
                         OneUiActionRow("Remove AdaFace download", "Free up space without changing People.") {
                             viewModel.removeOptionalModel(false)
-                        }
-                    }
-                    if (!prefs.lvFaceVerifierEnabled && lvFacePack is AiModelPackState.Ready) {
-                        OneUiDivider()
-                        OneUiActionRow("Remove LVFace-S download", "Free up space without changing People.") {
-                            viewModel.removeLvFaceModel()
                         }
                     }
                     uiState.qwenCorrectionSummary?.let { summary ->

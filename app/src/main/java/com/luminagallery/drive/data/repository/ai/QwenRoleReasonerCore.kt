@@ -485,18 +485,42 @@ object QwenRoleReasonerCore {
             "role ::= \"S\" | \"B\"\n"
     }
 
+    data class ParsedRoleProbs(
+        val probs: Map<Int, Float>,
+        val realLogprobKeys: Set<Int>
+    ) {
+        val hasAnyRealLogprobs: Boolean get() = realLogprobKeys.isNotEmpty()
+    }
+
+    data class ParsedScalarProb(
+        val prob: Float,
+        val usedRealLogprobs: Boolean
+    )
+
+    /**
+     * Startup Vulkan self-test check: returns `true` ONLY when `expectedKey` produced genuine
+     * continuous token-level `top_logprobs` in `(0.0001f..0.9999f)` rather than a hardcoded
+     * fallback (`0.95f` / `0.05f`) or NaN/saturated logits.
+     */
+    fun isSelfTestLogprobsHealthy(parsed: ParsedRoleProbs, expectedKey: Int = 1): Boolean {
+        if (expectedKey !in parsed.realLogprobKeys) return false
+        val p = parsed.probs[expectedKey] ?: return false
+        return p.isFinite() && p in 0.0001f..0.9999f
+    }
+
     /**
      * Extracts exact per-face `P(Subject)` probabilities in `[0f..1f]` from `v1_json` JSON output
-     * and `llama-server` `choices[0].logprobs.content`, with a tolerant JSON + regex fallback
-     * over [content] (`0.95f` for `"S"`, `0.05f` for `"B"`).
+     * and `llama-server` `choices[0].logprobs.content`, plus the exact set of keys backed by real
+     * continuous `S`/`B` logprobs (distinguishing real inference from `0.95f`/`0.05f` fallback).
      */
-    fun parseJsonLogprobsResponse(
+    fun parseJsonLogprobsDetailed(
         content: String,
         logprobsContent: JsonArray?,
         expectedCount: Int
-    ): Map<Int, Float> {
-        if (expectedCount <= 0) return emptyMap()
+    ): ParsedRoleProbs {
+        if (expectedCount <= 0) return ParsedRoleProbs(emptyMap(), emptySet())
         val probs = LinkedHashMap<Int, Float>(expectedCount)
+        val realKeys = HashSet<Int>(expectedCount)
 
         if (logprobsContent != null && logprobsContent.isNotEmpty()) {
             val running = StringBuilder()
@@ -525,9 +549,10 @@ object QwenRoleReasonerCore {
                                 }
                             }
                         }
-                        if (lpS != null && lpB != null) {
+                        if (lpS != null && lpB != null && lpS.isFinite() && lpB.isFinite()) {
                             val diff = (lpS - lpB).coerceIn(-30.0, 30.0)
                             probs[kid] = (1.0 / (1.0 + exp(-diff))).toFloat()
+                            realKeys.add(kid)
                         }
                     }
                 }
@@ -541,8 +566,19 @@ object QwenRoleReasonerCore {
                 probs[kid] = if (role == "S") 0.95f else 0.05f
             }
         }
-        return probs
+        return ParsedRoleProbs(probs, realKeys)
     }
+
+    /**
+     * Extracts exact per-face `P(Subject)` probabilities in `[0f..1f]` from `v1_json` JSON output
+     * and `llama-server` `choices[0].logprobs.content`, with a tolerant JSON + regex fallback
+     * over [content] (`0.95f` for `"S"`, `0.05f` for `"B"`).
+     */
+    fun parseJsonLogprobsResponse(
+        content: String,
+        logprobsContent: JsonArray?,
+        expectedCount: Int
+    ): Map<Int, Float> = parseJsonLogprobsDetailed(content, logprobsContent, expectedCount).probs
 
     internal fun parseRolesFromJsonOrRegex(rawText: String, expectedCount: Int): Map<Int, String> {
         if (expectedCount <= 0 || rawText.isBlank()) return emptyMap()
@@ -731,16 +767,29 @@ object QwenRoleReasonerCore {
         probability: Float,
         seededFromLibrary: Boolean = false,
         galleryPrior: FaceGalleryPrior? = null,
-        correctionStats: CorrectionStats? = null
+        correctionStats: CorrectionStats? = null,
+        hasRealLogprobs: Boolean = true,
+        hasDominantPetOrNonFace: Boolean = false,
+        isCrowdOrPosterScene: Boolean = false
     ): VlmRoleDecision {
+        if (!hasRealLogprobs) return VlmRoleDecision.KEEP
         if (face.gate != VlmFaceGate.UNCERTAIN.name || probability !in 0f..1f) return VlmRoleDecision.KEEP
+        val isUnknownOneTimeFace = galleryPrior == null ||
+            (!galleryPrior.isNamedOrFavorite && galleryPrior.knownPhotoCount < 2)
+        if (!face.beforePrimary && isUnknownOneTimeFace && (hasDominantPetOrNonFace || isCrowdOrPosterScene)) {
+            return VlmRoleDecision.KEEP
+        }
         if (face.secondLook || seededFromLibrary || allFaces.isEmpty() || face.aiSaliency < 0f || face.aiDepth < 0f) {
             // Cluster 6 fix: seededFromLibrary & secondLook still receive galleryPrior + correction log-odds shifts!
             val shiftedProb = applyPriorShiftToProb(probability, galleryPrior, correctionStats)
-            return reviewDecision(face, shiftedProb)
+            val baseDec = reviewDecision(face, shiftedProb)
+            if (baseDec == VlmRoleDecision.RESCUE_TO_PRIMARY && isUnknownOneTimeFace && probability < 0.85f) {
+                return VlmRoleDecision.KEEP
+            }
+            return baseDec
         }
         // When calibrated SRS probability is present, blend SRS logit with clamped, prompt-aware Qwen logit
-        // (downweighting Qwen on tiny unreadable <0.025 faces where SRS has native-resolution signals!).
+        // (70/30 SRS5/Qwen blend verified on sealed V2-126; downweight Qwen further on tiny <0.025 faces).
         // Never allow an outlier SRS score to mathematically veto a beforePrimary face when Qwen itself
         // strongly votes Subject (`qp >= 0.78f`), and clamp edge-clipped SRS outliers to [0.15..0.95].
         if (face.setTransformerProb in 0f..1f) {
@@ -751,13 +800,19 @@ object QwenRoleReasonerCore {
             val sLogit = kotlin.math.ln(sp / (1.0 - sp))
             val qLogitRaw = kotlin.math.ln(qp / (1.0 - qp))
             val qLogit = (qLogitRaw / 1.45).coerceIn(-4.0, 4.0)
-            val wQ = if (face.relW < 0.025f) 0.35 else 0.50
+            val wQ = if (face.relW < 0.025f) 0.25 else 0.30
             val wS = 1.0 - wQ
             val blended = (wS * sLogit + wQ * qLogit).toFloat() +
                 galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
             val predSubject = blended >= 0f
             return when {
-                !face.beforePrimary && predSubject -> VlmRoleDecision.RESCUE_TO_PRIMARY
+                !face.beforePrimary && predSubject -> {
+                    if (isUnknownOneTimeFace && (blended < 0.45f || probability < 0.85f)) {
+                        VlmRoleDecision.KEEP
+                    } else {
+                        VlmRoleDecision.RESCUE_TO_PRIMARY
+                    }
+                }
                 face.beforePrimary && !predSubject -> VlmRoleDecision.VETO_TO_BYSTANDER
                 else -> VlmRoleDecision.KEEP
             }
@@ -1250,12 +1305,13 @@ object QwenRoleReasonerCore {
     const val POSTER_JUDGE_GRAMMAR = """root ::= "{\"real\":\"" ("yes" | "no") "\"}" """
 
     /**
-     * Parses `{"real":"yes"|"no"}` plus optional token logprobs into calibrated `P(real_person) in 0..1`.
+     * Parses `{"real":"yes"|"no"}` plus optional token logprobs into calibrated `P(real_person) in 0..1`
+     * alongside whether genuine token logprobs were returned (vs `0.85`/`0.15` fallback).
      */
-    fun parsePosterJudgeLogprobsResponse(
+    fun parsePosterJudgeLogprobsDetailed(
         content: String,
         logprobsContent: JsonArray?
-    ): Float? {
+    ): ParsedScalarProb? {
         if (logprobsContent != null) {
             var sawRealKey = false
             for (el in logprobsContent) {
@@ -1284,19 +1340,27 @@ object QwenRoleReasonerCore {
                     }
                     if (lpYes.isFinite() && lpNo.isFinite()) {
                         val diff = (lpYes - lpNo).coerceIn(-20f, 20f)
-                        return (1f / (1f + exp(-diff))).coerceIn(0f, 1f)
+                        return ParsedScalarProb((1f / (1f + exp(-diff))).coerceIn(0f, 1f), usedRealLogprobs = true)
                     }
-                    return if (clean == "yes") 0.85f else 0.15f
+                    return ParsedScalarProb(if (clean == "yes") 0.85f else 0.15f, usedRealLogprobs = false)
                 }
             }
         }
         val low = content.lowercase(Locale.US)
         return when {
-            POSTER_REAL_YES_REGEX.containsMatchIn(low) -> 0.85f
-            POSTER_REAL_NO_REGEX.containsMatchIn(low) -> 0.15f
+            POSTER_REAL_YES_REGEX.containsMatchIn(low) -> ParsedScalarProb(0.85f, usedRealLogprobs = false)
+            POSTER_REAL_NO_REGEX.containsMatchIn(low) -> ParsedScalarProb(0.15f, usedRealLogprobs = false)
             else -> null
         }
     }
+
+    /**
+     * Parses `{"real":"yes"|"no"}` plus optional token logprobs into calibrated `P(real_person) in 0..1`.
+     */
+    fun parsePosterJudgeLogprobsResponse(
+        content: String,
+        logprobsContent: JsonArray?
+    ): Float? = parsePosterJudgeLogprobsDetailed(content, logprobsContent)?.prob
 
     /**
      * Ultra-conservative decision rule for removing an uncurated small cluster (`sampleCount <= 4`)
@@ -1318,12 +1382,13 @@ object QwenRoleReasonerCore {
     }
 
     /**
-     * Parses `{"same":"yes"|"no"}` plus optional token logprobs into calibrated `P(same) in 0..1`.
+     * Parses `{"same":"yes"|"no"}` plus optional token logprobs into calibrated `P(same) in 0..1`
+     * alongside whether genuine token logprobs were returned (vs `0.85`/`0.15` fallback).
      */
-    fun parsePairJudgeLogprobsResponse(
+    fun parsePairJudgeLogprobsDetailed(
         content: String,
         logprobsContent: JsonArray?
-    ): Float? {
+    ): ParsedScalarProb? {
         if (logprobsContent != null) {
             var sawSameKey = false
             for (el in logprobsContent) {
@@ -1352,19 +1417,27 @@ object QwenRoleReasonerCore {
                     }
                     if (lpYes.isFinite() && lpNo.isFinite()) {
                         val diff = (lpYes - lpNo).coerceIn(-20f, 20f)
-                        return (1f / (1f + exp(-diff))).coerceIn(0f, 1f)
+                        return ParsedScalarProb((1f / (1f + exp(-diff))).coerceIn(0f, 1f), usedRealLogprobs = true)
                     }
-                    return if (clean == "yes") 0.85f else 0.15f
+                    return ParsedScalarProb(if (clean == "yes") 0.85f else 0.15f, usedRealLogprobs = false)
                 }
             }
         }
         val low = content.lowercase(Locale.US)
         return when {
-            PAIR_YES_REGEX.containsMatchIn(low) -> 0.85f
-            PAIR_NO_REGEX.containsMatchIn(low) -> 0.15f
+            PAIR_YES_REGEX.containsMatchIn(low) -> ParsedScalarProb(0.85f, usedRealLogprobs = false)
+            PAIR_NO_REGEX.containsMatchIn(low) -> ParsedScalarProb(0.15f, usedRealLogprobs = false)
             else -> null
         }
     }
+
+    /**
+     * Parses `{"same":"yes"|"no"}` plus optional token logprobs into calibrated `P(same) in 0..1`.
+     */
+    fun parsePairJudgeLogprobsResponse(
+        content: String,
+        logprobsContent: JsonArray?
+    ): Float? = parsePairJudgeLogprobsDetailed(content, logprobsContent)?.prob
 
     /**
      * Conservative decision policy for Qwen3.5-2B side-by-side identity verification:

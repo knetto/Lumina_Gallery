@@ -1505,18 +1505,35 @@ class SmartRecognitionManager(
         if (allItemIds.isEmpty()) return 0
         val posterLabelKeywords = setOf(
             "poster", "painting", "drawing", "cartoon", "comics", "comic", "artwork",
-            "illustration", "sculpture", "statue", "billboard", "television", "monitor", "magazine", "book"
+            "illustration", "sculpture", "statue", "billboard", "television", "monitor",
+            "magazine", "book", "screen", "cinema", "theater", "movie"
         )
-        val posterItemIds = allItemIds.chunked(400).flatMap { smartDao.getReviewIndexes(it) }
+        val allIndexRows = allItemIds.chunked(400).flatMap { smartDao.getReviewIndexes(it) }
+        val posterItemIds = allIndexRows
             .filter { row ->
-                row.labelsCsv.split(',').any { tok -> tok.trim().lowercase(Locale.US) in posterLabelKeywords }
+                val csv = row.labelsCsv.trim()
+                if (csv.isBlank()) return@filter true
+                val toks = csv.split(',').map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }
+                toks.any { it in posterLabelKeywords } ||
+                    (toks.size == 1 && toks[0] == "space")
             }
             .mapTo(HashSet()) { it.itemId }
         if (posterItemIds.isEmpty()) return 0
 
         val suspectClusters = smallUncuratedHumans.filter { p ->
             val faces = facesByPerson[p.personId].orEmpty()
-            faces.isNotEmpty() && faces.all { it.itemId in posterItemIds }
+            if (faces.isEmpty()) return@filter false
+            val matchesLabel = faces.all { it.itemId in posterItemIds }
+            if (!matchesLabel) return@filter false
+            // Blank/generic "space" scenes only qualify for 1-photo uncurated singletons
+            // (catches dark-room cinema/TV screen shots like Snapchat-1543749154 without
+            // spending VLM budget on legitimate multi-photo clusters).
+            val onlyGenericCue = allIndexRows.filter { r -> faces.any { it.itemId == r.itemId } }
+                .all { r ->
+                    val toks = r.labelsCsv.split(',').map { it.trim().lowercase(Locale.US) }.filter { it.isNotEmpty() }
+                    toks.none { it in posterLabelKeywords }
+                }
+            !onlyGenericCue || p.sampleCount == 1
         }.take(maxChecks)
         if (suspectClusters.isEmpty()) return 0
 
@@ -2070,7 +2087,7 @@ class SmartRecognitionManager(
 
             data class EvaluatedQwenKeyframe(
                 val item: PrefetchedQwenKeyframe,
-                val somProbs: Map<Int, Float>?,
+                val evaluated: QwenRoleReasonerEngine.EvaluatedPhotoProbs?,
                 val inferenceMs: Long
             )
 
@@ -2404,8 +2421,8 @@ class SmartRecognitionManager(
                                     if (validBatch.size == 1) {
                                         val item = validBatch[0]
                                         val t0 = android.os.SystemClock.elapsedRealtime()
-                                        val probs = try {
-                                            qwenRoleReasonerEngine.evaluatePhoto(
+                                        val evaluated = try {
+                                            qwenRoleReasonerEngine.evaluatePhotoDetailed(
                                                 sourceBitmap = item.bitmap!!,
                                                 payload = item.request,
                                                 galleryPriors = priorsByKfId[item.kfId].orEmpty(),
@@ -2418,14 +2435,14 @@ class SmartRecognitionManager(
                                             null
                                         }
                                         val elapsed = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-                                        listOf(EvaluatedQwenKeyframe(item, probs, elapsed))
+                                        listOf(EvaluatedQwenKeyframe(item, evaluated, elapsed))
                                     } else {
                                         coroutineScope {
                                             validBatch.map { item ->
                                                 async(Dispatchers.IO) {
                                                     val t0 = android.os.SystemClock.elapsedRealtime()
-                                                    val probs = try {
-                                                        qwenRoleReasonerEngine.evaluatePhoto(
+                                                    val evaluated = try {
+                                                        qwenRoleReasonerEngine.evaluatePhotoDetailed(
                                                             sourceBitmap = item.bitmap!!,
                                                             payload = item.request,
                                                             galleryPriors = priorsByKfId[item.kfId].orEmpty(),
@@ -2438,7 +2455,7 @@ class SmartRecognitionManager(
                                                         null
                                                     }
                                                     val elapsed = (android.os.SystemClock.elapsedRealtime() - t0).coerceAtLeast(1L)
-                                                    EvaluatedQwenKeyframe(item, probs, elapsed)
+                                                    EvaluatedQwenKeyframe(item, evaluated, elapsed)
                                                 }
                                             }.awaitAll()
                                         }
@@ -2457,7 +2474,8 @@ class SmartRecognitionManager(
                                     val payload = item.payload
                                     val request = item.request
                                     val prior = item.prior
-                                    val somProbs = evRes.somProbs
+                                    val somProbs = evRes.evaluated?.probs
+                                    val somRealKeys = evRes.evaluated?.realLogprobKeys.orEmpty()
                                     val galleryPriors = priorsByKfId[kfId].orEmpty()
 
                                     if (abortLoop) {
@@ -2492,10 +2510,14 @@ class SmartRecognitionManager(
                                     consecutiveFailures = 0
 
                                     val kfProbsByFaceIdx = HashMap(prior)
+                                    val kfRealLogprobFaceIndices = HashSet<Int>(request.faces.size)
                                     for (ev in request.faces) {
                                         val p = somProbs[ev.somNumber]
                                         if (p != null && p in 0f..1f) {
                                             kfProbsByFaceIdx[ev.faceIndex] = p
+                                            if (ev.somNumber in somRealKeys) {
+                                                kfRealLogprobFaceIndices.add(ev.faceIndex)
+                                            }
                                         }
                                     }
                                     val unanswered = QwenRoleReasonerCore.unanswered(payload, kfProbsByFaceIdx)
@@ -2527,14 +2549,15 @@ class SmartRecognitionManager(
                                             ) == QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed
                                         ) {
                                             val reply = try {
-                                                qwenRoleReasonerEngine.evaluatePhoto(bitmap, focus, focused = true, galleryPriors = galleryPriors)
+                                                qwenRoleReasonerEngine.evaluatePhotoDetailed(bitmap, focus, focused = true, galleryPriors = galleryPriors)
                                             } catch (ce: CancellationException) {
                                                 throw ce
                                             } catch (e: Exception) {
                                                 Log.w("SmartRecognition", "Optional group review unavailable", e)
                                                 null
                                             }
-                                            QwenRoleReasonerCore.focusedRescues(payload, focus, reply.orEmpty())
+                                            val realReply = reply?.probs?.filterKeys { it in reply.realLogprobKeys }.orEmpty()
+                                            QwenRoleReasonerCore.focusedRescues(payload, focus, realReply)
                                         } else emptySet()
                                         val (rDelta, vDelta) = applyVlmRoleDecisionsForPhoto(
                                             itemId = kfId,
@@ -2550,7 +2573,8 @@ class SmartRecognitionManager(
                                             cachedHumanCandidates = roundHumanCandidates ?: smartDao.getAllPersons()
                                                 .filter { !it.isHidden && !it.isPet }
                                                 .let { if (it.isNotEmpty()) buildClusterCandidatesForConsolidation(it).toMutableList() else mutableListOf() }
-                                                .also { roundHumanCandidates = it }
+                                                .also { roundHumanCandidates = it },
+                                            realLogprobFaceIndices = kfRealLogprobFaceIndices
                                         )
                                         rescuedFaces += rDelta
                                         vetoedFaces += vDelta
@@ -2566,10 +2590,14 @@ class SmartRecognitionManager(
                                         val sibPayload = payloadById[sibId] ?: continue
                                         val sibMedia = mediaById[sibId] ?: continue
                                         val sibProbsByFaceIdx = HashMap<Int, Float>(sibPayload.faces.size)
+                                        val sibRealLogprobFaceIndices = HashSet<Int>(sibPayload.faces.size)
                                         for (sf in sibPayload.faces) {
                                             val kfFaceIdx = sibToKfFaceIdx[sf.faceIndex] ?: continue
                                             val p = kfProbsByFaceIdx[kfFaceIdx] ?: continue
                                             sibProbsByFaceIdx[sf.faceIndex] = p
+                                            if (kfFaceIdx in kfRealLogprobFaceIndices) {
+                                                sibRealLogprobFaceIndices.add(sf.faceIndex)
+                                            }
                                         }
                                         if (QwenRoleReasonerCore.unanswered(sibPayload, sibProbsByFaceIdx).isNotEmpty()) continue
                                         val sibGalleryPriors = buildGalleryPriorsForReview(
@@ -2580,6 +2608,8 @@ class SmartRecognitionManager(
                                             siblings = emptyList(),
                                             burstTotalFramesOverride = 1 + siblingsByKeyframe[kfId].orEmpty().size
                                         )
+                                        val sibIsCrowdOrPoster = sibPayload.posterCue || sibPayload.hasNoFg ||
+                                            (sibPayload.sceneCrowdMargin.isFinite() && sibPayload.sceneCrowdMargin > 0f)
                                         val needsSibBitmap = sibPayload.faces.any { sf ->
                                             sf.gate == QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name &&
                                                 !sf.beforePrimary &&
@@ -2591,7 +2621,10 @@ class SmartRecognitionManager(
                                                     probability = sibProbsByFaceIdx[sf.faceIndex] ?: Float.NaN,
                                                     seededFromLibrary = sibPayload.seededFromLibrary,
                                                     galleryPrior = sibGalleryPriors[sf.faceIndex],
-                                                    correctionStats = correctionStats
+                                                    correctionStats = correctionStats,
+                                                    hasRealLogprobs = sf.faceIndex in sibRealLogprobFaceIndices,
+                                                    hasDominantPetOrNonFace = sibPayload.hasDominantPetOrNonFace,
+                                                    isCrowdOrPosterScene = sibIsCrowdOrPoster
                                                 ) == QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY
                                         }
                                         val sibBitmap = if (needsSibBitmap) {
@@ -2609,7 +2642,8 @@ class SmartRecognitionManager(
                                                 mediaItem = sibMedia,
                                                 galleryPriors = sibGalleryPriors,
                                                 correctionStats = correctionStats,
-                                                cachedHumanCandidates = roundHumanCandidates
+                                                cachedHumanCandidates = roundHumanCandidates,
+                                                realLogprobFaceIndices = sibRealLogprobFaceIndices
                                             )
                                             rescuedFaces += sr
                                             vetoedFaces += sv
@@ -2858,10 +2892,13 @@ class SmartRecognitionManager(
         mediaItem: MediaItem? = null,
         galleryPriors: Map<Int, QwenRoleReasonerCore.FaceGalleryPrior> = emptyMap(),
         correctionStats: QwenRoleReasonerCore.CorrectionStats? = null,
-        cachedHumanCandidates: MutableList<FaceClusteringEngine.ClusterCandidate>? = null
+        cachedHumanCandidates: MutableList<FaceClusteringEngine.ClusterCandidate>? = null,
+        realLogprobFaceIndices: Set<Int> = emptySet()
     ): Pair<Int, Int> {
         if (probsByFaceIndex.isEmpty()) return 0 to 0
 
+        val isCrowdOrPosterScene = payload.posterCue || payload.hasNoFg ||
+            (payload.sceneCrowdMargin.isFinite() && payload.sceneCrowdMargin > 0f)
         val rescueRequests = ArrayList<Pair<QwenRoleReasonerCore.VlmFaceEvidence, Float>>()
         val vetoRequests = ArrayList<Pair<QwenRoleReasonerCore.VlmFaceEvidence, Float>>()
         for (ev in payload.faces) {
@@ -2877,7 +2914,10 @@ class SmartRecognitionManager(
                 probability = pSubject,
                 seededFromLibrary = payload.seededFromLibrary,
                 galleryPrior = galleryPriors[ev.faceIndex],
-                correctionStats = correctionStats
+                correctionStats = correctionStats,
+                hasRealLogprobs = ev.faceIndex in realLogprobFaceIndices,
+                hasDominantPetOrNonFace = payload.hasDominantPetOrNonFace,
+                isCrowdOrPosterScene = isCrowdOrPosterScene
             )
             when (decision) {
                 QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY -> rescueRequests.add(ev to pSubject)
@@ -11843,6 +11883,8 @@ class SmartRecognitionManager(
 
         val allowPartialForeground = (wholePhotoAnimal?.animalMass ?: 0f) < 0.18f
         val hasPrintCue = SmartObjectVocabulary.mayContainPrintedFaces(wholePhotoMlLabels)
+        val earlySiglipPrintedScene = semanticBlob.isNotEmpty() &&
+            semanticSearchEngine.isPrintedDepictionSceneFromBlob(semanticBlob)
         val toyScene = SmartObjectVocabulary.hasLocalizedToyEvidence(wholePhotoMlLabels)
         val hasToyCue = toyScene || wholePhotoMlLabels.any { (label, score) -> label.equals("toy", true) && score >= 0.55f }
         val canRecoverCrowdFaces = !item.isVideo && !hasPrintCue &&
@@ -12258,7 +12300,8 @@ class SmartRecognitionManager(
                     precomputedBatchEmbedding = precomputedBatchEmbeddings[idx],
                     cachedVisualQuality = cachedVisualQualityByFaceIdx[idx],
                     sharedDetailProvider = sharedDetailProvider,
-                    isPrivateIndoorGatheringScene = isPrivateIndoorGatheringPreGate
+                    isPrivateIndoorGatheringScene = isPrivateIndoorGatheringPreGate,
+                    siglipPrintedScene = earlySiglipPrintedScene
                 )
                 if (evalResult.updatedDepthMap != null) {
                     depthSubjectMap = evalResult.updatedDepthMap
@@ -12674,7 +12717,8 @@ class SmartRecognitionManager(
         precomputedBatchEmbedding: FaceEmbeddingEngine.EmbeddingWithNorm? = null,
         cachedVisualQuality: CropVisualQuality? = null,
         sharedDetailProvider: ((PersonMemoryEngine.FaceBox, Float) -> LocalDetail?)? = null,
-        isPrivateIndoorGatheringScene: Boolean = false
+        isPrivateIndoorGatheringScene: Boolean = false,
+        siglipPrintedScene: Boolean = false
     ): FaceCandidateEvalResult {
         var depthSubjectMap = initialDepthMap
         var rejectedDepictionsDelta = 0
@@ -13398,6 +13442,8 @@ class SmartRecognitionManager(
                     isDiningGroup = isDiningGroup,
                     hasPrintCue = hasPrintCue,
                     hasExplicitPosterOrPrintSceneCue = SmartObjectVocabulary.hasExplicitPosterOrPrintMediaSceneCue(wholePhotoMlLabels),
+                    siglipPrintedScene = siglipPrintedScene,
+                    maxExplicitPosterLabelScore = SmartObjectVocabulary.maxExplicitPosterOrPrintSceneLabelScore(wholePhotoMlLabels),
                     deferredDepictedVeto = deferredDepictedVeto,
                     hasToyCue = hasToyCue,
                     hasNeonFaceCast = hasNeonFaceCast,
@@ -13623,6 +13669,8 @@ class SmartRecognitionManager(
         isDiningGroup: Boolean,
         hasPrintCue: Boolean,
         hasExplicitPosterOrPrintSceneCue: Boolean = false,
+        siglipPrintedScene: Boolean = false,
+        maxExplicitPosterLabelScore: Float = if (hasExplicitPosterOrPrintSceneCue) 1.0f else 0f,
         deferredDepictedVeto: Boolean = false,
         hasToyCue: Boolean,
         hasNeonFaceCast: Boolean,
@@ -13777,7 +13825,10 @@ class SmartRecognitionManager(
                 contrastScore = visualQualityContrast,
                 edgeAcuityScore = visualQualityEdgeAcuity,
                 minAxisEdgeAcuity = visualQualityMinAxisEdgeAcuity,
-                maxAxisEdgeAcuity = visualQualityMaxAxisEdgeAcuity
+                maxAxisEdgeAcuity = visualQualityMaxAxisEdgeAcuity,
+                dualDetectorCorroborated = cand.corroborated,
+                siglipPrintedScene = siglipPrintedScene,
+                maxExplicitPosterLabelScore = maxExplicitPosterLabelScore
             )
         } else {
             SalientSoftGroupBlurRescueTier.NONE
@@ -13971,7 +14022,16 @@ class SmartRecognitionManager(
             groupBlurNormFloor = minOf(groupBlurNormFloor, posedFloor)
         }
         if (canCheckSalientBackRowGroupFace) {
-            val salientFloor = if (salientGroupBlurTier == SalientSoftGroupBlurRescueTier.FLAT_OR_PRINT_SALIENT_GROUP) 19.5f else 19.0f
+            val isTurnedFramedSouvenir = salientGroupBlurTier == SalientSoftGroupBlurRescueTier.FLAT_OR_PRINT_SALIENT_GROUP &&
+                kotlin.math.abs(cand.eulerY) > 38f &&
+                cand.corroborated &&
+                minOf(cand.width, cand.height) >= 72f &&
+                juryRealHumanProb >= 0.85f
+            val salientFloor = when {
+                isTurnedFramedSouvenir -> 17.5f
+                salientGroupBlurTier == SalientSoftGroupBlurRescueTier.FLAT_OR_PRINT_SALIENT_GROUP -> 19.5f
+                else -> 19.0f
+            }
             groupBlurNormFloor = minOf(groupBlurNormFloor, salientFloor)
         }
         if (canCheckUltraConfLargeSoftGroupFace) groupBlurNormFloor = minOf(groupBlurNormFloor, 19.5f)
@@ -14852,8 +14912,12 @@ class SmartRecognitionManager(
             null
         }
         val isAnonymousCrowdSceneCue = crowdSceneMargin != null && crowdSceneMargin >= 0.015f
+        val hasExplicitConcertStageMlCue = wholePhotoMlLabels.any { (l, s) -> l.equals("Concert", true) && s >= 0.80f } &&
+            wholePhotoMlLabels.any { (l, s) -> (l.equals("Singer", true) || l.equals("Stage", true)) && s >= 0.65f } &&
+            (dedupedPrepared.maxOfOrNull { it.box.width } ?: 0f) < 0.080f &&
+            (stageSceneMargin == null || stageSceneMargin >= -0.015f)
         val isStagePerformerSceneCue = !(totalSceneHumanFaces >= 5 && hasGroupEvidence) &&
-            stageSceneMargin != null && stageSceneMargin >= 0.015f
+            ((stageSceneMargin != null && stageSceneMargin >= 0.015f) || hasExplicitConcertStageMlCue)
         val isAnimalOrExhibitNonPortraitScene = !(totalSceneHumanFaces >= 4 && hasGroupEvidence) && (
             (wholePhotoAnimal?.animalMass ?: 0f) >= 0.28f ||
                 (activeScene?.animals?.any { it.box.area >= 0.04f } == true) ||
@@ -15264,6 +15328,23 @@ class SmartRecognitionManager(
                 pf.meanLuma >= photoMeanLuma + 42f &&
                 pf.colorTempBlueRed >= 0.055f &&
                 (pf.aiDepthScore < 0f || pf.aiDepthScore <= 0.45f)
+            val explicitPosterCueEarly = (semanticBlob.isNotEmpty() &&
+                semanticSearchEngine.isPrintedDepictionSceneFromBlob(semanticBlob)) ||
+                wholePhotoMlLabels.any { (l, s) ->
+                    s >= 0.65f && l.lowercase(Locale.US) in setOf(
+                        "poster", "advertising", "billboard", "painting", "magazine", "book", "comics", "art"
+                    )
+                }
+            val isLiveFullBodyForegroundSubject = !explicitPosterCueEarly &&
+                !pf.isDepictedIdentityOnly &&
+                pf.yoloPersonScore >= 0.85f &&
+                pf.matchedPersonHeight >= 0.50f &&
+                pf.aiSubjectSaliency >= 0.65f &&
+                pf.aiDepthScore >= 0.45f &&
+                pf.sharpnessScore >= 14.0f &&
+                pf.rawFeatureNorm >= 19.5f
+            val hasLive3D = (pf.meshZConvexity.isFinite() && pf.meshZConvexity >= 0.14f) ||
+                isLiveFullBodyForegroundSubject
             salienceInputs.add(
                 FaceClusteringEngine.FaceSalienceInput(
                     index = pf.faceIndex,
@@ -15356,7 +15437,7 @@ class SmartRecognitionManager(
                         } else -1f
                     },
                     matchedPersonBox = matchedPersonByFaceIdx[pf.faceIndex]?.box,
-                    hasLive3DFaceDepth = pf.meshZConvexity.isFinite() && pf.meshZConvexity >= 0.14f,
+                    hasLive3DFaceDepth = hasLive3D,
                     lightingLumaDelta = lightLumaDelta,
                     lightingColorTempDelta = lightTempDelta,
                     leftRightShadeAsym = pf.leftRightShadeAsym,
@@ -15777,6 +15858,8 @@ class SmartRecognitionManager(
                     !isLandmarkOrScenicNonPortraitScene &&
                     preSrsInputs.size >= 4 &&
                     preSrsInputs.indices.count { srs2Probs[it] >= 0.78f } * 4 >= preSrsInputs.size * 3
+                val maxSceneFaceSal = preSrsInputs.maxOfOrNull { it.aiSubjectSaliency } ?: -1f
+                val hasWholeCrowdMlCue = wholePhotoMlLabels.any { (lbl, sc) -> sc >= 0.70f && lbl.equals("Crowd", true) }
                 for (si in preSrsInputs.indices) {
                     val inp = preSrsInputs[si]
                     val rawP = srs2Probs[si]
@@ -15823,15 +15906,37 @@ class SmartRecognitionManager(
                         inp.box.width < 0.065f &&
                         inp.matchedPersonHeight < 0.36f
                     val hasCrowdSubjectSaliency = inp.aiSubjectSaliency < 0f || inp.aiSubjectSaliency >= 0.35f
+                    val isGiantForegroundBody = !hasWholeCrowdMlCue &&
+                        !isAnonymousCrowdSceneCue &&
+                        !isStagePerformerSceneCue &&
+                        inp.yoloPersonScore >= 0.90f &&
+                        inp.matchedPersonHeight >= 0.65f &&
+                        inp.aiDepthScore >= 0.55f &&
+                        inp.box.width >= 0.095f &&
+                        inp.rawFeatureNorm >= 21.0f &&
+                        inp.sharpnessScore >= 16.0f
                     val canOverrideCrowd = !curDec.isAnonymousCrowd ||
                         (roleProb >= 0.82f && inp.box.width >= 0.055f && inp.matchedPersonHeight >= 0.30f && hasCrowdSubjectSaliency) ||
+                        (isGiantForegroundBody && roleProb >= 0.72f) ||
                         (srsSceneConsensusGroup && roleProb >= 0.72f)
+                    val zeroSaliencyExhibitCrowd = maxSceneFaceSal in 0f..0.12f &&
+                        !curDec.isPosedGroupMember &&
+                        inp.box.width < 0.075f &&
+                        (inp.isAnimalOrExhibitNonPortraitScene ||
+                            hasWholeCrowdMlCue ||
+                            curDec.sceneType == FaceClusteringEngine.PhotoSceneType.NON_FACE_MAIN_SUBJECT ||
+                            (inp.maskForegroundFraction >= 0.08f && inp.aiSubjectSaliency in 0f..0.08f))
+                    val distantStagePerformerBlocked = isStagePerformerSceneCue &&
+                        inp.box.width < 0.075f &&
+                        inp.aiDepthScore in 0f..0.30f
                     val canSrs2Rescue = !isPrintedPortraitLayout &&
                         !isNonCameraClutterPhoto &&
                         pf != null &&
                         (!pf.isMaskedOrHeavilyOccluded || clearFalseMask) &&
                         !pf.isDepictedIdentityOnly &&
                         !behindDomObj &&
+                        !zeroSaliencyExhibitCrowd &&
+                        !distantStagePerformerBlocked &&
                         canOverrideCrowd &&
                         curDec.tier == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY &&
                         (roleProb >= 0.72f || (roleProb >= 0.62f && srsConfident))
@@ -15852,14 +15957,20 @@ class SmartRecognitionManager(
                         inp.edgeAcuityScore >= 20.0f &&
                         inp.sharpnessScore >= 8.5f &&
                         inp.absEulerY <= 30f
-                    val canSrs2Veto = (pf?.positiveAnchor?.isUserAssigned != true) &&
+                    val stagePerformerVeto = isStagePerformerSceneCue &&
+                        curDec.tier == FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT &&
+                        inp.box.width < 0.075f &&
+                        inp.aiDepthScore in 0f..0.28f &&
+                        inp.knownCompanionPrior < 0.75f &&
+                        (pf?.positiveAnchor?.isUserAssigned != true)
+                    val canSrs2Veto = stagePerformerVeto || ((pf?.positiveAnchor?.isUserAssigned != true) &&
                         !inp.ageBand.isYouth &&
                         !isStandingFullBodyCoSubject &&
                         !isSalientForegroundSelfiePeer &&
                         !(curDec.isPosedGroupMember && crowdM < 0.015f) &&
                         inp.knownCompanionPrior < 0.75f &&
                         curDec.tier == FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT &&
-                        (roleProb <= 0.24f || (roleProb <= 0.32f && srsConfident))
+                        (roleProb <= 0.24f || (roleProb <= 0.32f && srsConfident)))
                     val isLargePosedGroup = curDec.isPosedGroupMember && crowdM < 0.015f && preSrsInputs.size >= 16
                     val storedRawProb = if (isLargePosedGroup && rawP < 0.50f) -1f else rawP
                     val nextSceneType = if (canSrs2Rescue && curDec.sceneType == FaceClusteringEngine.PhotoSceneType.NON_FACE_MAIN_SUBJECT) {
@@ -16055,8 +16166,16 @@ class SmartRecognitionManager(
                     maxRelWidth = maxPreparedRelWidth,
                     hasCloserPrimaryFace = hasCloserPrimaryFace,
                     isCrowdOrStageScene = isAnonymousCrowdSceneCue || isStagePerformerSceneCue,
-                    isDistantBystander = decision?.isDistantBystander == true
+                    isDistantBystander = decision?.isDistantBystander == true,
+                    hasCrowdMlLabel = wholePhotoMlLabels.any { (lbl, sc) -> sc >= 0.70f && lbl.equals("Crowd", true) }
                 )
+            if (showForegroundProfile && decision != null && decision.isDistantBystander) {
+                adjustedSalienceByFaceIdx[pf.faceIndex] = decision.copy(
+                    tier = FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                    isDistantBystander = false,
+                    isAnonymousCrowd = false
+                )
+            }
             // A well-resolved foreground face may seed a profile even when the head is turned.
             // Keep the no-drift restriction on subsequent matches.
             val secureGroupMember = (showGroupProfile || pf.isViewerOnlyRecovery) && effectiveHasGroupEvidence &&
@@ -34042,7 +34161,7 @@ class SmartRecognitionManager(
         // Advance by two when face detections need refreshing. The next value records SigLIP 2 availability.
         // v2.3.18 started recording the revision of the group-aware scan on each photo.
         private const val MIN_VERIFIED_CROWD_FACE_SCAN_REVISION = 2
-        private const val CURRENT_FACE_SCAN_REVISION = 26
+        private const val CURRENT_FACE_SCAN_REVISION = 28
         private const val CURRENT_AVATAR_CROP_VERSION = 2
         private const val CURRENT_PERSON_MEMORY_VERSION = 1
         private const val CURRENT_PET_GROUPING_VERSION = 7
@@ -34896,7 +35015,10 @@ class SmartRecognitionManager(
             contrastScore: Float,
             edgeAcuityScore: Float,
             minAxisEdgeAcuity: Float,
-            maxAxisEdgeAcuity: Float
+            maxAxisEdgeAcuity: Float,
+            dualDetectorCorroborated: Boolean = false,
+            siglipPrintedScene: Boolean = false,
+            maxExplicitPosterLabelScore: Float = if (hasExplicitPosterOrPrintSceneCue) 1.0f else 0f
         ): SalientSoftGroupBlurRescueTier {
             if (!confirmedHumanGroupScene || !confirmedFace || !isConfirmedForegroundSubject) {
                 return SalientSoftGroupBlurRescueTier.NONE
@@ -34945,6 +35067,25 @@ class SmartRecognitionManager(
                 juryTopNonHumanProb <= 0.10f &&
                 absEulerY <= 44f
             ) {
+                return SalientSoftGroupBlurRescueTier.FLAT_OR_PRINT_SALIENT_GROUP
+            }
+
+            // Framed souvenir ride/group photo (e.g. printed display with decorative border triggering
+            // mild ML Kit Poster < 0.80, zero SigLIP depiction verdict, dual SCRFD+ML Kit corroboration,
+            // strong U2-Net-P saliency >= 0.70, and landslide real-human jury consensus >= 0.82).
+            val framedSouvenirGroupFace = (faceIsOnFlatSurface || hasPrintCue) &&
+                !deferredDepictedVeto &&
+                !siglipPrintedScene &&
+                maxExplicitPosterLabelScore < 0.80f &&
+                dualDetectorCorroborated &&
+                scrfdConfidence >= 0.78f &&
+                aiSubjectSaliency >= 0.70f &&
+                juryRealHumanProb >= 0.82f &&
+                juryTopNonHumanProb <= 0.08f &&
+                absEulerY <= 58f &&
+                ((yoloPersonScore >= 0.40f && matchedPersonHeight >= 0.18f) ||
+                    (minSidePx >= 72f && juryRealHumanProb >= 0.85f && juryTopNonHumanProb <= 0.06f && aiSubjectSaliency >= 0.70f))
+            if (framedSouvenirGroupFace) {
                 return SalientSoftGroupBlurRescueTier.FLAT_OR_PRINT_SALIENT_GROUP
             }
 
@@ -35050,7 +35191,9 @@ class SmartRecognitionManager(
             if (!isBackgroundPasserby && confirmedFace) {
                 // PRIMARY_SUBJECT face in a COHERENT_GROUP (or salient/YOLO-backed foreground) that
                 // only missed spawning a cluster due to isDegradedNoDrift / border-clipping / mild 3/4 turn:
-                if (!isSideProfileOnly && !isUnclearBlurryOnly && absEulerY <= 58f &&
+                if (!isSideProfileOnly && !isUnclearBlurryOnly &&
+                    (absEulerY <= 58f || (absEulerY <= 64f && aiSubjectSaliency >= 0.65f &&
+                        rawFeatureNorm >= 21.0f && relWidth >= 0.10f && juryRealHumanProb >= 0.85f)) &&
                     (sceneType == FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP ||
                         (isDegradedNoDrift && (aiSubjectSaliency >= 0.35f ||
                             (yoloPersonScore >= 0.55f && juryRealHumanProb >= 0.72f && relWidth >= 0.075f) ||
@@ -35061,7 +35204,8 @@ class SmartRecognitionManager(
                 }
                 if (!isUnclearBlurryOnly &&
                     roleProb >= 0.72f &&
-                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.70f) &&
+                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.70f ||
+                        (juryRealHumanProb >= 0.62f && yoloPersonScore >= 0.88f && rawFeatureNorm >= 21.0f && scrfdConfidence >= 0.80f)) &&
                     absEulerY <= 68f &&
                     (yoloPersonScore >= 0.45f || rawFeatureNorm >= 16.0f || roleProb >= 0.82f)
                 ) {
@@ -35080,6 +35224,16 @@ class SmartRecognitionManager(
                     !isSideProfileOnly && isUnclearBlurryOnly &&
                     absEulerY <= 48f &&
                     (rawFeatureNorm <= 0f || rawFeatureNorm >= 18.5f)
+                ) {
+                    return true
+                }
+                if (sceneType == FaceClusteringEngine.PhotoSceneType.COHERENT_GROUP &&
+                    isUnclearBlurryOnly &&
+                    absEulerY <= 58f &&
+                    scrfdConfidence >= 0.78f &&
+                    juryRealHumanProb >= 0.85f &&
+                    aiSubjectSaliency >= 0.70f &&
+                    (rawFeatureNorm <= 0f || rawFeatureNorm >= 17.5f)
                 ) {
                     return true
                 }

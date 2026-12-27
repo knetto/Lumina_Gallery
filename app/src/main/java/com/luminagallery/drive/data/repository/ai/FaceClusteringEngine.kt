@@ -1913,12 +1913,28 @@ object FaceClusteringEngine {
         maxRelWidth: Float = 0f,
         hasCloserPrimaryFace: Boolean = false,
         isCrowdOrStageScene: Boolean = false,
-        isDistantBystander: Boolean = false
+        isDistantBystander: Boolean = false,
+        hasCrowdMlLabel: Boolean = false
     ): Boolean {
-        if (isDistantBystander || isLandmarkOrScenicNonPortraitScene || isCrowdOrStageScene) return false
+        if (isLandmarkOrScenicNonPortraitScene || isCrowdOrStageScene) return false
         if (!isFlagshipR50OrR100) return false
-        if (scenePersonCount !in 1..4) return false
         if (absEulerY !in 45f..68f) return false
+        val allowDominantMultiPersonProfile = scenePersonCount in 5..10 &&
+            !hasCrowdMlLabel &&
+            !hasCloserPrimaryFace &&
+            relWidth >= 0.085f &&
+            minSidePx >= 100f &&
+            aiSubjectSaliency >= 0.80f &&
+            aiDepthScore >= 0.60f &&
+            matchedPersonHeight >= 0.40f &&
+            yoloPersonScore >= 0.65f &&
+            scrfdConfidence >= 0.75f &&
+            juryRealHumanProb >= 0.80f &&
+            sharpnessScore >= 18.0f &&
+            edgeAcuityScore >= 40.0f &&
+            (rawFeatureNorm <= 0f || rawFeatureNorm >= 17.0f)
+        if (allowDominantMultiPersonProfile) return true
+        if (isDistantBystander || scenePersonCount !in 1..4) return false
         val strongBacklitProfileConsensus = !hasCloserPrimaryFace &&
             (maxRelWidth <= 0f || relWidth >= maxRelWidth * 0.52f) &&
             scrfdConfidence >= 0.76f &&
@@ -18438,7 +18454,20 @@ object FaceClusteringEngine {
                     seed.coOccurringTrustedPersonIds.isNotEmpty() &&
                     other.coOccurringTrustedPersonIds.isNotEmpty() &&
                     seed.coOccurringTrustedPersonIds.any { it in other.coOccurringTrustedPersonIds }
-                if (!sameOutingBodyOk && !multiEventSocialOk) continue
+                // Path C: Cross-day high-confidence 2-photo recurrence (>= 24 h apart, strong
+                // ArcFace similarity >= 0.62, crisp quality >= 0.44, readable width >= 0.030)
+                // when the two sightings don't belong to conflicting trusted social circles.
+                val noConflictingTrustedCircles = seed.coOccurringTrustedPersonIds.isEmpty() ||
+                    other.coOccurringTrustedPersonIds.isEmpty() ||
+                    seed.coOccurringTrustedPersonIds.any { it in other.coOccurringTrustedPersonIds }
+                val crossDayHighConfOk = noConflictingTrustedCircles &&
+                    span >= 24L * 3_600_000L &&
+                    similarity(members[0], members[1]) >= 0.62f &&
+                    seed.qualityScore >= 0.44f &&
+                    other.qualityScore >= 0.44f &&
+                    (seed.bboxRight - seed.bboxLeft) >= 0.030f &&
+                    (other.bboxRight - other.bboxLeft) >= 0.030f
+                if (!sameOutingBodyOk && !multiEventSocialOk && !crossDayHighConfOk) continue
             }
             for (mIdx in members) consumed[mIdx] = true
             discovered.add(members.map { eligible[it] })
@@ -18646,6 +18675,9 @@ object FaceClusteringEngine {
                 c.roleProb in 0f..0.42f &&
                 !c.isVlmRescuedSubject &&
                 !c.ageBand.isYouth
+            val borderlineSingleShotRoleProb = c.roleProb in 0f..0.64f &&
+                !c.isVlmRescuedSubject &&
+                !c.ageBand.isYouth
             val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
             val relH = (c.bboxBottom - c.bboxTop).coerceAtLeast(0f)
             val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
@@ -18655,6 +18687,13 @@ object FaceClusteringEngine {
                 c.qualityScore < 0.60f ||
                     (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.60f)
                 )
+            val isCrispForegroundSoloPortrait = c.photoActiveFaceCount == 1 &&
+                !c.isDegradedNoDrift &&
+                !c.isCrowdOrStageOrVenueScene &&
+                relW >= 0.14f &&
+                c.qualityScore >= 0.65f &&
+                c.roleProb >= 0.50f
+            if (isCrispForegroundSoloPortrait) continue
             val isCrispForegroundGroupPeer = !c.isDegradedNoDrift &&
                 !isSmallBorderSliver &&
                 c.qualityScore >= 0.68f &&
@@ -18675,9 +18714,11 @@ object FaceClusteringEngine {
                 !c.isVlmRescuedSubject && c.isDegradedNoDrift && (relW < 0.24f || c.qualityScore < 0.72f) -> true
                 c.isCrowdOrStageOrVenueScene ->
                     loneLowRoleProbLeak ||
+                        borderlineSingleShotRoleProb ||
                         (c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || isSmallBorderSliver))
                 else ->
                     loneLowRoleProbLeak ||
+                        borderlineSingleShotRoleProb ||
                         (c.photoActiveFaceCount >= 10 && relW < 0.100f) ||
                         (c.photoActiveFaceCount >= 3 && (relW < 0.085f || c.qualityScore < 0.48f || isSmallBorderSliver)) ||
                         (c.photoActiveFaceCount >= 2 && relW < 0.050f && c.qualityScore < 0.50f)

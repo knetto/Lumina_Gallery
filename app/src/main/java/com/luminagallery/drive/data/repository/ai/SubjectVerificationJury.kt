@@ -383,13 +383,24 @@ internal object SubjectVerificationJury {
         }
         // Branch 5: high-certainty neural face in a confirmed human group scene with landslide
         // SigLIP-2 consensus and OOD-safe occlusion ratio (fixes tiny group faces where closed-world
-        // OOD null mass depresses raw clearFaceOccProb below 0.60 even when dominantOccProb is low).
-        return confirmedHumanGroupScene &&
+        // OOD null mass depresses raw clearFaceOccProb below 0.60 even when dominantOccProb is low),
+        // OR dual-detector (SCRFD + ML Kit) corroborated face in a confirmed group scene (e.g.
+        // framed souvenir ride photo where flat glass/frame lowers tight-vs-nfo margin).
+        val dualCorroboratedGroupClearFace = confirmedHumanGroupScene &&
+            dualDetectorCorroborated &&
+            scrfdConfidence >= 0.78f &&
+            realHumanProb >= 0.84f &&
+            topNonHumanProb <= 0.08f &&
+            tightRealHumanScore >= 0.095f &&
+            clearFaceOccProb >= 0.65f &&
+            dominantOccProb <= 0.22f &&
+            clearFaceOccProb >= dominantOccProb * 3.0f
+        return dualCorroboratedGroupClearFace || (confirmedHumanGroupScene &&
             scrfdConfidence >= 0.84f &&
             realHumanProb >= 0.80f &&
             topNonHumanProb <= 0.10f &&
             dominantOccProb <= 0.30f &&
-            clearFaceOccProb >= dominantOccProb * 1.5f
+            clearFaceOccProb >= dominantOccProb * 1.5f)
     }
 
     /**

@@ -768,11 +768,11 @@ data class UserPreferences(
     val lockHiddenAlbums: Boolean = false,
     val skipYoungChildrenInPeople: Boolean = false,
     val enabledPetSpecies: Set<String> = DEFAULT_ENABLED_PET_SPECIES,
-    val qwenSceneReasoningEnabled: Boolean = false,
+    val qwenSceneReasoningEnabled: Boolean = true,
     val qwenChargingOnly: Boolean = true,
     // Null preserves previously imported AdaFace models without opting new installs in.
     val adaFaceEnabled: Boolean? = null,
-    val lvFaceVerifierEnabled: Boolean = false,
+    val lvFaceVerifierEnabled: Boolean = true,
     // Opt-in read-only JSON audit export for ADB diagnostics (never modifies photos or DB rows).
     val developerAiDiagnostics: Boolean = false
 ) {

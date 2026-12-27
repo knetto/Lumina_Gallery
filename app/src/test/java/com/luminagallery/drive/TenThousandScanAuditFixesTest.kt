@@ -1108,7 +1108,7 @@ class TenThousandScanAuditFixesTest {
         assertTrue("SmartRecognitionManager must expose full-table zero-VLM scrubber", mgrSource.contains("suspend fun pruneAllResolvedPendingVlmReviews("))
         assertTrue("runDeferredQwenRoleReviewPass must enforce a safe wall-clock slice budget", mgrSource.contains("maxWallClockMs: Long = 6L * 60L * 1000L"))
         assertTrue("SmartLibraryScanWorker must reschedule on JobScheduler preemption instead of silently dropping queue", workerSource.contains("KEY_BYPASS_SCAN_PAUSE") && workerSource.contains("PassEnd.INTERRUPTED"))
-        assertTrue("SettingsScreen must offer 1-tap Review Qwen queue now action", settingsSource.contains("Review Qwen queue now"))
+        assertTrue("SettingsScreen must offer 1-tap automatic Qwen queue trigger", settingsSource.contains("viewModel.runQwenReviewNow()"))
     }
 
     // -------------------------------------------------------------------------

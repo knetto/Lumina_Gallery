@@ -68,10 +68,12 @@ class PreferencesManager(private val context: Context) {
             lockHiddenAlbums = prefs[KEY_LOCK_HIDDEN_ALBUMS] ?: false,
             skipYoungChildrenInPeople = prefs[KEY_SKIP_YOUNG_CHILDREN_IN_PEOPLE] ?: false,
             enabledPetSpecies = decodeEnabledPetSpecies(prefs[KEY_ENABLED_PET_SPECIES]),
-            qwenSceneReasoningEnabled = prefs[KEY_QWEN_SCENE_REASONING_ENABLED] ?: false,
-            qwenChargingOnly = prefs[KEY_QWEN_CHARGING_ONLY] ?: true,
+            // Auto-managed optimal AI pipeline: always enable Qwen (charging-only thermal guard)
+            // and LVFace-S verifier on eligible hardware so upgraders never stay stuck on stale toggles.
+            qwenSceneReasoningEnabled = true,
+            qwenChargingOnly = true,
             adaFaceEnabled = prefs[KEY_ADAFACE_ENABLED],
-            lvFaceVerifierEnabled = prefs[KEY_LVFACE_VERIFIER_ENABLED] ?: false,
+            lvFaceVerifierEnabled = true,
             developerAiDiagnostics = prefs[KEY_DEVELOPER_AI_DIAGNOSTICS] ?: false
         ).also { latestPreferences = it }
     }
