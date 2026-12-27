@@ -53,6 +53,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -527,7 +528,8 @@ internal object PeopleReviewDeckEngine {
 
     fun pruneAfterMergeAccepted(
         remaining: List<PeopleReviewDeckItem>,
-        accepted: PersonMergeSuggestionUi
+        accepted: PersonMergeSuggestionUi,
+        verifiedCollageIds: Set<String> = emptySet()
     ): List<PeopleReviewDeckItem> {
         if (remaining.isEmpty()) return emptyList()
         val targetId = accepted.target.personId
@@ -563,13 +565,13 @@ internal object PeopleReviewDeckEngine {
                     val other = if (s.target.personId == sourceId) s.source else s.target
                     if (other.personId == targetId) continue
                     if (updatedTarget.isNamed && other.isNamed) continue
-                    if (other.photoIds.any { it in combinedPhotoIds }) continue
+                    if (other.photoIds.any { it !in verifiedCollageIds && it in combinedPhotoIds }) continue
                     val (newT, newS) = PeopleViewModel.orderMergeSuggestionPair(updatedTarget, other)
                     s.copy(target = newT, source = newS, memoryPairKey = null)
                 }
                 touchesTarget -> {
                     val other = if (s.target.personId == targetId) s.source else s.target
-                    if (other.photoIds.any { it in combinedPhotoIds }) continue
+                    if (other.photoIds.any { it !in verifiedCollageIds && it in combinedPhotoIds }) continue
                     val (newT, newS) = PeopleViewModel.orderMergeSuggestionPair(updatedTarget, other)
                     s.copy(target = newT, source = newS)
                 }
@@ -775,7 +777,10 @@ class PeopleViewModel(
         includeSinglePhotoPets = true
     )
 
-    @OptIn(ExperimentalCoroutinesApi::class)
+    @Volatile
+    private var latestVerifiedCollageIds: Set<String> = emptySet()
+
+    @OptIn(ExperimentalCoroutinesApi::class, kotlinx.coroutines.FlowPreview::class)
     private val rawMergeSuggestionsFlow = isPeopleScreenActiveFlow.flatMapLatest { active ->
         if (!active) {
             emptyFlow<Triple<List<PersonMergeSuggestionUi>, Map<String, PersonSummary>, Set<String>>>()
@@ -787,8 +792,20 @@ class PeopleViewModel(
                 smartRecognitionManager.rejectedMergePairsFlow,
                 smartRecognitionManager.qwenSuppressedMergePairsFlow
             ) { summaries, rawEntities, allFaces, rejectedPairs, qwenSuppressedPairs ->
+                listOf(summaries, rawEntities, allFaces, rejectedPairs, qwenSuppressedPairs)
+            }.debounce(250L).map { raw ->
+                @Suppress("UNCHECKED_CAST")
+                val summaries = raw[0] as List<PersonSummary>
+                @Suppress("UNCHECKED_CAST")
+                val rawEntities = raw[1] as List<PersonClusterEntity>
+                @Suppress("UNCHECKED_CAST")
+                val allFaces = raw[2] as List<LightFaceRow>
+                @Suppress("UNCHECKED_CAST")
+                val rejectedPairs = raw[3] as Set<String>
+                @Suppress("UNCHECKED_CAST")
+                val qwenSuppressedPairs = raw[4] as Set<String>
                 val nonHidden = summaries.filterNot { it.isHidden }
-                if (nonHidden.size < 2) return@combine Triple(emptyList(), emptyMap(), rejectedPairs)
+                if (nonHidden.size < 2) return@map Triple(emptyList(), emptyMap(), rejectedPairs)
                 val effectiveBlockedPairs = if (qwenSuppressedPairs.isEmpty()) rejectedPairs else rejectedPairs + qwenSuppressedPairs
                 val summaryById = nonHidden.associateBy { it.personId }
                 val entityById = rawEntities.associateBy { it.personId }
@@ -803,6 +820,7 @@ class PeopleViewModel(
                     emptyMap()
                 }
                 val verifiedCollageIds = smartRecognitionManager.loadVerifiedCollageItemIds()
+                latestVerifiedCollageIds = verifiedCollageIds
                 val cleanPhotoIdsByPerson = HashMap<String, HashSet<String>>(nonHidden.size)
                 for (lf in allFaces) {
                     val pid = lf.personId ?: continue
@@ -914,7 +932,11 @@ class PeopleViewModel(
                 Triple(suggestions, summaryById, effectiveBlockedPairs)
             }
         }
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(Dispatchers.Default).shareIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        replay = 1
+    )
 
     private val mergeSuggestionsFlow = combine(
         rawMergeSuggestionsFlow,
@@ -939,9 +961,10 @@ class PeopleViewModel(
                 refreshRetainedHead = { retained ->
                     val latestTarget = summaryById[retained.target.personId]
                     val latestSource = summaryById[retained.source.personId]
+                    val verifiedCollageIds = latestVerifiedCollageIds
                     val sharesPhoto = latestTarget != null && latestSource != null &&
                         latestTarget.photoIds.isNotEmpty() &&
-                        latestSource.photoIds.any { it in latestTarget.photoIds }
+                        latestSource.photoIds.any { it !in verifiedCollageIds && it in latestTarget.photoIds }
                     if (latestTarget != null && latestSource != null &&
                         !latestTarget.isHidden && !latestSource.isHidden &&
                         !(latestTarget.isNamed && latestSource.isNamed) &&
@@ -1331,10 +1354,11 @@ class PeopleViewModel(
             } else if (personById.isNotEmpty()) {
                 val liveT = personById[s.target.personId]
                 val liveS = personById[s.source.personId]
+                val verifiedCollageIds = latestVerifiedCollageIds
                 liveT == null || liveS == null ||
                     liveT.isHidden || liveS.isHidden ||
                     (liveT.isNamed && liveS.isNamed) ||
-                    liveT.photoIds.any { it in liveS.photoIds }
+                    liveT.photoIds.any { it !in verifiedCollageIds && it in liveS.photoIds }
             } else {
                 false
             }
@@ -1757,7 +1781,7 @@ class PeopleViewModel(
                     state = state,
                     actedKey = "merge_$pairKey",
                     keyOf = { it.deckKey },
-                    transformRemaining = { PeopleReviewDeckEngine.pruneAfterMergeAccepted(it, suggestion) }
+                    transformRemaining = { PeopleReviewDeckEngine.pruneAfterMergeAccepted(it, suggestion, latestVerifiedCollageIds) }
                 )
             }
             return
@@ -2152,12 +2176,50 @@ class PeopleViewModel(
         val source = visible.firstOrNull { it.personId == sourcePersonId } ?: return emptyList()
         val others = visible.filter { it.personId != sourcePersonId && it.isPet == source.isPet }
         if (others.isEmpty()) return emptyList()
+        val rawPersons = smartRecognitionManager.allPersonsFlow.value
+        val allFaces = smartRecognitionManager.allActiveLightFacesFlow.value
+        val entityById = rawPersons.associateBy { it.personId }
+        val verifiedCollageIds = latestVerifiedCollageIds
+        val companionsByPerson = SmartRecognitionManager.computeCompanionAdultCountsByPersonId(rawPersons, allFaces)
         return buildRankedCombineCandidates(
             current = source,
             sameKindOthers = others,
-            rawPersons = smartRecognitionManager.allPersonsFlow.value,
-            allFaces = smartRecognitionManager.allActiveLightFacesFlow.value,
-            rejectedPairs = smartRecognitionManager.rejectedMergePairsFlow.value
+            rawPersons = rawPersons,
+            allFaces = allFaces,
+            rejectedPairs = smartRecognitionManager.rejectedMergePairsFlow.value,
+            precomputedCompanionsByPerson = companionsByPerson,
+            precomputedCandidateProvider = { summary ->
+                val entity = entityById[summary.personId] ?: return@buildRankedCombineCandidates null
+                val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
+                if (centroid.isEmpty()) return@buildRankedCombineCandidates null
+                val protos = if (entity.prototypesBlob.isNotEmpty()) {
+                    FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+                } else emptyList()
+                val negatives = if (entity.negativePrototypesBlob.isNotEmpty()) {
+                    FaceClusteringEngine.decodeNegativePrototypes(entity.negativePrototypesBlob)
+                } else emptyList()
+                val cleanPhotoIds = if (verifiedCollageIds.isEmpty()) {
+                    summary.photoIds
+                } else {
+                    summary.photoIds.filterNotTo(HashSet()) { it in verifiedCollageIds }
+                }
+                FaceClusteringEngine.ClusterCandidate(
+                    personId = summary.personId,
+                    centroid = centroid,
+                    sampleCount = summary.photoCount,
+                    isNamed = summary.isNamed,
+                    photoIds = cleanPhotoIds,
+                    memoryId = entity.memoryId,
+                    entityKind = entity.entityKind,
+                    ageBand = FaceClusteringEngine.FaceAgeBand.fromStorageKey(entity.ageBand),
+                    minPhotoEpochMs = entity.minPhotoEpochMs,
+                    maxPhotoEpochMs = entity.maxPhotoEpochMs,
+                    prototypes = protos,
+                    negativePrototypes = negatives,
+                    companionAdultCounts = companionsByPerson[summary.personId].orEmpty(),
+                    embeddingModelVersion = entity.embeddingModelVersion
+                )
+            }
         )
     }
 
@@ -3518,7 +3580,11 @@ class PersonDetailViewModel(
         val net = networkMonitor.networkState.value
         val mediaById = initialVisibleMediaById
         val visibleIds = mediaById.keys
-        val allPersons = smartRecognitionManager.computeVisiblePersonsSync(visibleIds, includeHidden = true)
+        val allPersons = smartRecognitionManager.computeVisiblePersonsSync(
+            visibleIds,
+            includeHidden = true,
+            includeSinglePhotoPets = true
+        )
         val personById = allPersons.associateBy { it.personId }
         val current = personById[personId]
         val others = allPersons.filter { it.personId != personId && !it.isHidden && PeopleViewModel.isPrimaryVisibleGroup(it) }
@@ -3555,7 +3621,8 @@ class PersonDetailViewModel(
                 val other = personById[otherId] ?: return@mapNotNull null
                 if (other.isHidden || other.isPet != current.isPet) return@mapNotNull null
                 if (current.isNamed && other.isNamed) return@mapNotNull null
-                if (current.photoIds.any { it in other.photoIds }) return@mapNotNull null
+                val detailCollages = smartRecognitionManager.loadVerifiedCollageItemIds()
+                if (current.photoIds.any { it !in detailCollages && it in other.photoIds }) return@mapNotNull null
                 PersonMergeSuggestionUi(
                     target = current,
                     source = other,
@@ -4192,6 +4259,7 @@ class PersonDetailViewModel(
             name = suggestion.target.name.ifBlank { suggestion.source.name },
             isFavorite = suggestion.target.isFavorite || suggestion.source.isFavorite
         )
+        val detailCollageIds = smartRecognitionManager.loadVerifiedCollageItemIds()
         val nextFolderDeck = folderDeckStateFlow.updateAndGet { state ->
             val advanced = PeopleReviewDeckEngine.onTapAdvance(
                 state = state,
@@ -4204,7 +4272,7 @@ class PersonDetailViewModel(
                             null
                         } else if (item.source.personId == targetId ||
                             item.source.personId == sourceId ||
-                            item.source.photoIds.any { it in combinedPhotoIds }
+                            item.source.photoIds.any { it !in detailCollageIds && it in combinedPhotoIds }
                         ) {
                             null
                         } else {
@@ -4227,7 +4295,7 @@ class PersonDetailViewModel(
                         item.source.personId == sourceId ||
                         item.source.personId in inFlight ||
                         item.target.personId in inFlight ||
-                        item.source.photoIds.any { it in combinedPhotoIds }
+                        item.source.photoIds.any { it !in detailCollageIds && it in combinedPhotoIds }
                     ) null else item.copy(target = updatedTarget)
                 }
                 if (remainingLive.isNotEmpty()) {

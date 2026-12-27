@@ -192,8 +192,21 @@ internal object PhotoExifSignalExtractor {
     private const val MAX_TAIL_SCAN_BYTES = 512 * 1024
     private const val MAX_GDEPTH_DECODE_DIM = 192
 
-    private val fastHeaderBuf = ThreadLocal.withInitial { ByteArray(FAST_EXIF_HEADER_BYTES) }
-    private val xmpHeaderBuf = ThreadLocal.withInitial { ByteArray(MAX_XMP_SCAN_BYTES) }
+    private val fastHeaderPool = java.util.concurrent.ArrayBlockingQueue<ByteArray>(2)
+    private val xmpHeaderPool = java.util.concurrent.ArrayBlockingQueue<ByteArray>(2)
+
+    private inline fun <T> withPooledBuffer(
+        pool: java.util.concurrent.ArrayBlockingQueue<ByteArray>,
+        size: Int,
+        block: (ByteArray) -> T
+    ): T {
+        val buf = pool.poll() ?: ByteArray(size)
+        return try {
+            block(buf)
+        } finally {
+            pool.offer(buf)
+        }
+    }
 
     fun extractFromLocalUri(context: Context, uri: Uri, extractGDepth: Boolean = true): PhotoExifSignals =
         runCatching {
@@ -327,20 +340,40 @@ internal object PhotoExifSignalExtractor {
         // Scan forward from the depth marker for an embedded JPEG (FF D8 FF) or PNG (89 50 4E 47) payload
         var i = markerPos
         while (i < bounded - 16) {
-            // Embedded JPEG SOI (FF D8 FF) .. EOI (FF D9)
+            // Embedded JPEG SOI (FF D8 FF) .. EOI (FF D9) skipping nested EXIF thumbnails before SOS (FF DA)
             if ((tail[i].toInt() and 0xFF) == 0xFF &&
                 (tail[i + 1].toInt() and 0xFF) == 0xD8 &&
                 (tail[i + 2].toInt() and 0xFF) == 0xFF
             ) {
-                var j = i + 4
+                var j = i + 2
+                var seenSos = false
+                var foundEnd = -1
                 while (j < bounded - 1) {
-                    if ((tail[j].toInt() and 0xFF) == 0xFF && (tail[j + 1].toInt() and 0xFF) == 0xD9) {
-                        val end = j + 2
-                        if (end - i >= 64) return i until end
-                        break
+                    if ((tail[j].toInt() and 0xFF) == 0xFF) {
+                        val marker = tail[j + 1].toInt() and 0xFF
+                        if (!seenSos) {
+                            if (marker == 0xDA) {
+                                seenSos = true
+                                j += 2
+                                continue
+                            } else if (marker == 0xD9) {
+                                foundEnd = j + 2
+                                break
+                            } else if (marker != 0x00 && marker != 0xFF && marker !in 0xD0..0xD8 && j + 3 < bounded) {
+                                val segLen = ((tail[j + 2].toInt() and 0xFF) shl 8) or (tail[j + 3].toInt() and 0xFF)
+                                if (segLen >= 2 && j + 2 + segLen <= bounded) {
+                                    j += 2 + segLen
+                                    continue
+                                }
+                            }
+                        } else if (marker == 0xD9) {
+                            foundEnd = j + 2
+                            break
+                        }
                     }
                     j++
                 }
+                if (foundEnd > 0 && foundEnd - i >= 64) return i until foundEnd
             }
             // Embedded PNG signature .. IEND (49 45 4E 44 AE 42 60 82)
             if ((tail[i].toInt() and 0xFF) == 0x89 &&
@@ -398,12 +431,15 @@ internal object PhotoExifSignalExtractor {
             } else decoded
         } else decoded
         return try {
+            val boundedTail = length.coerceIn(0, tail.size)
+            val isLinearRange = containsAsciiBytes(tail, boundedTail, RANGE_LINEAR_MARKER)
             val w = bmp.width
             val h = bmp.height
             val pixels = IntArray(w * h)
             bmp.getPixels(pixels, 0, w, 0, 0, w, h)
             val depth = FloatArray(w * h) { idx ->
-                ((pixels[idx] shr 16) and 0xFF) / 255f
+                val lum = ((pixels[idx] shr 16) and 0xFF) / 255f
+                if (isLinearRange) 1f - lum else lum
             }
             if (!DepthSubjectScorer.normalizeDepthMapInPlace(depth)) return null
             DepthSubjectEngine.DepthMap(values = depth, width = w, height = h, isHardwareDepth = true)
@@ -495,18 +531,17 @@ internal object PhotoExifSignalExtractor {
     private fun extractFromStreamSinglePassWithRotation(
         input: InputStream,
         extractGDepth: Boolean
-    ): Triple<PhotoExifSignals, Int, Boolean> {
-        val fastBuf = fastHeaderBuf.get() ?: ByteArray(FAST_EXIF_HEADER_BYTES)
+    ): Triple<PhotoExifSignals, Int, Boolean> = withPooledBuffer(fastHeaderPool, FAST_EXIF_HEADER_BYTES) { fastBuf ->
         var firstRead = 0
         while (firstRead < fastBuf.size) {
             val n = input.read(fastBuf, firstRead, fastBuf.size - firstRead)
             if (n <= 0) break
             firstRead += n
         }
-        if (firstRead < 16) return Triple(PhotoExifSignals(), 0, false)
+        if (firstRead < 16) return@withPooledBuffer Triple(PhotoExifSignals(), 0, false)
         val exif = runCatching {
             ExifInterface(java.io.ByteArrayInputStream(fastBuf, 0, firstRead))
-        }.getOrNull() ?: return Triple(PhotoExifSignals(), 0, false)
+        }.getOrNull() ?: return@withPooledBuffer Triple(PhotoExifSignals(), 0, false)
         val dqtSum = parseJpegDqtLumaSum(fastBuf, firstRead)
         val signals = parseExif(exif).let { s ->
             if (dqtSum > 0) s.copy(jpegDqtLumaSum = dqtSum) else s
@@ -525,7 +560,7 @@ internal object PhotoExifSignalExtractor {
         val rot = exif.rotationDegrees
         val flipped = exif.isFlipped
         if (!extractGDepth || !containsXmpOrDepthMarker(fastBuf, firstRead)) {
-            return Triple(mergedSignals, rot, flipped)
+            return@withPooledBuffer Triple(mergedSignals, rot, flipped)
         }
 
         val depthMap = if (firstRead < FAST_EXIF_HEADER_BYTES) {
@@ -536,25 +571,26 @@ internal object PhotoExifSignalExtractor {
                 isFlipped = flipped
             )
         } else {
-            val fullBuf = xmpHeaderBuf.get() ?: ByteArray(MAX_XMP_SCAN_BYTES)
-            System.arraycopy(fastBuf, 0, fullBuf, 0, firstRead)
-            var total = firstRead
-            while (total < fullBuf.size) {
-                val n = input.read(fullBuf, total, fullBuf.size - total)
-                if (n <= 0) break
-                total += n
+            withPooledBuffer(xmpHeaderPool, MAX_XMP_SCAN_BYTES) { fullBuf ->
+                System.arraycopy(fastBuf, 0, fullBuf, 0, firstRead)
+                var total = firstRead
+                while (total < fullBuf.size) {
+                    val n = input.read(fullBuf, total, fullBuf.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                extractGDepthMapFromBytes(
+                    header = fullBuf,
+                    total = total,
+                    rotationDegrees = rot,
+                    isFlipped = flipped
+                )
             }
-            extractGDepthMapFromBytes(
-                header = fullBuf,
-                total = total,
-                rotationDegrees = rot,
-                isFlipped = flipped
-            )
         }
         val finalSignals = if (depthMap != null) {
             mergedSignals.copy(hardwareDepthMap = depthMap, isHardwarePortraitMode = true)
         } else mergedSignals
-        return Triple(finalSignals, rot, flipped)
+        Triple(finalSignals, rot, flipped)
     }
 
     internal fun containsXmpOrDepthMarker(bytes: ByteArray, length: Int): Boolean {
@@ -810,6 +846,7 @@ internal object PhotoExifSignalExtractor {
         indexOfAsciiBytes(buf, len, needle, 0) >= 0
 
     private val XMP_NS_MARKER = "http://ns.adobe.com/xap/".toByteArray(Charsets.US_ASCII)
+    private val RANGE_LINEAR_MARKER = "RangeLinear".toByteArray(Charsets.US_ASCII)
     private val GDEPTH_SHORT_MARKER = "GDepth".toByteArray(Charsets.US_ASCII)
     private val DEPTHMAP_MARKER = "DepthMap".toByteArray(Charsets.US_ASCII)
     private val SAMSUNG_DEPTHMAP_DATA_MARKER = "DepthMap_Data".toByteArray(Charsets.US_ASCII)

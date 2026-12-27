@@ -518,10 +518,10 @@ internal class FaceGazeEngine(private val context: Context) {
                 OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, SIZE.toLong(), SIZE.toLong())).use { tensor ->
                     sess.run(mapOf(pIn to tensor)).use { result ->
                         val yt = (result.get("yaw").orElse(null) as? OnnxTensor)
-                            ?: (result.get(0).value as? OnnxTensor)
+                            ?: (result.get(0) as? OnnxTensor)
                             ?: return@use null
                         val pt = (result.get("pitch").orElse(null) as? OnnxTensor)
-                            ?: (if (result.size() > 1) result.get(1).value as? OnnxTensor else null)
+                            ?: (if (result.size() > 1) result.get(1) as? OnnxTensor else null)
                             ?: return@use null
                         val yArr = extractFloatArray(yt) ?: return@use null
                         val pArr = extractFloatArray(pt) ?: return@use null
@@ -583,14 +583,15 @@ internal class FaceGazeEngine(private val context: Context) {
         box: PersonMemoryEngine.FaceBox,
         eyeOpenProb: Float = -1f,
         absHeadYawDeg: Float = Float.NaN,
-        effectiveFocal35mm: Float = -1f
+        effectiveFocal35mm: Float = -1f,
+        rollDegrees: Float = 0f
     ): FaceGazeScorer.GazePrediction? {
         if (!box.isValidBox || source.width < 16 || source.height < 16) return null
         val detector = ensureSession() ?: return null
         return try {
+            val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
             val bounds = FaceGazeScorer.computePaddedSquareCropBounds(box, source.width, source.height)
             val srcRect = Rect(bounds[0], bounds[1], bounds[2], bounds[3])
-            val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
             work.canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
             work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
 
@@ -615,10 +616,10 @@ internal class FaceGazeEngine(private val context: Context) {
             OnnxTensor.createTensor(env, work.channels, longArrayOf(1L, 3L, SIZE.toLong(), SIZE.toLong())).use { tensor ->
                 detector.run(mapOf(inputName to tensor)).use { result ->
                     val yawTensor = (result.get("yaw").orElse(null) as? OnnxTensor)
-                        ?: (result.get(0).value as? OnnxTensor)
+                        ?: (result.get(0) as? OnnxTensor)
                         ?: return null
                     val pitchTensor = (result.get("pitch").orElse(null) as? OnnxTensor)
-                        ?: (if (result.size() > 1) result.get(1).value as? OnnxTensor else null)
+                        ?: (if (result.size() > 1) result.get(1) as? OnnxTensor else null)
                         ?: return null
                     val yawLogits = extractFloatArray(yawTensor) ?: return null
                     val pitchLogits = extractFloatArray(pitchTensor) ?: return null

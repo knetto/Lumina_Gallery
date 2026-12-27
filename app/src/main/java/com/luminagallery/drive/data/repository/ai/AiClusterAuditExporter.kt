@@ -192,10 +192,11 @@ object AiClusterAuditExporter {
         val facesByPerson = HashMap<String, MutableList<AuditFaceRow>>(nonHidden.size.coerceAtLeast(16))
         val photoFaceCounts = HashMap<String, Int>(input.faces.size / 2 + 1)
         for (f in input.faces) {
-            photoFaceCounts[f.itemId] = (photoFaceCounts[f.itemId] ?: 0) + 1
             val pid = f.personId ?: continue
-            if (pid in personById) {
-                facesByPerson.getOrPut(pid) { ArrayList(4) }.add(f)
+            val owner = personById[pid] ?: continue
+            facesByPerson.getOrPut(pid) { ArrayList(4) }.add(f)
+            if (!owner.isPet) {
+                photoFaceCounts[f.itemId] = (photoFaceCounts[f.itemId] ?: 0) + 1
             }
         }
 

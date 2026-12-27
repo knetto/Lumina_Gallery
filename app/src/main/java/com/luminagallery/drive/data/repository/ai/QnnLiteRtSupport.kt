@@ -50,7 +50,7 @@ internal object QnnLiteRtSupport {
             isLowRamDevice = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
         )
         if (canTryQnn) {
-            val prevState = OnnxRuntimeSupport.readAcceleratorProbeState(context, modelKey, BACKEND_TAG)
+            val prevState = OnnxRuntimeSupport.readAcceleratorProbeState(context, modelKey, BACKEND_TAG, modelSizeBytes)
             if (OnnxRuntimeSupport.shouldAttemptHardwareProbe(prevState)) {
                 val cap = if (quantizedInt8) {
                     QnnDelegate.Capability.HTP_RUNTIME_QUANTIZED
@@ -64,7 +64,7 @@ internal object QnnLiteRtSupport {
                 if (hasCap && !nativeDir.isNullOrBlank()) {
                     if (prevState == OnnxRuntimeSupport.AcceleratorProbeState.UNTESTED) {
                         OnnxRuntimeSupport.writeAcceleratorProbeStateSync(
-                            context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.PENDING
+                            context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.PENDING, modelSizeBytes
                         )
                     }
                     var delegate: QnnDelegate? = null
@@ -122,7 +122,7 @@ internal object QnnLiteRtSupport {
                         if (verified) {
                             if (prevState != OnnxRuntimeSupport.AcceleratorProbeState.VERIFIED_OK) {
                                 OnnxRuntimeSupport.writeAcceleratorProbeStateSync(
-                                    context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.VERIFIED_OK
+                                    context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.VERIFIED_OK, modelSizeBytes
                                 )
                             }
                             activeModelKeys.add(modelKey)
@@ -132,7 +132,7 @@ internal object QnnLiteRtSupport {
                             runCatching { qnnInterpreter.close() }
                             runCatching { delegate.close() }
                             OnnxRuntimeSupport.writeAcceleratorProbeStateSync(
-                                context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.BLOCKED
+                                context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.BLOCKED, modelSizeBytes
                             )
                             Log.w(TAG, "LiteRT QNN HTP probe failed parity/speed for $modelKey; falling back to XNNPACK CPU")
                         }
@@ -140,9 +140,17 @@ internal object QnnLiteRtSupport {
                         if (err is VirtualMachineError && err !is OutOfMemoryError) throw err
                         runCatching { qnnInterpreter?.close() }
                         runCatching { delegate?.close() }
-                        OnnxRuntimeSupport.writeAcceleratorProbeStateSync(
-                            context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.BLOCKED
-                        )
+                        if (err is OutOfMemoryError) {
+                            if (prevState == OnnxRuntimeSupport.AcceleratorProbeState.UNTESTED) {
+                                OnnxRuntimeSupport.writeAcceleratorProbeStateSync(
+                                    context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.UNTESTED, modelSizeBytes
+                                )
+                            }
+                        } else {
+                            OnnxRuntimeSupport.writeAcceleratorProbeStateSync(
+                                context, modelKey, BACKEND_TAG, OnnxRuntimeSupport.AcceleratorProbeState.BLOCKED, modelSizeBytes
+                            )
+                        }
                         Log.d(TAG, "LiteRT QNN HTP fallback for $modelKey (${err.message}); using XNNPACK CPU")
                     }
                 }

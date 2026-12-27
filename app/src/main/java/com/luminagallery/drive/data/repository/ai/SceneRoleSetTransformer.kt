@@ -732,21 +732,27 @@ internal object SceneRoleSetTransformer {
         rawEdge: FloatArray,
         nFaces: Int
     ): Pair<FloatArray, FloatArray> {
+        fun sanitizeNorm(raw: Float, mean: Float, std: Float): Float {
+            if (!raw.isFinite() || !mean.isFinite() || !std.isFinite()) return 0f
+            val denom = if (abs(std) < 1e-4f) 1f else std
+            val z = (raw - mean) / denom
+            return if (z.isFinite()) z.coerceIn(-6f, 6f) else 0f
+        }
         val xfStd = FloatArray(nFaces * w.dFace)
         for (i in 0 until nFaces) {
             val off = i * w.dFace
             for (d in 0 until w.dFace) {
-                xfStd[off + d] = ((rawFace[off + d] - w.faceMean[d]) / w.faceStd[d]).coerceIn(-6f, 6f)
+                xfStd[off + d] = sanitizeNorm(rawFace[off + d], w.faceMean[d], w.faceStd[d])
             }
         }
         val xsStd = FloatArray(w.dScene) { d ->
-            ((rawScene[d] - w.sceneMean[d]) / w.sceneStd[d]).coerceIn(-6f, 6f)
+            sanitizeNorm(rawScene[d], w.sceneMean[d], w.sceneStd[d])
         }
         val eeStd = FloatArray(nFaces * nFaces * w.dEdge)
         for (idx in 0 until nFaces * nFaces) {
             val off = idx * w.dEdge
             for (d in 0 until w.dEdge) {
-                eeStd[off + d] = ((rawEdge[off + d] - w.edgeMean[d]) / w.edgeStd[d]).coerceIn(-6f, 6f)
+                eeStd[off + d] = sanitizeNorm(rawEdge[off + d], w.edgeMean[d], w.edgeStd[d])
             }
         }
         val mCount = w.models.size

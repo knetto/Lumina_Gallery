@@ -89,7 +89,8 @@ final class FaceBackboneReplay {
         }
         int checked = 0, accepted = 0;
         if (verifier != null) {
-            for (var pair : ENGINE.findAdaFaceConsolidationCandidates(new ArrayList<>(profiles.values()), Set.of(), 24)) {
+            boolean useLvVerifier = label.startsWith("ada101_lvs");
+            for (var pair : ENGINE.findAdaFaceConsolidationCandidates(new ArrayList<>(profiles.values()), Set.of(), 48, null, true)) {
                 var a = groups.get(pair.getTargetPersonId());
                 var b = groups.get(pair.getSourcePersonId());
                 if (a == null || b == null) continue;
@@ -100,8 +101,13 @@ final class FaceBackboneReplay {
                         best = Math.max(best, ENGINE.cosineSimilarity(verifier[i], verifier[j]));
                     }
                 }
-                if (ENGINE.shouldAutoMergeWithAdaFaceConsensus(pair.getGlintSimilarity(), best, false)) {
+                boolean ok = useLvVerifier
+                        ? ENGINE.shouldAutoMergeWithLvFaceConsensus(pair.getGlintSimilarity(), best, false)
+                        : ENGINE.shouldAutoMergeWithAdaFaceConsensus(pair.getGlintSimilarity(), best, false);
+                if (ok) {
                     a.addAll(groups.remove(pair.getSourcePersonId()));
+                    profiles.remove(pair.getSourcePersonId());
+                    profiles.put(pair.getTargetPersonId(), profile(pair.getTargetPersonId(), a, x, modelVersion, false));
                     accepted++;
                 }
             }
@@ -239,8 +245,9 @@ final class FaceBackboneReplay {
             String name = at >= 0 ? spec.substring(0, at) : spec;
             int ver = at >= 0 ? Integer.parseInt(spec.substring(at + 1)) : 0;
             boolean both = name.equals("both");
-            var x = read(root, both ? "glint" : name);
-            var verifier = both ? read(root, "ada") : null;
+            boolean adaLv = name.equals("ada101_lvs");
+            var x = read(root, adaLv ? "ada101fp16" : (both ? "glint" : name));
+            var verifier = adaLv ? read(root, "lvs") : (both ? read(root, "ada") : null);
             for (int seed = 1; seed <= 3; seed++) {
                 run(spec, x, verifier, ver, seed, 0, 70, 8);
                 run(spec, x, verifier, ver, seed, 560, 83, 6);

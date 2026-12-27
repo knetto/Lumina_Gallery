@@ -423,6 +423,7 @@ class CloudProfileSyncManager(
     private val collectionDao = database.albumCollectionDao()
     private val extrasDao = database.galleryExtrasDao()
     private val smartDao = database.smartRecognitionDao()
+    private val driveItemDao = database.driveItemDao()
 
     private val _status = MutableStateFlow(CloudProfileSyncStatus())
     val status: StateFlow<CloudProfileSyncStatus> = _status.asStateFlow()
@@ -825,7 +826,10 @@ class CloudProfileSyncManager(
                         extrasDao.observeAllAnnotations(),
                         extrasDao.observeAllAlbumViewPrefs(),
                         extrasDao.observeLockedAlbumIds(),
-                        smartDao.observeAllSavedPersonMemories(),
+                        combine(
+                            smartDao.observeAllSavedPersonMemories(),
+                            smartDao.observeAllSavedPersonAnchors()
+                        ) { _, _ -> Unit },
                         smartDao.observeAllRejectedMerges()
                     ) { _, _, _, _, _ -> Unit }
                 ) { _, _, _, _, _ -> Unit }
@@ -855,7 +859,23 @@ class CloudProfileSyncManager(
                             return@withLock
                         }
                         runCatching {
-                            val uploadedAt = uploadSnapshotLocked(freshSnapshot)
+                            val localLastSync = preferencesManager.getLastCloudProfileSyncMs()
+                            val remote = fetchRemoteProfile()
+                            if (sessionGeneration.get() != gen) return@runCatching
+                            val snapshotToUpload = if (remote != null && remote.second.updatedAtEpochMs > localLastSync + 2_000L) {
+                                cachedAppDataFileId = remote.first
+                                val merged = mergeSnapshots(
+                                    local = freshSnapshot,
+                                    remote = remote.second,
+                                    preferLocalConflicts = true
+                                )
+                                applySnapshotLocally(merged)
+                                merged
+                            } else {
+                                if (remote != null) cachedAppDataFileId = remote.first
+                                freshSnapshot
+                            }
+                            val uploadedAt = uploadSnapshotLocked(snapshotToUpload)
                             if (sessionGeneration.get() == gen) {
                                 _status.value = _status.value.copy(
                                     isSyncing = false,
@@ -899,7 +919,23 @@ class CloudProfileSyncManager(
                         if (sessionGeneration.get() != gen) return@withLock
                         if (!preferencesManager.getCloudProfileDirty()) return@withLock
                         runCatching {
-                            val uploadedAt = uploadSnapshotLocked()
+                            val localLastSync = preferencesManager.getLastCloudProfileSyncMs()
+                            val remote = fetchRemoteProfile()
+                            if (sessionGeneration.get() != gen) return@runCatching
+                            val snapshotToUpload = if (remote != null && remote.second.updatedAtEpochMs > localLastSync + 2_000L) {
+                                cachedAppDataFileId = remote.first
+                                val merged = mergeSnapshots(
+                                    local = buildLocalSnapshot(),
+                                    remote = remote.second,
+                                    preferLocalConflicts = true
+                                )
+                                applySnapshotLocally(merged)
+                                merged
+                            } else {
+                                if (remote != null) cachedAppDataFileId = remote.first
+                                buildLocalSnapshot()
+                            }
+                            val uploadedAt = uploadSnapshotLocked(snapshotToUpload)
                             if (sessionGeneration.get() == gen) {
                                 _status.value = _status.value.copy(
                                     isSyncing = false,
@@ -966,16 +1002,24 @@ class CloudProfileSyncManager(
         val existingViewPrefIds = extrasDao.getAllAlbumViewPrefs().mapTo(HashSet()) { it.albumId }
         val localMedia = localMediaRepository.getCachedAllMedia()
 
+        val remainingLayouts = mutableListOf<CloudAlbumLayout>()
         val layoutsToInsert = mutableListOf<AlbumLayoutEntity>()
         for (rule in pending.layouts) {
             val parentId = rule.parentCollectionId
-            if (parentId != null && parentId !in existingCollectionIds) continue
+            if (parentId != null && parentId !in existingCollectionIds) {
+                remainingLayouts.add(rule)
+                continue
+            }
             val matchedBucketId = LocalAlbumCloudMatcher.resolveTargetBucketId(
                 savedBucketId = rule.itemId,
                 savedRelativePath = rule.localRelativePath,
                 savedFolderName = rule.localFolderName,
                 localAlbums = localAlbums
-            ) ?: continue
+            )
+            if (matchedBucketId == null) {
+                remainingLayouts.add(rule)
+                continue
+            }
             if (matchedBucketId !in existingLayoutIds) {
                 layoutsToInsert.add(
                     AlbumLayoutEntity(
@@ -989,6 +1033,7 @@ class CloudProfileSyncManager(
             }
         }
 
+        val remainingHidden = mutableListOf<CloudHiddenAlbum>()
         val hiddenToInsert = mutableListOf<HiddenAlbumEntity>()
         val now = System.currentTimeMillis()
         for (rule in pending.hiddenAlbums) {
@@ -997,13 +1042,18 @@ class CloudProfileSyncManager(
                 savedRelativePath = rule.localRelativePath,
                 savedFolderName = rule.localFolderName,
                 localAlbums = localAlbums
-            ) ?: continue
+            )
+            if (matchedBucketId == null) {
+                remainingHidden.add(rule)
+                continue
+            }
             if (matchedBucketId !in existingHiddenIds) {
                 hiddenToInsert.add(HiddenAlbumEntity(albumId = matchedBucketId, hiddenAtEpochMs = now))
                 existingHiddenIds.add(matchedBucketId)
             }
         }
 
+        val remainingLocked = mutableListOf<CloudHiddenAlbum>()
         val lockedToInsert = mutableListOf<LockedAlbumEntity>()
         for (rule in pending.lockedAlbums) {
             val matchedBucketId = LocalAlbumCloudMatcher.resolveTargetBucketId(
@@ -1011,7 +1061,11 @@ class CloudProfileSyncManager(
                 savedRelativePath = rule.localRelativePath,
                 savedFolderName = rule.localFolderName,
                 localAlbums = localAlbums
-            ) ?: continue
+            )
+            if (matchedBucketId == null) {
+                remainingLocked.add(rule)
+                continue
+            }
             if (matchedBucketId !in existingLockedIds) {
                 lockedToInsert.add(LockedAlbumEntity(albumId = matchedBucketId, lockedAtEpochMs = now))
                 existingLockedIds.add(matchedBucketId)
@@ -1209,6 +1263,28 @@ class CloudProfileSyncManager(
                     buildLocalSnapshot().contentFingerprint(json)
                 }.getOrNull()
             }
+        }
+        // Always consume matched pending rules (especially locked/hidden albums!) so unlocking or
+        // unhiding an album later can NEVER be reverted 600ms later by stale pending cloud rules!
+        val consumedAny = remainingLayouts.size != pending.layouts.size ||
+            remainingHidden.size != pending.hiddenAlbums.size ||
+            remainingLocked.size != pending.lockedAlbums.size
+        if (consumedAny) {
+            val updatedPending = pending.copy(
+                layouts = remainingLayouts,
+                hiddenAlbums = remainingHidden,
+                lockedAlbums = remainingLocked
+            )
+            val isEmpty = updatedPending.layouts.isEmpty() &&
+                updatedPending.hiddenAlbums.isEmpty() &&
+                updatedPending.lockedAlbums.isEmpty() &&
+                updatedPending.customAlbumCovers.isEmpty() &&
+                updatedPending.mediaAnnotations.isEmpty() &&
+                updatedPending.albumViewPrefs.isEmpty() &&
+                updatedPending.savedPeople.isEmpty()
+            preferencesManager.setPendingLocalCloudRulesJson(
+                if (isEmpty) "" else json.encodeToString(updatedPending)
+            )
         }
     }
 
@@ -1465,15 +1541,48 @@ class CloudProfileSyncManager(
         }
 
         // 10. Durable saved People memories (names, user-combined groups, favorites, hidden, covers, exclusions)
+        // Expand nested Drive descendants of locked/hidden folders so private vault items NEVER upload!
         val blockedFolderIds = (hiddenIds + lockedIds).toHashSet()
+        if (blockedFolderIds.isNotEmpty()) {
+            val driveFolders = runCatching { driveItemDao.getAllFoldersLightSync() }.getOrDefault(emptyList())
+            if (driveFolders.isNotEmpty()) {
+                val childrenByParent = HashMap<String, MutableList<String>>()
+                for (f in driveFolders) {
+                    val parent = f.parentId ?: continue
+                    childrenByParent.getOrPut(parent) { ArrayList(2) }.add(f.id)
+                }
+                val queue = ArrayDeque<String>(blockedFolderIds)
+                while (queue.isNotEmpty()) {
+                    val curr = queue.removeFirst()
+                    for (child in childrenByParent[curr].orEmpty()) {
+                        if (blockedFolderIds.add(child)) queue.addLast(child)
+                    }
+                }
+            }
+        }
+        val driveParentById = if (blockedFolderIds.isNotEmpty()) {
+            runCatching {
+                driveItemDao.getAllNonTrashedMediaSync().associate { it.id to it.parentId }
+            }.getOrDefault(emptyMap())
+        } else emptyMap()
+        fun isBlockedItemId(itemId: String): Boolean {
+            if (itemId.startsWith("local_hidden_")) return true
+            val localItem = localMediaById[itemId]
+            if (localItem != null) {
+                return localItem.parentId in blockedFolderIds ||
+                    com.luminagallery.drive.data.local.HiddenLockedFolderManager.isHiddenFileUri(localItem.localContentUri)
+            }
+            val driveParent = driveParentById[itemId]
+            return driveParent != null && driveParent in blockedFolderIds
+        }
+
         val prevPendingPeopleById = previousPending.savedPeople.associateBy { it.memoryId }
         val allSavedMemories = smartDao.getAllSavedPersonMemories()
         val anchorsByMemory = smartDao.getAllSavedPersonAnchors().groupBy { it.memoryId }
         val cloudSavedPeople = mutableListOf<CloudSavedPerson>()
         for (mem in allSavedMemories) {
-            val rawAnchors = anchorsByMemory[mem.memoryId].orEmpty().filter { anc ->
-                val localItem = localMediaById[anc.itemId]
-                localItem == null || localItem.parentId !in blockedFolderIds
+            val rawAnchors = anchorsByMemory[mem.memoryId].orEmpty().filterNot { anc ->
+                isBlockedItemId(anc.itemId)
             }
             val positiveSelected = PersonMemoryEngine.selectBalancedPositiveAnchors(
                 anchors = rawAnchors.filterNot { it.isExcluded },
@@ -1531,7 +1640,7 @@ class CloudProfileSyncManager(
             val coverAnchor = if (!coverItemId.isNullOrBlank()) {
                 val isLocal = coverItemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX)
                 val mediaMeta = if (isLocal) localMediaById[coverItemId] else null
-                if (mediaMeta != null && mediaMeta.parentId in blockedFolderIds) {
+                if (isBlockedItemId(coverItemId)) {
                     null
                 } else {
                     CloudPersonFaceAnchor(
@@ -2246,8 +2355,10 @@ class CloudProfileSyncManager(
                     byId[p.memoryId] = if (existing == null) {
                         p
                     } else {
+                        // Key by (itemId, approxBox) WITHOUT isExcluded so contradictory positive
+                        // vs excluded anchors on the same face resolve cleanly in primary's favor!
                         val mergedAnchors = unionByKey(p.anchors, existing.anchors) { anc ->
-                            "${anc.itemId}|${anc.isExcluded}|${(anc.bboxLeft * 20).toInt()}_${(anc.bboxTop * 20).toInt()}"
+                            "${anc.itemId}|${(anc.bboxLeft * 20).toInt()}_${(anc.bboxTop * 20).toInt()}"
                         }
                         p.copy(
                             name = p.name.ifBlank { existing.name },

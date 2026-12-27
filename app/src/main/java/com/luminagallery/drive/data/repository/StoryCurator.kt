@@ -329,15 +329,16 @@ object StoryCurator {
             )
         }
 
-        // Pet Spotlights
-        val petPools = resolvedPeople
+        // Pet Spotlights (mirror humans: suppress unnamed pet spotlights once named pets exist)
+        val allPetPools = resolvedPeople
             .filter { it.person.isPet }
             .sortedWith(
                 compareByDescending<ResolvedPersonPool> { it.person.name.isNotBlank() }
                     .thenByDescending { it.person.isFavorite }
                     .thenByDescending { it.items.size }
             )
-            .take(8)
+        val namedPetPools = allPetPools.filter { it.person.name.isNotBlank() }
+        val petPools = (if (namedPetPools.isNotEmpty()) namedPetPools else allPetPools).take(8)
 
         val petStories = mutableListOf<GalleryStory>()
         petPools.forEach { pool ->
@@ -373,8 +374,12 @@ object StoryCurator {
             )
         }
 
-        // "Together" Duo Stories (named people / named pets who appear together in >= 3 photos)
-        val namedPools = (selectedHumans + petPools).filter { it.person.name.isNotBlank() }.take(8)
+        // "Together" Duo Stories (reserve up to 4 named pet slots so families with >= 8 named humans
+        // still get "Person & Pet" and "Pet & Pet" Together stories!)
+        val namedHumanPools = selectedHumans.filter { it.person.name.isNotBlank() }
+        val namedPetDuoPools = petPools.filter { it.person.name.isNotBlank() }.take(4)
+        val humanCap = (10 - namedPetDuoPools.size).coerceAtLeast(6)
+        val namedPools = namedHumanPools.take(humanCap) + namedPetDuoPools
         val duoCandidates = mutableListOf<Pair<Pair<ResolvedPersonPool, ResolvedPersonPool>, List<MediaItem>>>()
         for (i in 0 until namedPools.size) {
             val a = namedPools[i]

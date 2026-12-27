@@ -135,9 +135,10 @@ internal object BodyPoseOrientationScorer {
                 if (idxB > idxA) {
                     val cxj = faceCentersX[j] ?: continue
                     val dist = abs(cxj - cxi)
-                    if (dist in 0.05f..0.42f) {
-                        val dirIJ = cxj - cxi
-                        if (pi.headLeanX * dirIJ > 0.14f && pj.headLeanX * (-dirIJ) > 0.14f) {
+                    val sameDepthPlane = !(di in 0f..1f && dj in 0f..1f && abs(di - dj) > 0.10f)
+                    if (sameDepthPlane && dist in 0.05f..0.28f) {
+                        val signIJ = if (cxj > cxi) 1f else -1f
+                        if (pi.headLeanX * signIJ > 0.32f && pj.headLeanX * (-signIJ) > 0.32f) {
                             leanCounts[i] = (leanCounts[i] ?: 0) + 1
                             leanCounts[j] = (leanCounts[j] ?: 0) + 1
                         }
@@ -408,6 +409,7 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
             qnnDelegate = verified.qnnDelegate
             verified.interpreter.also { interpreter = it }
         } catch (oom: OutOfMemoryError) {
+            initAttempted = false
             Log.w(TAG, "MoveNet Lightning OOM — skipping torso pose cue", oom)
             null
         } catch (e: Exception) {
@@ -466,8 +468,9 @@ internal class BodyPoseOrientationEngine(private val context: Context) {
             // Pure arm/elbow/hip fragment: confident lower/limb body points, zero head keypoints.
             if (bodyKpsConf >= 3 && maxHeadKp < 0.18f) return true
             // Confident back-turned shoulders with no nose/eye visibility.
-            if (ls[2] >= 0.35f && rs[2] >= 0.35f && (ls[1] - rs[1]).let { kotlin.math.abs(it) < 0.35f }) {
-                val signedSpan = ls[0] - rs[0]
+            // MoveNet outputs [y, x, score]: index 0 is Y, index 1 is X.
+            if (ls[2] >= 0.35f && rs[2] >= 0.35f && (ls[0] - rs[0]).let { kotlin.math.abs(it) < 0.35f }) {
+                val signedSpan = ls[1] - rs[1]
                 if (signedSpan < -0.22f && maxFaceKp < 0.18f) return true
             }
             false

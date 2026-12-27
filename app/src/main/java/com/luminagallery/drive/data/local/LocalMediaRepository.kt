@@ -368,6 +368,14 @@ class LocalMediaRepository(
         }
     }
 
+    /**
+     * Optional hook notified immediately when local items are moved to Trash or permanently deleted
+     * directly, allowing AI recognition caches (`smart_photo_index`, `detected_faces`) to purge
+     * removed media immediately instead of waiting for the next periodic scan.
+     */
+    @Volatile
+    var onItemsRemovedFromActiveLibrary: ((List<String>) -> Unit)? = null
+
     fun observeAllLocalMedia(): Flow<List<MediaItem>> = sharedAllLocalMedia
 
     /** A limited permission or an unavailable provider cannot confirm a photo was deleted. */
@@ -387,7 +395,8 @@ class LocalMediaRepository(
             putString(ContentResolver.QUERY_ARG_SQL_SELECTION, filter)
             putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, types)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                // Exclude trashed items so MediaStore Trash photos are pruned from AI tables!
+                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_EXCLUDE)
                 putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
             }
         }
@@ -1116,6 +1125,10 @@ class LocalMediaRepository(
             latestTrashedMedia = updatedTrash
             _trashedLocalMedia.value = updatedTrash
             trashRefreshTrigger.value++
+            if (toTrash) {
+                val removedIds = items.map { it.id }
+                if (removedIds.isNotEmpty()) runCatching { onItemsRemovedFromActiveLibrary?.invoke(removedIds) }
+            }
             count
         }
     }
@@ -1149,6 +1162,7 @@ class LocalMediaRepository(
             latestTrashedMedia = remainingTrash
             _trashedLocalMedia.value = remainingTrash
             trashRefreshTrigger.value++
+            if (removedIds.isNotEmpty()) runCatching { onItemsRemovedFromActiveLibrary?.invoke(removedIds.toList()) }
             count
         }
     }

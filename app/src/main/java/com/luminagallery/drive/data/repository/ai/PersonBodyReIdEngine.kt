@@ -156,6 +156,7 @@ internal class PersonBodyReIdEngine(private val context: Context) {
                 }
                 session = created
             }.onFailure { err ->
+                if (err is OutOfMemoryError) initAttempted = false
                 Log.w(TAG, "Failed to initialize $ASSET_NAME: ${err.message}")
             }
             return session
@@ -341,6 +342,7 @@ internal class PersonBodyReIdEngine(private val context: Context) {
         synchronized(inferenceLock) {
             runCatching { session?.close() }
             session = null
+            OnnxRuntimeSupport.clearActiveModelKey(ASSET_NAME)
             reusablePixels = null
             reusableInputBuffer = null
             reusableInputArr = null

@@ -176,6 +176,24 @@ fun PersonAvatar(
                     modifier = Modifier.size((size * 0.17f).coerceIn(10.dp, 13.dp))
                 )
             }
+            if (isPet && size >= 44.dp) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .size((size * 0.26f).coerceIn(15.dp, 20.dp))
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.secondaryContainer)
+                        .border(1.2.dp, MaterialTheme.colorScheme.background, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Pets,
+                        contentDescription = "Pet",
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size((size * 0.16f).coerceIn(9.dp, 12.dp))
+                    )
+                }
+            }
         } else if (isPet && size >= 44.dp) {
             Box(
                 modifier = Modifier

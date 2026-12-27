@@ -189,14 +189,12 @@ class SmartLibraryScanWorker(
                 !smartRecognitionManager.isScanPausedByUser &&
                 smartRecognitionManager.hasPendingQwenReviewsForCharging()
             ) {
-                if (outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL) {
-                    SmartScanScheduler.scheduleQwenRoleReviewPass(
-                        context = applicationContext,
-                        requireCharging = smartRecognitionManager.qwenChargingOnly,
-                        keepExisting = true,
-                        initialDelayMinutes = 0L
-                    )
-                }
+                SmartScanScheduler.scheduleQwenRoleReviewPass(
+                    context = applicationContext,
+                    requireCharging = smartRecognitionManager.qwenChargingOnly,
+                    keepExisting = true,
+                    initialDelayMinutes = 0L
+                )
             }
             handleCompletedSlice(
                 outcome = outcome,

@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -379,6 +380,23 @@ class AiModelPackManager(
     private val verifiedIndexFile: File
         get() = File(modelsDir, VERIFIED_MANIFEST_FILE)
 
+    init {
+        // Auto-resume the main flagship AI model pack the moment unmetered Wi-Fi reconnects
+        // (mirroring observeOptionalPack / observeLvFacePack behavior).
+        scope.launch {
+            networkMonitor.networkState
+                .map { it.isOnline && it.isUnmeteredWifi }
+                .distinctUntilChanged()
+                .collect { onWifi ->
+                    if (!onWifi) return@collect
+                    val cur = _state.value
+                    if (cur is AiModelPackState.NeedsDownload || cur is AiModelPackState.Error) {
+                        checkAndSyncIfAppropriate()
+                    }
+                }
+        }
+    }
+
     // Each model has its own lifecycle. A connection change cancels the HTTP call before
     // collectLatest waits for the old writer, so two jobs never append to the same partial file.
     fun observeOptionalPack(qwen: Boolean, enabled: Flow<Boolean>) {
@@ -463,7 +481,7 @@ class AiModelPackManager(
     }
 
     suspend fun removeLvFacePack(): Boolean = withContext(Dispatchers.IO) {
-        if (_lvFaceState.value !is AiModelPackState.Ready) return@withContext false
+        if (_lvFaceState.value is AiModelPackState.Downloading) return@withContext false
         val removed = lvFaceSpecs.map { spec ->
             File(modelsDir, "${spec.fileName}.dlpart").delete()
             val f = File(modelsDir, spec.fileName)
@@ -484,7 +502,7 @@ class AiModelPackManager(
     /** Settings exposes this only for disabled packs. Keep user choices and review rows. */
     suspend fun removeOptionalPack(qwen: Boolean): Boolean = withContext(Dispatchers.IO) {
         val state = if (qwen) _qwenState else _adaState
-        if (state.value !is AiModelPackState.Ready) return@withContext false
+        if (state.value is AiModelPackState.Downloading) return@withContext false
         val files = if (qwen) QwenRoleReasonerEngine.QWEN_PACK_SPECS else adaSpecs
         val names = (files.map { it.fileName } + if (qwen) {
             listOf(QwenRoleReasonerEngine.MMPROJ_FILE_NAME, QwenRoleReasonerEngine.MMPROJ_Q8_FILE_NAME)

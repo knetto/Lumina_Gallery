@@ -63,6 +63,15 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             .build()
     }
 
+    private val healthClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .writeTimeout(2, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
     @Volatile
     private var activeProcess: Process? = null
 
@@ -286,6 +295,10 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 }
                 if (isServerHealthy(port)) {
                     if (useVulkanGpu && !runStartupLogprobsSelfTest(port)) {
+                        if (stopRequested) {
+                            stopSession()
+                            return false
+                        }
                         Log.w(TAG, "Vulkan GPU failed logprobs self-test — disabling Vulkan for this build and falling back to CPU")
                         markVulkanDisabledForBuild("failed startup logprobs self-test")
                         stopSession()
@@ -607,15 +620,14 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                     logprobsContent = lpContent,
                     expectedCount = totalFaces
                 )
-                if (activeUsingVulkan && !parsed.hasAnyRealLogprobs && parsed.probs.isNotEmpty()) {
+                if (activeUsingVulkan && !stopRequested && !parsed.hasAnyRealLogprobs && parsed.probs.isNotEmpty()) {
                     Log.w(TAG, "Vulkan session returned fallback-only probabilities without real logprobs on ${payload.itemId} — disabling Vulkan for this build and retrying on CPU")
                     markVulkanDisabledForBuild("missing real logprobs during inference")
                     stopSession()
                     if (!stopRequested && startSession(allowParallelBatching = false) && activePort > 0) {
-                        val cpuJpeg = if (payload.hasZoomedCropStrip) jpegBytes else jpegBytes
                         return executeSingleSomCallDetailed(
                             activePortNow = activePort,
-                            jpegBytes = cpuJpeg,
+                            jpegBytes = jpegBytes,
                             payload = payload,
                             focused = focused,
                             galleryPriors = galleryPriors,
@@ -628,7 +640,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "VLM inference error on ${payload.itemId}: ${e.message}")
             if (activeProcess?.isAlive != true) {
-                if (activeUsingVulkan) vulkanGpuFailedForSession = true
+                if (activeUsingVulkan && !stopRequested) vulkanGpuFailedForSession = true
                 stopSession()
             }
             null
@@ -659,7 +671,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             .url("http://127.0.0.1:$port/health")
             .get()
             .build()
-        loopbackClient.newCall(req).execute().use { it.isSuccessful }
+        healthClient.newCall(req).execute().use { it.isSuccessful }
     }.getOrDefault(false)
 
     private fun startLogDrain(proc: Process) {
@@ -979,7 +991,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "Qwen pair judge failed: ${e.message}")
             if (activeProcess?.isAlive != true) {
-                if (activeUsingVulkan) vulkanGpuFailedForSession = true
+                if (activeUsingVulkan && !stopRequested) vulkanGpuFailedForSession = true
                 stopSession()
             }
             null
@@ -1127,7 +1139,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "Qwen poster judge failed: ${e.message}")
             if (activeProcess?.isAlive != true) {
-                if (activeUsingVulkan) vulkanGpuFailedForSession = true
+                if (activeUsingVulkan && !stopRequested) vulkanGpuFailedForSession = true
                 stopSession()
             }
             null

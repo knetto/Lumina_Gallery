@@ -56,13 +56,14 @@ class PetProfileReplay {
                         var query = images[i][heldOut];
                         var context = new PhotoMatchContext();
                         var engine = PetRecognitionEngine.INSTANCE;
+                        float qInv = com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.INSTANCE.computeInvNorm$app(query);
                         float correctScore = engine.evaluatePetAgainstCandidate$app(
-                            query, context, profiles.get(i), null).getEffectiveSim();
+                            query, context, profiles.get(i), null, qInv, null, null).getEffectiveSim();
                         float best = -1, second = -1;
                         int rank = 1;
                         for (int j = 0; j < count; j++) {
                             float score = i == j ? correctScore : engine.evaluatePetAgainstCandidate$app(
-                                query, context, profiles.get(j), null).getEffectiveSim();
+                                query, context, profiles.get(j), null, qInv, null, null).getEffectiveSim();
                             scores.putFloat(score);
                             if (i == j) continue;
                             if (score >= correctScore) rank++;

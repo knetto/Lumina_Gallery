@@ -38,37 +38,44 @@ internal class YuNetFaceDetector(private val context: Context) {
     @Synchronized
     fun detect(source: Bitmap, contentSize: Int = SIZE): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         if (unavailable) return null
-        return try {
-            val detector = session ?: run {
-                val modelFile = AiModelStorage.resolveModelFile(context, "face_detection_yunet_2023mar.onnx", minBytes = 100_000L)
-                val created = if (modelFile != null) {
-                    OnnxRuntimeSupport.createSessionWithFallback(
-                        env = env,
-                        modelPath = modelFile.absolutePath,
-                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                        enableXnnpack = true,
-                        isQuantizedInt8 = false,
-                        hasStaticShape = true,
-                        minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
-                        context = context,
-                        modelKey = "face_detection_yunet_2023mar.onnx"
-                    )
-                } else {
-                    val bytes = context.assets.open("face_detection_yunet_2023mar.onnx").use { it.readBytes() }
-                    OnnxRuntimeSupport.createSessionWithFallback(
-                        env = env,
-                        modelBytes = bytes,
-                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                        enableXnnpack = true,
-                        isQuantizedInt8 = false,
-                        hasStaticShape = true,
-                        minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
-                        context = context,
-                        modelKey = "face_detection_yunet_2023mar.onnx"
-                    )
-                }
-                created.also { session = it }
+        val detector = session ?: try {
+            val modelFile = AiModelStorage.resolveModelFile(context, "face_detection_yunet_2023mar.onnx", minBytes = 100_000L)
+            val created = if (modelFile != null) {
+                OnnxRuntimeSupport.createSessionWithFallback(
+                    env = env,
+                    modelPath = modelFile.absolutePath,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    enableXnnpack = true,
+                    isQuantizedInt8 = false,
+                    hasStaticShape = true,
+                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                    context = context,
+                    modelKey = "face_detection_yunet_2023mar.onnx"
+                )
+            } else {
+                val bytes = context.assets.open("face_detection_yunet_2023mar.onnx").use { it.readBytes() }
+                OnnxRuntimeSupport.createSessionWithFallback(
+                    env = env,
+                    modelBytes = bytes,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    enableXnnpack = true,
+                    isQuantizedInt8 = false,
+                    hasStaticShape = true,
+                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                    context = context,
+                    modelKey = "face_detection_yunet_2023mar.onnx"
+                )
             }
+            created.also { session = it }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("YuNet", "YuNet OOM during load", oom)
+            return null
+        } catch (e: Exception) {
+            Log.w("YuNet", "Face inference unavailable, using existing detectors", e)
+            unavailable = true
+            return null
+        }
+        return try {
             val work = input ?: Input().also { input = it }
             val scale = contentSize.toFloat() / maxOf(source.width, source.height)
             val w = (source.width * scale).roundToInt().coerceIn(1, SIZE)
@@ -97,9 +104,11 @@ internal class YuNetFaceDetector(private val context: Context) {
                     decode(result, work.dst, source.width, source.height)
                 }
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("YuNet", "YuNet inference OOM", oom)
+            null
         } catch (e: Exception) {
-            Log.w("YuNet", "Face inference unavailable, using existing detectors", e)
-            unavailable = true
+            Log.w("YuNet", "YuNet inference error on bitmap", e)
             null
         }
     }

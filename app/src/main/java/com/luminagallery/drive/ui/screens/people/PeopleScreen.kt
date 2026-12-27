@@ -607,13 +607,15 @@ fun PeopleScreen(
                                             startBackgroundScan()
                                         }
                                     )
-                                    DropdownMenuItem(
-                                        text = { Text("Pause library scan") },
-                                        onClick = {
-                                            showOverflowMenu = false
-                                            viewModel.pauseScan()
-                                        }
-                                    )
+                                    if (uiState.progress.remainingPhotos > 0) {
+                                        DropdownMenuItem(
+                                            text = { Text("Pause library scan") },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.pauseScan()
+                                            }
+                                        )
+                                    }
                                 }
                                 DropdownMenuItem(
                                     text = { Text("Rebuild People & Objects") },

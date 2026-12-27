@@ -385,7 +385,8 @@ class PetFaceAlignmentEngine(private val context: Context) {
                 }
                 val x = ((bestX.toFloat() / SIMCC_SPLIT_RATIO) - dx.toFloat()) / scale
                 val y = ((bestY.toFloat() / SIMCC_SPLIT_RATIO) - dy.toFloat()) / scale
-                val conf = 0.5f * (maxX + maxY)
+                // Both X and Y marginal SimCC peaks must be confident (min prevents 1D-peak false passes).
+                val conf = minOf(maxX, maxY)
                 return PetLandmarkPoint(x = x, y = y, confidence = conf)
             }
             val all = ArrayList<PetLandmarkPoint>(actualCount)
@@ -425,13 +426,17 @@ class PetFaceAlignmentEngine(private val context: Context) {
                     val eyeCx = 0.5f * (le.x + re.x)
                     val eyeCy = 0.5f * (le.y + re.y)
                     val eyeNose = hypot((nose.x - eyeCx).toDouble(), (nose.y - eyeCy).toDouble()).toFloat()
-                    // Strong sideways offset relative to inter-ocular axis indicates 3/4 profile
+                    // Strong sideways offset relative to inter-ocular axis indicates 3/4 profile.
+                    // Project along the roll-corrected eye-line axis (`ex, ey` pointing leftEye -> rightEye)
+                    // so tilted/sideways lying pets keep consistent LEFT_PROFILE vs RIGHT_PROFILE labels!
                     val ex = (le.x - re.x) / iod
                     val ey = (le.y - re.y) / iod
                     val lateral = (nose.x - eyeCx) * ex + (nose.y - eyeCy) * ey
                     if (abs(lateral) > iod * 0.65f && eyeNose > iod * 0.6f) {
                         val refX = if (hasNeck) keypoints[3].x else eyeCx
-                        return if (nose.x < refX) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
+                        val refY = if (hasNeck) keypoints[3].y else eyeCy
+                        val dirAlongEyeAxis = (nose.x - refX) * (-ex) + (nose.y - refY) * (-ey)
+                        return if (dirAlongEyeAxis < 0f) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
                     }
                     if (iod >= eyeNose * 0.48f) return PetViewpoint.FRONT_FACE
                 }
@@ -439,13 +444,30 @@ class PetFaceAlignmentEngine(private val context: Context) {
             if ((hasLe || hasRe) && hasNose) {
                 val eye = if (hasLe) keypoints[0] else keypoints[1]
                 val nose = keypoints[2]
-                val refX = when {
-                    hasNeck -> keypoints[3].x
-                    isVis(4) -> keypoints[4].x // root of tail
-                    isVis(5) && isVis(8) -> 0.5f * (keypoints[5].x + keypoints[8].x)
-                    else -> eye.x
+                val refPt = when {
+                    hasNeck -> keypoints[3]
+                    isVis(4) -> keypoints[4] // root of tail
+                    isVis(5) && isVis(8) -> PetLandmarkPoint(
+                        0.5f * (keypoints[5].x + keypoints[8].x),
+                        0.5f * (keypoints[5].y + keypoints[8].y),
+                        minOf(keypoints[5].confidence, keypoints[8].confidence)
+                    )
+                    else -> eye
                 }
-                return if (nose.x < refX) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
+                // Roll-aware sign when eye->neck establishes head "up" axis; otherwise fall back to X delta.
+                val headDx = nose.x - refPt.x
+                val headDy = nose.y - refPt.y
+                val eyeToRefX = eye.x - refPt.x
+                val eyeToRefY = eye.y - refPt.y
+                val eyeRefLen = hypot(eyeToRefX.toDouble(), eyeToRefY.toDouble()).toFloat()
+                if (refPt !== eye && eyeRefLen > 4f) {
+                    // 2D cross product of (ref -> eye) x (ref -> nose) is rotation-invariant!
+                    val cross = eyeToRefX * headDy - eyeToRefY * headDx
+                    if (abs(cross) > eyeRefLen * 1.5f) {
+                        return if (cross < 0f) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
+                    }
+                }
+                return if (headDx < 0f) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
             }
             if (!hasLe && !hasRe && !hasNose) {
                 val torsoIndices = intArrayOf(3, 4, 5, 8, 11, 14)
@@ -575,7 +597,7 @@ class PetFaceAlignmentEngine(private val context: Context) {
                     centerX = cx,
                     centerY = cy,
                     angleRad = profileAngleRad,
-                    cropSpan = maxOf(right - left, bottom - top),
+                    cropSpan = (2f * half).coerceAtLeast(16f),
                     eyeYRatio = eyeYRatio,
                     confidence = minOf(eye.confidence, nose.confidence),
                     isProfileFallback = true,

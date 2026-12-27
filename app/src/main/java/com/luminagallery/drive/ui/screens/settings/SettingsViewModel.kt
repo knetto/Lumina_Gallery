@@ -50,6 +50,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -167,16 +170,13 @@ class SettingsViewModel(
         )
     }
 
-    private val smartStatusFlow = combine(
-        smartRecognitionManager.progress,
-        combine(
-            smartRecognitionManager.allPersonsFlow,
-            preferencesManager.preferencesFlow
-        ) { persons, prefs -> Triple(persons, prefs.skipYoungChildrenInPeople, prefs.enabledPetSpecies) },
+    private val personAndPetCountsFlow = combine(
+        smartRecognitionManager.allPersonsFlow,
         smartRecognitionManager.allActiveLightFacesFlow,
-        ocrIndexerManager.progress,
-        extrasRepository.ocrTextMapFlow
-    ) { smartProg, (persons, skipYoungChildren, enabledPetSpecies), faces, ocrProg, ocrMap ->
+        preferencesManager.preferencesFlow
+            .map { it.skipYoungChildrenInPeople to it.enabledPetSpecies }
+            .distinctUntilChanged()
+    ) { persons, faces, (skipYoungChildren, enabledPetSpecies) ->
         val photoCountByPerson = HashMap<String, MutableSet<String>>(persons.size)
         for (f in faces) {
             val pid = f.personId ?: continue
@@ -195,6 +195,15 @@ class SettingsViewModel(
             }
             if (p.isPet) petsCount++ else peopleCount++
         }
+        peopleCount to petsCount
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    private val smartStatusFlow = combine(
+        smartRecognitionManager.progress,
+        personAndPetCountsFlow,
+        ocrIndexerManager.progress,
+        extrasRepository.ocrTextMapFlow
+    ) { smartProg, (peopleCount, petsCount), ocrProg, ocrMap ->
         SettingsAiStatus(
             smartProgress = smartProg,
             ocrProgress = ocrProg,
@@ -469,8 +478,10 @@ class SettingsViewModel(
     fun removeOptionalModel(qwen: Boolean) {
         viewModelScope.launch {
             val prefs = preferencesManager.getCurrentPreferences()
-            val active = if (qwen) prefs.qwenSceneReasoningEnabled else prefs.adaFaceEnabled != false
-            if (active) return@launch
+            if (qwen && prefs.qwenSceneReasoningEnabled) return@launch
+            if (!qwen && prefs.adaFaceEnabled != false) {
+                preferencesManager.setAdaFaceEnabled(false)
+            }
             snackbarFlow.value = if (aiModelPackManager.removeOptionalPack(qwen)) {
                 refreshAiDiagnostics()
                 "Model files removed"
@@ -955,7 +966,7 @@ class SettingsViewModel(
             preferencesManager.setSkipYoungChildrenInPeople(defaults.skipYoungChildrenInPeople)
             preferencesManager.setEnabledPetSpecies(defaults.enabledPetSpecies)
             preferencesManager.setQwenSceneReasoningEnabled(defaults.qwenSceneReasoningEnabled)
-            preferencesManager.setAdaFaceEnabled(false)
+            preferencesManager.setAdaFaceEnabled(defaults.adaFaceEnabled)
             preferencesManager.setLvFaceVerifierEnabled(defaults.lvFaceVerifierEnabled)
             preferencesManager.setDeveloperAiDiagnostics(false)
             smartRecognitionManager.clearDeveloperAiAuditSnapshot()

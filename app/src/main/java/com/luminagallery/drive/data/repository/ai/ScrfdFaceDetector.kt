@@ -567,38 +567,39 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
     private fun ensureSession(): OrtSession? {
         session?.let { return it }
         if (unavailable) return null
-        return try {
-            val file = materializeModelFile() ?: run {
-                unavailable = true
-                return null
+        val candidates = if (compactOnly) listOf(MODEL_ASSET_NAME) else CANDIDATE_MODEL_ASSETS
+        var hitOom = false
+        for (assetName in candidates) {
+            val file = materializeAssetFile(assetName) ?: continue
+            try {
+                val created = OnnxRuntimeSupport.createSessionWithFallback(
+                    env = env,
+                    modelPath = file.absolutePath,
+                    intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                    enableXnnpack = false,
+                    enableNnapi = false,
+                    isQuantizedInt8 = false,
+                    hasStaticShape = false,
+                    minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
+                    enableWebGpu = !compactOnly,
+                    context = context,
+                    modelKey = file.name,
+                    gpuVerifier = if (!compactOnly) { sess -> verifyScrfdWebGpuSession(sess) } else null
+                )
+                inputName = created.inputNames.firstOrNull() ?: "input.1"
+                outputNames = created.outputNames.toList()
+                loadedModelName = file.name
+                session = created
+                return created
+            } catch (oom: OutOfMemoryError) {
+                hitOom = true
+                Log.w("ScrfdFace", "SCRFD ($assetName) OOM — trying fallback", oom)
+            } catch (e: Exception) {
+                Log.w("ScrfdFace", "SCRFD ($assetName) unavailable — trying fallback", e)
             }
-            val created = OnnxRuntimeSupport.createSessionWithFallback(
-                env = env,
-                modelPath = file.absolutePath,
-                intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
-                enableXnnpack = false,
-                enableNnapi = false,
-                isQuantizedInt8 = false,
-                hasStaticShape = false,
-                minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context),
-                enableWebGpu = !compactOnly,
-                context = context,
-                modelKey = file.name,
-                gpuVerifier = if (!compactOnly) { sess -> verifyScrfdWebGpuSession(sess) } else null
-            )
-            inputName = created.inputNames.firstOrNull() ?: "input.1"
-            outputNames = created.outputNames.toList()
-            loadedModelName = file.name
-            session = created
-            created
-        } catch (oom: OutOfMemoryError) {
-            Log.w("ScrfdFace", "SCRFD OOM — falling back to YuNet/BlazeFace", oom)
-            null
-        } catch (e: Exception) {
-            Log.w("ScrfdFace", "SCRFD-2.5G unavailable, falling back to YuNet/BlazeFace", e)
-            unavailable = true
-            null
         }
+        if (!hitOom) unavailable = true
+        return null
     }
 
     private fun verifyScrfdWebGpuSession(sess: OrtSession): Boolean {
@@ -936,12 +937,17 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
 
     @Synchronized
     fun close() {
+        val prevLoaded = loadedModelName
+        val prevQnn = qnnStatic640ModelName
         runCatching { session?.close() }
         session = null
+        loadedModelName = null
+        prevLoaded?.let(OnnxRuntimeSupport::clearActiveModelKey)
         runCatching { qnnStatic640Session?.close() }
         qnnStatic640Session = null
         qnnStatic640InitAttempted = false
         qnnStatic640ModelName = null
+        prevQnn?.let { OnnxRuntimeSupport.clearActiveModelKey("${it}#qnn640") }
         unavailable = false
         inputBuffers640?.bitmap?.recycle()
         inputBuffers640 = null

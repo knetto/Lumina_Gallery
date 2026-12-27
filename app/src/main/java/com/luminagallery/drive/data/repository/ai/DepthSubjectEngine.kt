@@ -60,6 +60,31 @@ internal object DepthSubjectScorer {
     }
 
     /**
+     * Face-only 0.65-quantile 3D depth (strictly inside [box] without torso lift), matching
+     * SRS5 training's `face_only_depth` feature (`extract_role_features.py`).
+     */
+    fun scoreFaceOnlyDepth(
+        depthMap: FloatArray,
+        mapWidth: Int,
+        mapHeight: Int,
+        box: PersonMemoryEngine.FaceBox
+    ): Float {
+        if (mapWidth <= 0 || mapHeight <= 0 || depthMap.size < mapWidth * mapHeight || !box.isValidBox) {
+            return -1f
+        }
+        return quantileInRect(
+            map = depthMap,
+            mw = mapWidth,
+            mh = mapHeight,
+            left = box.left,
+            top = box.top,
+            right = box.right,
+            bottom = box.bottom,
+            quantile = 0.65f
+        ).coerceIn(0f, 1f)
+    }
+
+    /**
      * Scores how physically close a face (and its attached torso) is to the camera in `[0f..1f]`
      * (`1.0` = nearest foreground plane, `0.0` = distant background).
      *
@@ -1023,6 +1048,9 @@ internal class DepthSubjectEngine(private val context: Context) {
     ) {
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             DepthSubjectScorer.scoreFaceDepth(values, width, height, box)
+
+        fun scoreFaceOnly(box: PersonMemoryEngine.FaceBox): Float =
+            DepthSubjectScorer.scoreFaceOnlyDepth(values, width, height, box)
 
         fun scoreFaceWithPerson(
             box: PersonMemoryEngine.FaceBox,

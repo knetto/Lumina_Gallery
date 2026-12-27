@@ -73,16 +73,16 @@ class MediaIndexWorker(
                 runCatching { ocrIndexerManager.syncOcrIndex(localItems, maxNewItemsPerRun = 150) }
             }
         }
-        // If an overnight full library scan is still pending and the device is charging/idle, kick
-        // the foreground scan scheduler first so it keeps going all night without hitting a 1,500 cap!
+        // If an overnight full library scan is still pending, delegate to SmartLibraryScanWorker
+        // cleanly instead of racing it on `scanMutex` inside a short periodic MediaIndexWorker!
         if (smartRecognitionManager.isFullLibraryScanPending) {
             SmartScanScheduler.restoreOvernightScanIfPending(applicationContext)
+            return Result.success()
         }
         // Incrementally scan ONLY new/modified local & Google Drive items (locked/hidden always skipped)
         runCatching {
-            val charging = smartRecognitionManager.isDeviceCharging()
             smartRecognitionManager.syncSmartIndex(
-                maxNewItemsPerRun = if (charging && smartRecognitionManager.isFullLibraryScanPending) Int.MAX_VALUE else 1_500,
+                maxNewItemsPerRun = 1_500,
                 includeDrive = true,
                 respectWifiOnlyForDrive = true,
                 runningInBackgroundService = true,

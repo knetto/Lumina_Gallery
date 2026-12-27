@@ -266,6 +266,15 @@ fun PersonDetailScreen(
     }
 
     val person = uiState.person
+    // Auto-exit cleanly if this person/pet cluster disappeared externally (e.g. background consolidation/merge/delete)
+    var sawPersonOnce by remember { mutableStateOf(person != null) }
+    LaunchedEffect(person) {
+        if (person != null) {
+            sawPersonOnce = true
+        } else if (sawPersonOnce && !uiState.personRemovedOrMerged) {
+            onNavigateBack()
+        }
+    }
     val sameKindOtherPersons = remember(uiState.otherPersons, person) {
         if (person == null) emptyList()
         else uiState.otherPersons
@@ -2237,6 +2246,13 @@ fun PersonDetailScreen(
                     text = "Choose profile photo",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                 )
+                val sortedCoverFaces = remember(uiState.personFaces, person.coverCropPath) {
+                    uiState.personFaces.sortedWith(
+                        compareByDescending<com.luminagallery.drive.data.local.dao.LightFaceRow> {
+                            if (it.cropPath == person.coverCropPath) 1 else 0
+                        }.thenByDescending { it.qualityScore }
+                    )
+                }
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(4),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2245,7 +2261,7 @@ fun PersonDetailScreen(
                         .fillMaxWidth()
                         .heightIn(max = 360.dp)
                 ) {
-                    items(uiState.personFaces.take(40), key = { it.faceId }) { face ->
+                    items(sortedCoverFaces, key = { it.faceId }) { face ->
                         val isCurrent = face.cropPath == person.coverCropPath
                         Box(
                             contentAlignment = Alignment.Center,

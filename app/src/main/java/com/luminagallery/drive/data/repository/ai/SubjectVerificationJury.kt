@@ -338,6 +338,22 @@ internal object SubjectVerificationJury {
         ) {
             return true
         }
+        // Branch 2b: large foreground full-body living human corroborated by BOTH SCRFD and ML Kit
+        // with strong tight-crop real-human cosine, whose wide crop includes an adjacent monitor or
+        // poster illustration slightly lowering wide realHumanProb (prevents CPU vs Vulkan FP16 cliff).
+        if (dualDetectorCorroborated &&
+            scrfdConfidence >= 0.82f &&
+            yoloPersonScore >= 0.85f &&
+            matchedPersonHeight >= 0.50f &&
+            realHumanProb >= 0.64f &&
+            topNonHumanProb <= 0.18f &&
+            tightRealHumanScore >= 0.100f &&
+            clearFaceOccProb >= 0.50f &&
+            dominantOccProb <= 0.28f &&
+            clearFaceOccProb >= dominantOccProb * 2.0f
+        ) {
+            return true
+        }
         // Branch 3: seated boat/vehicle/canoe group riders whose lower body is hidden behind the
         // gunwale (YOLO detects torso >= 0.45 with visible box height >= 0.04).
         val seatedGroupBodyClearFace = confirmedHumanGroupScene &&

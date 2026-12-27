@@ -153,7 +153,12 @@ object QwenRoleReasonerCore {
         /** Calibrated live Pass-1 SRS4 Set-Transformer P(Subject) in `[0..1]`, `-1f` if unavailable. */
         val setTransformerProb: Float = -1f,
         /** Multi-day PMI social co-occurrence affinity `[0..1]` from SocialCoOccurrenceGraph. */
-        val socialAffinityScore: Float = 0f
+        val socialAffinityScore: Float = 0f,
+        /** Multi-photo outing recurrence from OutingEventGraphEngine (distinct non-burst moments). */
+        val outingDistinctMoments: Int = 0,
+        val outingTotalMoments: Int = 0,
+        val isOutingRecurringSubject: Boolean = false,
+        val isOutingTransientStranger: Boolean = false
     )
 
     @Serializable
@@ -444,8 +449,12 @@ object QwenRoleReasonerCore {
                 prior.isNamedOrFavorite -> parts.add("known saved person (${prior.knownPhotoCount.coerceAtLeast(1)} photos)")
                 prior.distinctDays >= RECURRING_PERSON_MIN_DAYS -> parts.add("known recurring person (${prior.knownPhotoCount} photos)")
                 prior.socialAffinityScore >= 0.55f -> parts.add("frequent companion")
+                prior.isOutingRecurringSubject && prior.outingTotalMoments >= 2 ->
+                    parts.add("seen in ${prior.outingDistinctMoments} of ${prior.outingTotalMoments} moments in this outing")
                 prior.isOutingCompanion -> parts.add("companion seen in this outing")
                 prior.knownPhotoCount >= 2 -> parts.add("seen in ${prior.knownPhotoCount} photos")
+                prior.isOutingTransientStranger && prior.outingTotalMoments >= 4 ->
+                    parts.add("unknown 1-time face (0 other sightings across ${prior.outingTotalMoments}-moment outing)")
                 else -> parts.add("unknown 1-time face")
             }
             if (prior.burstTotalFrames >= 3) {
@@ -745,9 +754,12 @@ object QwenRoleReasonerCore {
         val base = when {
             prior.isNamedOrFavorite -> 0.45f
             prior.distinctDays >= RECURRING_PERSON_MIN_DAYS || prior.knownPhotoCount >= 4 -> 0.30f
+            prior.isOutingRecurringSubject && prior.outingDistinctMoments >= 2 -> 0.32f
             prior.isOutingCompanion -> 0.20f
             prior.burstTotalFrames >= 3 && prior.burstAppearances == 1 &&
                 !prior.isNamedOrFavorite && prior.knownPhotoCount <= 1 -> -0.35f
+            prior.isOutingTransientStranger && prior.outingTotalMoments >= 4 &&
+                !prior.isNamedOrFavorite && prior.knownPhotoCount <= 1 -> -0.28f
             else -> 0f
         }
         val motionShift = when {
@@ -784,6 +796,35 @@ object QwenRoleReasonerCore {
         return (1.0 / (1.0 + exp(-logit.coerceIn(-20.0, 20.0)))).toFloat()
     }
 
+    /**
+     * Opens the `CONFIDENT_B` blind spot SAFELY using cross-photo outing/gallery evidence:
+     * unlocks a Pass-1 `CONFIDENT_B` face to `UNCERTAIN` ONLY when cross-photo evidence proves
+     * the face belongs to a named/recurring person OR recurs across `>= 2` distinct non-burst
+     * moments of the same outing (zero single-photo false positives!).
+     */
+    fun unlockConfidentBWithOutingPriors(
+        payload: VlmPhotoReviewPayload,
+        galleryPriors: Map<Int, FaceGalleryPrior>
+    ): VlmPhotoReviewPayload {
+        if (payload.posterCue || galleryPriors.isEmpty() || payload.faces.isEmpty()) return payload
+        var changed = false
+        val updatedFaces = payload.faces.map { ev ->
+            if (ev.gate == VlmFaceGate.CONFIDENT_B.name && !ev.beforePrimary) {
+                val prior = galleryPriors[ev.faceIndex]
+                val corroborated = prior != null && (
+                    prior.isNamedOrFavorite ||
+                        prior.distinctDays >= RECURRING_PERSON_MIN_DAYS ||
+                        (prior.isOutingRecurringSubject && prior.outingDistinctMoments >= 2)
+                    )
+                if (corroborated) {
+                    changed = true
+                    ev.copy(gate = VlmFaceGate.UNCERTAIN.name)
+                } else ev
+            } else ev
+        }
+        return if (changed) payload.copy(faces = updatedFaces) else payload
+    }
+
     fun residualRoleDecision(
         face: VlmFaceEvidence,
         allFaces: List<VlmFaceEvidence>,
@@ -795,7 +836,8 @@ object QwenRoleReasonerCore {
         hasRealLogprobs: Boolean = true,
         hasDominantPetOrNonFace: Boolean = false,
         isCrowdOrPosterScene: Boolean = false,
-        isAlreadyPlattCalibrated: Boolean = false
+        isAlreadyPlattCalibrated: Boolean = false,
+        personalRoleResidualLogit: Float = 0f
     ): VlmRoleDecision {
         if (!hasRealLogprobs) return VlmRoleDecision.KEEP
         if (face.gate != VlmFaceGate.UNCERTAIN.name || probability !in 0f..1f) return VlmRoleDecision.KEEP
@@ -833,8 +875,12 @@ object QwenRoleReasonerCore {
                 else -> 0.30
             }
             val wS = 1.0 - wQ
+            val clampedPersonalShift = personalRoleResidualLogit.coerceIn(
+                -PersonalRoleAdapter.MAX_RESIDUAL_LOGIT,
+                PersonalRoleAdapter.MAX_RESIDUAL_LOGIT
+            )
             val blended = (wS * sLogit + wQ * qLogit).toFloat() +
-                galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
+                galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats) + clampedPersonalShift
             val predSubject = blended >= 0f
             val unkBlendedBar = if (isAlreadyPlattCalibrated) 0.30f else 0.45f
             val unkProbBar = if (isAlreadyPlattCalibrated) 0.76f else 0.85f
@@ -880,7 +926,11 @@ object QwenRoleReasonerCore {
         )
         var dot = 0f
         for (i in x.indices) dot += x[i] * RESIDUAL_ROLE_WEIGHTS[i]
-        dot += galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
+        dot += galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats) +
+            personalRoleResidualLogit.coerceIn(
+                -PersonalRoleAdapter.MAX_RESIDUAL_LOGIT,
+                PersonalRoleAdapter.MAX_RESIDUAL_LOGIT
+            )
         val predSubject = dot >= 0f
         return when {
             !face.beforePrimary && predSubject -> VlmRoleDecision.RESCUE_TO_PRIMARY

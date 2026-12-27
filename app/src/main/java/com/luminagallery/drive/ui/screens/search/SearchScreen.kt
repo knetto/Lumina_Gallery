@@ -1226,6 +1226,7 @@ fun SearchScreen(
                                             viewModel.toggleSelection(item.id)
                                         } else {
                                             viewModel.commitSearchHistory()
+                                            viewModel.snapshotResultsForViewer()
                                             onOpenViewer(
                                                 item.id,
                                                 uiState.query,

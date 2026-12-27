@@ -184,8 +184,11 @@ class AppContainer(context: Context) {
             ) { enabled, _ -> enabled && !smartRecognitionManager.isAdaFace101Active() }
         )
         aiModelPackManager.observeLvFacePack(
-            aiModelPackManager.state.map {
-                smartRecognitionManager.isAdaFace101Active() && smartRecognitionManager.isLvFaceDeviceEligible()
+            combine(
+                preferences.map { it.lvFaceVerifierEnabled },
+                aiModelPackManager.state
+            ) { enabled, _ ->
+                enabled && smartRecognitionManager.isAdaFace101Active() && smartRecognitionManager.isLvFaceDeviceEligible()
             }
         )
 
@@ -230,6 +233,12 @@ class AppContainer(context: Context) {
     }
 
     init {
+        // Immediately scrub AI recognition caches when local items are moved to Trash or deleted
+        localMediaRepository.onItemsRemovedFromActiveLibrary = { removedIds ->
+            appScope.launch {
+                runCatching { smartRecognitionManager.purgeItemIdsFromCache(removedIds) }
+            }
+        }
         // Immediately scrub cached faces & object tags whenever an album is locked or hidden
         appScope.launch {
             galleryExtrasRepository.excludedAlbumIdsFlow

@@ -1329,12 +1329,13 @@ fun ExifMetadataBottomSheet(
                                         .clickable {
                                             moveFaceIdAndCurrentPerson = null
                                             scope.launch {
-                                                container.smartRecognitionManager.reassignPhotosFromPerson(
-                                                    sourcePersonId = currentPersonId,
-                                                    photoIds = listOf(item.id),
+                                                val movedPid = container.smartRecognitionManager.reassignFaceToPerson(
+                                                    faceId = faceId,
                                                     targetPersonId = dest.personId
                                                 )
-                                                onCopiedMessage("Moved to $destLabel")
+                                                if (movedPid != null) {
+                                                    onCopiedMessage("Moved to $destLabel")
+                                                }
                                             }
                                         }
                                         .padding(4.dp)
@@ -1576,52 +1577,91 @@ fun ExifMetadataBottomSheet(
         val targetIsPet = targetEntity?.isPet == true
         val kindWord = if (targetIsPet) "pet" else "person"
         var draftName by remember(targetPid) { mutableStateOf(quickRenameInitial) }
+        var pendingCombineMatch by remember(targetPid) { mutableStateOf<PersonClusterEntity?>(null) }
         AlertDialog(
             onDismissRequest = { quickRenamePersonId = null },
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(24.dp),
-            title = { Text(if (quickRenameInitial.isNotBlank()) "Rename $kindWord" else "Name this $kindWord") },
-            text = {
-                OutlinedTextField(
-                    value = draftName,
-                    onValueChange = { draftName = it },
-                    label = { Text("Name") },
-                    placeholder = { Text("Enter name…") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
+            title = {
+                Text(
+                    if (pendingCombineMatch != null) "Combine with ${pendingCombineMatch?.name}?"
+                    else if (quickRenameInitial.isNotBlank()) "Rename $kindWord"
+                    else "Name this $kindWord"
                 )
             },
+            text = {
+                val mergeTarget = pendingCombineMatch
+                if (mergeTarget != null) {
+                    Text(
+                        text = "\"${mergeTarget.name}\" already exists. Combine this $kindWord into ${mergeTarget.name}?",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = draftName,
+                        onValueChange = { draftName = it },
+                        label = { Text("Name") },
+                        placeholder = { Text("Enter name…") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
             confirmButton = {
-                TextButton(
-                    onClick = {
-                        val clean = draftName.trim()
-                        quickRenamePersonId = null
-                        scope.launch {
-                            val existing = container.smartRecognitionManager.findExistingPersonByName(
-                                name = clean,
-                                excludePersonId = targetPid,
-                                isPet = targetEntity?.isPet
-                            )
-                            if (existing != null && clean.isNotEmpty()) {
+                val mergeTarget = pendingCombineMatch
+                if (mergeTarget != null) {
+                    TextButton(
+                        onClick = {
+                            quickRenamePersonId = null
+                            pendingCombineMatch = null
+                            scope.launch {
                                 val res = container.smartRecognitionManager.mergePersonsWithResult(
-                                    targetPersonId = existing.personId,
+                                    targetPersonId = mergeTarget.personId,
                                     sourcePersonIds = listOf(targetPid),
-                                    overrideName = existing.name
+                                    overrideName = mergeTarget.name
                                 )
                                 if (res.mergedSourceCount > 0) {
-                                    onCopiedMessage("Combined with ${existing.name}")
+                                    onCopiedMessage("Combined with ${mergeTarget.name}")
                                 }
-                            } else {
-                                container.smartRecognitionManager.renamePerson(targetPid, clean)
-                                onCopiedMessage(if (clean.isNotEmpty()) "Named \"$clean\"" else "Name cleared")
                             }
                         }
-                    }
-                ) { Text("Save", fontWeight = FontWeight.SemiBold) }
+                    ) { Text("Combine", fontWeight = FontWeight.SemiBold) }
+                } else {
+                    TextButton(
+                        onClick = {
+                            val clean = draftName.trim()
+                            scope.launch {
+                                val existing = if (clean.isNotEmpty()) {
+                                    container.smartRecognitionManager.findExistingPersonByName(
+                                        name = clean,
+                                        excludePersonId = targetPid,
+                                        isPet = targetEntity?.isPet
+                                    )
+                                } else null
+                                if (existing != null) {
+                                    pendingCombineMatch = existing
+                                } else {
+                                    quickRenamePersonId = null
+                                    container.smartRecognitionManager.renamePerson(targetPid, clean)
+                                    onCopiedMessage(if (clean.isNotEmpty()) "Named \"$clean\"" else "Name cleared")
+                                }
+                            }
+                        }
+                    ) { Text("Save", fontWeight = FontWeight.SemiBold) }
+                }
             },
             dismissButton = {
-                TextButton(onClick = { quickRenamePersonId = null }) { Text("Cancel") }
+                TextButton(
+                    onClick = {
+                        if (pendingCombineMatch != null) {
+                            pendingCombineMatch = null
+                        } else {
+                            quickRenamePersonId = null
+                        }
+                    }
+                ) { Text("Cancel") }
             }
         )
     }

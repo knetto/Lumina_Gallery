@@ -98,8 +98,8 @@ internal class FaceOutlineDetector(private val context: Context) {
                 reusableCanvas = Canvas(it)
             }
         val canvas = reusableCanvas ?: Canvas(crop).also { reusableCanvas = it }
-        try {
-            val detector = interpreter ?: context.assets.openFd("face_landmark.tflite").use { fd ->
+        val detector = interpreter ?: try {
+            context.assets.openFd("face_landmark.tflite").use { fd ->
                 FileInputStream(fd.fileDescriptor).use { stream ->
                     val model = stream.channel.map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length)
                     val verified = QnnLiteRtSupport.createInterpreterWithQnnFallback(
@@ -115,9 +115,19 @@ internal class FaceOutlineDetector(private val context: Context) {
                     verified.interpreter.also { interpreter = it }
                 }
             }
+        } catch (oom: OutOfMemoryError) {
+            Log.w("FaceOutline", "Mesh OOM during load", oom)
+            return null
+        } catch (e: Exception) {
+            Log.w("FaceOutline", "Mesh unavailable, using ML Kit contours", e)
+            unavailable = true
+            return null
+        }
+        try {
             crop.eraseColor(Color.BLACK)
-            val touchesHorizBorder = box.left <= 0.035f || box.right >= 0.965f
-            if (touchesHorizBorder && source.width >= 32 && source.height >= 32) {
+            val touchesAnyBorder = box.left <= 0.035f || box.right >= 0.965f ||
+                box.top <= 0.035f || box.bottom >= 0.965f
+            if (touchesAnyBorder && source.width >= 32 && source.height >= 32) {
                 val half = span * 0.65f
                 val rL = kotlin.math.floor(targetCx - half).toInt()
                 val rT = kotlin.math.floor(targetCy - half).toInt()
@@ -232,9 +242,11 @@ internal class FaceOutlineDetector(private val context: Context) {
                 mouthApertureRatio = mar,
                 mouthCornerLift = mouthCornerLift
             )
+        } catch (oom: OutOfMemoryError) {
+            Log.w("FaceOutline", "Mesh inference OOM", oom)
+            return null
         } catch (e: Exception) {
-            Log.w("FaceOutline", "Mesh unavailable, using ML Kit contours", e)
-            unavailable = true
+            Log.w("FaceOutline", "Mesh inference error on bitmap", e)
             return null
         }
     }

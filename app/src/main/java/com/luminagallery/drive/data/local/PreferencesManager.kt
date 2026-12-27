@@ -236,8 +236,10 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
-    suspend fun setAdaFaceEnabled(enabled: Boolean) {
-        context.galleryDataStore.edit { it[KEY_ADAFACE_ENABLED] = enabled }
+    suspend fun setAdaFaceEnabled(enabled: Boolean?) {
+        context.galleryDataStore.edit {
+            if (enabled == null) it.remove(KEY_ADAFACE_ENABLED) else it[KEY_ADAFACE_ENABLED] = enabled
+        }
     }
 
     suspend fun setLvFaceVerifierEnabled(enabled: Boolean) {

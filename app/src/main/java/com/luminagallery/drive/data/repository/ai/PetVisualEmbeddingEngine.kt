@@ -148,7 +148,16 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         }
 
     val modelFingerprintComponent: String
-        get() = activeModelAssetName
+        get() = buildString {
+            append(activeModelAssetName)
+            if (isOpenNoodleBaseInstalled) append("+openNoodleB")
+            if (isMegaDescriptorBInstalled) {
+                append("+megaB")
+            } else if (isMegaDescriptorInstalled) {
+                append("+megaS")
+            }
+            if (isPetFaceAlignmentInstalled) append("+rtmpose")
+        }
 
     /**
      * Releases heavy pet Re-ID ONNX sessions after a long run of non-pet photos (~150 MB RSS
@@ -161,14 +170,18 @@ class PetVisualEmbeddingEngine(private val context: Context) {
             openNoodleInitAttempted = false
             openNoodleSupportsDynamicBatch = null
             openNoodleSupportsQuadBatch = null
+            OnnxRuntimeSupport.clearActiveModelKey(OPEN_NOODLE_BASE_Q4_ASSET_NAME)
             runCatching { megaBSession?.close() }
             megaBSession = null
             megaBInitAttempted = false
             megaBSupportsDynamicBatch = null
+            OnnxRuntimeSupport.clearActiveModelKey(MEGADESCRIPTOR_B_Q4_ASSET_NAME)
             runCatching { megaSession?.close() }
             megaSession = null
             megaInitAttempted = false
             megaSupportsDynamicBatch = null
+            loadedMegaModelName?.let { OnnxRuntimeSupport.clearActiveModelKey(it) }
+            loadedMegaModelName = null
         }
     }
 
@@ -372,7 +385,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         if (dinoInitAttempted) return@synchronized null
         dinoInitAttempted = true
         val file = materializeDinoModel() ?: return@synchronized null
-        val created = openInt8OrtSession(file, "DINOv2") ?: return@synchronized null
+        val created = try {
+            openInt8OrtSession(file, "DINOv2")
+        } catch (oom: OutOfMemoryError) {
+            dinoInitAttempted = false
+            android.util.Log.w("PetVisualEmbed", "DINOv2 init OOM (will retry later): ${oom.message}")
+            null
+        } ?: return@synchronized null
         dinoInputName = created.inputNames.firstOrNull() ?: "pixel_values"
         dinoSession = created
         loadedDinoModelName = file.name
@@ -386,7 +405,13 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         openNoodleInitAttempted = true
         val file = AiModelStorage.resolveModelFile(context, OPEN_NOODLE_BASE_Q4_ASSET_NAME, minBytes = 50_000_000L)
             ?: return null
-        val created = openQ4WebGpuOrCpuSession(file, "OpenNoodle-B-Q4", OPEN_NOODLE_DIM) ?: return null
+        val created = try {
+            openQ4WebGpuOrCpuSession(file, "OpenNoodle-B-Q4", OPEN_NOODLE_DIM)
+        } catch (oom: OutOfMemoryError) {
+            openNoodleInitAttempted = false
+            android.util.Log.w("PetVisualEmbed", "OpenNoodle-B init OOM (will retry later): ${oom.message}")
+            null
+        } ?: return null
         openNoodleInputName = created.inputNames.firstOrNull() ?: "input"
         openNoodleSession = created
         return openNoodleSession
@@ -399,20 +424,32 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         megaBInitAttempted = true
         val file = AiModelStorage.resolveModelFile(context, MEGADESCRIPTOR_B_Q4_ASSET_NAME, minBytes = 50_000_000L)
             ?: return null
-        val created = openQ4WebGpuOrCpuSession(file, "MegaDescriptor-B-Q4", MEGADESCRIPTOR_B_DIM) ?: return null
+        val created = try {
+            openQ4WebGpuOrCpuSession(file, "MegaDescriptor-B-Q4", MEGADESCRIPTOR_B_DIM)
+        } catch (oom: OutOfMemoryError) {
+            megaBInitAttempted = false
+            android.util.Log.w("PetVisualEmbed", "MegaDescriptor-B init OOM (will retry later): ${oom.message}")
+            null
+        } ?: return null
         megaBInputName = created.inputNames.firstOrNull() ?: "pixel_values"
         megaBSession = created
         return megaBSession
     }
 
     private fun ensureMegaSession(): OrtSession? {
-        if (!isHybridReIdActive || isMegaDescriptorBInstalled) return null
+        if (!isHybridReIdActive || isPetV2Active) return null
         if (megaSession != null) return megaSession
         if (megaInitAttempted) return null
         megaInitAttempted = true
         val file = AiModelStorage.resolveModelFile(context, MEGADESCRIPTOR_ASSET_NAME, minBytes = 10_000_000L)
             ?: return null
-        val created = openInt8OrtSession(file, "MegaDescriptor") ?: return null
+        val created = try {
+            openInt8OrtSession(file, "MegaDescriptor")
+        } catch (oom: OutOfMemoryError) {
+            megaInitAttempted = false
+            android.util.Log.w("PetVisualEmbed", "MegaDescriptor init OOM (will retry later): ${oom.message}")
+            null
+        } ?: return null
         megaInputName = created.inputNames.firstOrNull() ?: "pixel_values"
         megaSession = created
         loadedMegaModelName = file.name
@@ -588,13 +625,19 @@ class PetVisualEmbeddingEngine(private val context: Context) {
         headPixels: IntArray,
         w: Int,
         h: Int,
-        expectedDim: Int
+        expectedDim: Int,
+        bodyDx: Int = 0,
+        bodyDy: Int = 0,
+        bodyDw: Int = w,
+        bodyDh: Int = h
     ): Pair<FloatArray, FloatArray>? {
         val singleFloats = w * h * 3
         val totalFloats = singleFloats * 4
         val arr = reusableNchwArr?.takeIf { it.size >= totalFloats }
             ?: FloatArray(totalFloats).also { reusableNchwArr = it }
-        val bodyFlipGains = computeMildWbSrgbGains(bodyPixels, w, h)
+        val bodyFlipGains = computeMildWbSrgbGains(
+            bodyPixels, w, h, alpha = null, dx = bodyDx, dy = bodyDy, dw = bodyDw, dh = bodyDh
+        )
         fillDinoNchwArray(arr, 0, bodyPixels, w, h, flipHorizontal = false, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
         fillDinoNchwArray(arr, singleFloats, bodyPixels, w, h, flipHorizontal = true, pixelAlpha = null, chromaticGains = bodyFlipGains, useHalfRangeNorm = false)
         fillDinoNchwArray(arr, singleFloats * 2, headPixels, w, h, flipHorizontal = false, pixelAlpha = null, chromaticGains = null, useHalfRangeNorm = false)
@@ -1003,7 +1046,11 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         headPixels = headPixelsReady,
                         w = w,
                         h = h,
-                        expectedDim = OPEN_NOODLE_DIM
+                        expectedDim = OPEN_NOODLE_DIM,
+                        bodyDx = bodyPrep.dx,
+                        bodyDy = bodyPrep.dy,
+                        bodyDw = bodyPrep.dw,
+                        bodyDh = bodyPrep.dh
                     )
                     if (quad != null) {
                         openNoodleSupportsQuadBatch = true

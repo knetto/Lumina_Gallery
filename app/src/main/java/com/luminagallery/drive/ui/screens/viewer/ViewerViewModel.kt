@@ -225,6 +225,25 @@ class ViewerViewModel(
                     null
                 }
                 val mergedVisible = GalleryRepository.mergeSortedMediaDesc(localItems, driveItems, enrich.excludedIds)
+                // Preserve exact SearchScreen results (SigLIP 2 semantic ranking, person+scene
+                // parsing, and Find Similar) while still intersecting with privacy-filtered mergedVisible!
+                val handoffKey = com.luminagallery.drive.ui.screens.search.SearchViewModel.buildSearchViewerHandoffKey(
+                    query = launchContext.searchQuery,
+                    mediaType = launchContext.mediaTypeFilter,
+                    fromEpochMs = launchContext.fromEpochMs,
+                    toEpochMs = launchContext.toEpochMs,
+                    onlyWithText = launchContext.onlyWithText,
+                    personIds = launchContext.personIds
+                )
+                val handoffIds = com.luminagallery.drive.ui.screens.search.SearchViewModel.SearchViewerHandoff
+                    .peekMatchingItemIds(handoffKey)
+                if (handoffIds != null) {
+                    val visibleById = mergedVisible.associateBy { it.id }
+                    val ordered = handoffIds.mapNotNull { id -> visibleById[id] }
+                    if (ordered.isNotEmpty() || handoffIds.isEmpty()) {
+                        return@combine ordered
+                    }
+                }
                 mergedVisible.filter { item ->
                     if (selectedPersonPhotoIds != null && item.id !in selectedPersonPhotoIds) return@filter false
                     if (launchContext.mediaTypeFilter != null && item.mediaType != launchContext.mediaTypeFilter) {

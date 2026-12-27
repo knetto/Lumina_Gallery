@@ -75,7 +75,9 @@ internal object PersonalLibraryCalibrator {
                     if (j == k) continue
                     val cj = established[j]
                     val distinct = (ckCand.isNamed && cj.isNamed) ||
-                        (ckCand.photoIds.isNotEmpty() && cj.photoIds.any { it in ckCand.photoIds }) ||
+                        (ckCand.photoIds.isNotEmpty() && cj.photoIds.any {
+                            it !in ckCand.multiFrameVideoItemIds && it !in cj.multiFrameVideoItemIds && it in ckCand.photoIds
+                        }) ||
                         cj.personId in ckCand.cannotLinkPersonIds ||
                         ckCand.personId in cj.cannotLinkPersonIds ||
                         FaceClusteringEngine.isRejectedPair(ckCand, cj, rejectedPairs)
@@ -118,12 +120,21 @@ internal object PersonalLibraryCalibrator {
                 }
                 val ck = unitCentroids[k]
                 var selfDot = 0.0
+                var wNormSq = 0.0
                 for (d in 0 until embeddingDim) {
-                    selfDot += ck[d].toDouble() * w[d]
+                    val wd = w[d]
+                    selfDot += ck[d].toDouble() * wd
+                    wNormSq += wd * wd
                 }
-                val wf = if (selfDot.isFinite() && selfDot >= MIN_SELF_SCORE) {
-                    val invSelf = 1.0 / selfDot
-                    FloatArray(embeddingDim) { d -> (w[d] * invSelf).toFloat() }
+                // Guard against close-rival ill-conditioning where `selfDot` shrinks to ~0.16 while
+                // `||w||` stays ~1, which would blow up `||wf|| = ||w|| / selfDot` to 4x-6x and fire
+                // spurious rival vetoes on noisy probes. Cap `||wf|| <= 2.75`!
+                val wf = if (selfDot.isFinite() && selfDot >= MIN_SELF_SCORE && wNormSq.isFinite() && wNormSq > 1e-12) {
+                    val rawScale = 1.0 / selfDot
+                    val wNorm = sqrt(wNormSq)
+                    val maxWeightNorm = 2.75
+                    val effScale = if (wNorm * rawScale > maxWeightNorm) maxWeightNorm / wNorm else rawScale
+                    FloatArray(embeddingDim) { d -> (w[d] * effScale).toFloat() }
                 } else null
                 classWeights.set(k, wf ?: INVALID_WEIGHT_SENTINEL)
                 return wf
@@ -340,6 +351,24 @@ internal object PersonalLibraryCalibrator {
             basis.add(BasisRow(unitCentroids[k], ownerClassIndex = k, negativeForClassIndex = -1))
         }
 
+        // Add explicit user hard-negative prototypes ("Not this person") BEFORE secondary prototypes
+        // so user-taught negatives are never starved out by MAX_BASIS_VECTORS at >= 96 clusters!
+        if (basis.size < MAX_BASIS_VECTORS) {
+            for (k in 0 until kCount) {
+                if (basis.size >= MAX_BASIS_VECTORS) break
+                val c = established[k]
+                var added = 0
+                for (neg in c.negativePrototypes) {
+                    if (basis.size >= MAX_BASIS_VECTORS || added >= MAX_NEGATIVES_PER_CLASS) break
+                    if (neg.size != targetDim) continue
+                    val inv = FaceClusteringEngine.computeInvNorm(neg)
+                    if (inv <= 0f) continue
+                    basis.add(BasisRow(unitCopy(neg, inv), ownerClassIndex = -1, negativeForClassIndex = k))
+                    added++
+                }
+            }
+        }
+
         // Add up to 1 diverse secondary prototype per cluster while staying within MAX_BASIS_VECTORS
         if (basis.size < MAX_BASIS_VECTORS) {
             for (k in 0 until kCount) {
@@ -360,23 +389,6 @@ internal object PersonalLibraryCalibrator {
                 }
                 if (bestProto != null) {
                     basis.add(BasisRow(bestProto, ownerClassIndex = k, negativeForClassIndex = -1))
-                }
-            }
-        }
-
-        // Add explicit user hard-negative prototypes ("Not this person") as negative basis rows
-        if (basis.size < MAX_BASIS_VECTORS) {
-            for (k in 0 until kCount) {
-                if (basis.size >= MAX_BASIS_VECTORS) break
-                val c = established[k]
-                var added = 0
-                for (neg in c.negativePrototypes) {
-                    if (basis.size >= MAX_BASIS_VECTORS || added >= MAX_NEGATIVES_PER_CLASS) break
-                    if (neg.size != targetDim) continue
-                    val inv = FaceClusteringEngine.computeInvNorm(neg)
-                    if (inv <= 0f) continue
-                    basis.add(BasisRow(unitCopy(neg, inv), ownerClassIndex = -1, negativeForClassIndex = k))
-                    added++
                 }
             }
         }

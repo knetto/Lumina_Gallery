@@ -82,6 +82,9 @@ internal object SocialCoOccurrenceGraph {
             val pA = da.toDouble() / denom
             val pB = db.toDouble() / denom
             val pmi = ln((pAB + PMI_EPS) / (pA * pB + PMI_EPS))
+            // Require strictly positive PMI (co-occurring more often than independent chance),
+            // except tiny 2-day libraries where both people appear together on every single day.
+            if (pmi <= 0.0 && !(shared == totalDays && shared >= 2)) return 0f
             // Map PMI in [0..3.0] -> [0.35..1.0], scaled smoothly by shared-day volume
             val pmiNorm = ((pmi.toFloat()) / 3.0f).coerceIn(0f, 1f)
             val dayFactor = (shared.toFloat() / 4.0f).coerceIn(0.55f, 1.0f)
@@ -110,29 +113,67 @@ internal object SocialCoOccurrenceGraph {
         namedOrFavoritePersonIds: Set<String> = emptySet()
     ): SocialGraph {
         if (appearances.isEmpty()) return EMPTY
+        val tz = java.util.TimeZone.getDefault()
+        fun localDayKey(epochMs: Long): Long = (epochMs + tz.getOffset(epochMs)) / MS_PER_DAY
         val allDays = HashSet<Long>()
         val personDays = HashMap<String, MutableSet<Long>>()
-        val dayPersons = HashMap<Long, MutableSet<String>>()
+        // Track actual co-presence within the SAME photo (or within a 6-hour local outing session
+        // on dated photos) so strangers photographed separately on the same day or undated (`0L`)
+        // downloads never create fake co-occurrence links!
+        val photoPeople = HashMap<String, MutableSet<String>>()
+        val photoDay = HashMap<String, Long>()
+        val daySessionEvents = HashMap<Long, MutableList<Pair<Long, String>>>()
 
-        for ((_, personId, epochMs) in appearances) {
+        for ((photoId, personId, epochMs) in appearances) {
             if (personId.isBlank()) continue
-            val day = if (epochMs > 0L) epochMs / MS_PER_DAY else 0L
-            allDays.add(day)
-            personDays.getOrPut(personId) { HashSet() }.add(day)
-            dayPersons.getOrPut(day) { HashSet() }.add(personId)
+            val hasValidDate = epochMs > 0L
+            val day = if (hasValidDate) localDayKey(epochMs) else Long.MIN_VALUE
+            if (hasValidDate) {
+                allDays.add(day)
+                personDays.getOrPut(personId) { HashSet() }.add(day)
+                daySessionEvents.getOrPut(day) { ArrayList(4) }.add(epochMs to personId)
+            }
+            if (photoId.isNotBlank()) {
+                photoPeople.getOrPut(photoId) { HashSet() }.add(personId)
+                if (hasValidDate) photoDay.putIfAbsent(photoId, day)
+            }
         }
 
-        val pairDays = HashMap<Pair<String, String>, Int>()
-        for ((_, people) in dayPersons) {
+        // Count distinct calendar days on which (A, B) shared an actual photo OR appeared within 6h
+        val pairDistinctDays = HashMap<Pair<String, String>, MutableSet<Long>>()
+        for ((photoId, people) in photoPeople) {
             if (people.size < 2 || people.size > 40) continue
+            val day = photoDay[photoId] ?: continue
             val list = people.toList()
             for (i in 0 until list.size) {
                 for (j in i + 1 until list.size) {
-                    val key = canonicalPair(list[i], list[j])
-                    pairDays[key] = (pairDays[key] ?: 0) + 1
+                    pairDistinctDays.getOrPut(canonicalPair(list[i], list[j])) { HashSet() }.add(day)
                 }
             }
         }
+        val sessionWindowMs = 6L * 3_600_000L
+        for ((day, events) in daySessionEvents) {
+            if (events.size < 2) continue
+            val personTimes = HashMap<String, MutableList<Long>>()
+            for ((ts, pid) in events) personTimes.getOrPut(pid) { ArrayList(2) }.add(ts)
+            if (personTimes.size < 2 || personTimes.size > 40) continue
+            val entries = personTimes.entries.toList()
+            for (i in 0 until entries.size) {
+                val (pidA, timesA) = entries[i]
+                for (j in i + 1 until entries.size) {
+                    val (pidB, timesB) = entries[j]
+                    val key = canonicalPair(pidA, pidB)
+                    if (pairDistinctDays[key]?.contains(day) == true) continue
+                    val closeInSession = timesA.any { ta ->
+                        timesB.any { tb -> kotlin.math.abs(ta - tb) <= sessionWindowMs }
+                    }
+                    if (closeInSession) {
+                        pairDistinctDays.getOrPut(key) { HashSet() }.add(day)
+                    }
+                }
+            }
+        }
+        val pairDays = pairDistinctDays.mapValues { it.value.size }
 
         val ego = frontSelfieCounts.entries
             .filter { it.key.isNotBlank() && it.value >= MIN_EGO_SELFIE_COUNT }

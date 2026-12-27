@@ -102,6 +102,37 @@ internal object DogProfileMetric {
             return FaceClusteringEngine.cosineSimilarity(a, b).coerceIn(-1f, 1f)
         }
 
+        private fun isDistributedV2Slice(v: FloatArray): Boolean {
+            if (v.size != V2_OFFSET + V2_FEATURES) return false
+            var norm2 = 0f
+            var maxAbs = 0f
+            for (i in V2_OFFSET until v.size) {
+                val x = v[i]
+                norm2 += x * x
+                val ax = kotlin.math.abs(x)
+                if (ax > maxAbs) maxAbs = ax
+            }
+            if (norm2 <= 1e-12f) return false
+            return (maxAbs / sqrt(norm2)) <= 0.75f
+        }
+
+        /**
+         * Bounded `DMV2` residual-whitening pair adjustment for 736-d Flagship v2 OpenNoodle-B dogs.
+         * Guards synthetic one-hot unit vectors via distributed-slice check and bounds delta to
+         * `[-0.045f, +0.035f]` mirroring v1 `pairAdjustment`.
+         */
+        internal fun v2PairAdjustment(a: FloatArray, b: FloatArray, rawSim: Float): Float {
+            if (modelV2 == null || rawSim !in 0.30f..1f) return 0f
+            if (a.size != V2_OFFSET + V2_FEATURES || b.size != a.size) return 0f
+            if (!isDistributedV2Slice(a) || !isDistributedV2Slice(b)) return 0f
+            val pa = projectV2(a) ?: return 0f
+            val pb = projectV2(b) ?: return 0f
+            val bias = if (modelV2?.residualDeltas != null) 0.055f else 0f
+            val projSim = (FaceClusteringEngine.cosineSimilarity(pa, pb) + bias).coerceIn(-1f, 1f)
+            if (!projSim.isFinite()) return 0f
+            return (projSim - rawSim).coerceIn(-0.045f, 0.035f)
+        }
+
     private const val OFFSET = PetRecognitionEngine.PET_EMBEDDING_DIM
     private const val FEATURES = PetRecognitionEngine.PET_DINOV2_VISUAL_SLOTS
     private const val LEGACY_RANK = 64
@@ -462,6 +493,35 @@ internal object DogProfileMetric {
     // keeping only its low-rank axes and norm.
     internal class GraphCache {
         private val projections = java.util.IdentityHashMap<FloatArray, VectorProjection>()
+        private val v2Projections = java.util.IdentityHashMap<FloatArray, FloatArray>()
+        private val v2Invalid = java.util.IdentityHashMap<FloatArray, Boolean>()
+
+        private fun getOrProjectV2(v: FloatArray): FloatArray? {
+            if (v in v2Invalid) return null
+            v2Projections[v]?.let { return it }
+            val proj = if (isDistributedV2Slice(v)) projectV2(v) else null
+            if (proj == null) {
+                v2Invalid[v] = true
+                return null
+            }
+            v2Projections[v] = proj
+            return proj
+        }
+
+        fun projectedSimilarityV2(a: FloatArray, b: FloatArray): Float {
+            if (modelV2 == null || a.size != V2_OFFSET + V2_FEATURES || b.size != a.size) return Float.NaN
+            val pa = getOrProjectV2(a) ?: return Float.NaN
+            val pb = getOrProjectV2(b) ?: return Float.NaN
+            val bias = if (modelV2?.residualDeltas != null) 0.055f else 0f
+            return (FaceClusteringEngine.cosineSimilarity(pa, pb) + bias).coerceIn(-1f, 1f)
+        }
+
+        fun v2PairAdjustment(a: FloatArray, b: FloatArray, rawSim: Float): Float {
+            if (rawSim !in 0.30f..1f) return 0f
+            val view = projectedSimilarityV2(a, b)
+            if (!view.isFinite()) return 0f
+            return (view - rawSim).coerceIn(-0.045f, 0.035f)
+        }
 
         fun getOrProject(v: FloatArray, precomputed: VectorProjection? = null): VectorProjection {
             if (precomputed != null) return precomputed

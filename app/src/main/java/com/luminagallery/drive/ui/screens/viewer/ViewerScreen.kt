@@ -505,15 +505,6 @@ fun ViewerScreen(
         val byId = allPersonsForOverlay.associateBy { it.personId }
         buildOverlayFaceItems(overlayDetectedFaces, byId)
     }
-    // Silently pre-warm exact face & animal contours into L1+L2 cache after settling on a photo
-    // so long-pressing reveals pixel-tight masks instantly on frame 0 with zero oval pop-in!
-    LaunchedEffect(currentItem.id) {
-        if (currentItem.isVideo || currentItem.isRaw) return@LaunchedEffect
-        delay(380L)
-        if (appContainer.smartRecognitionManager.isPhotoIndexed(currentItem.id)) {
-            appContainer.smartRecognitionManager.prewarmFaceContoursForPhoto(currentItem)
-        }
-    }
 
     val modelPackState = appContainer.aiModelPackManager.state
     val flagshipReady by remember(modelPackState) {
@@ -913,7 +904,7 @@ fun ViewerScreen(
                                     explicitBox = confirmedBox,
                                     allowManualBoxLink = allowManualOverride
                                 )
-                                if (latestVisibleItem.id == targetItem.id) {
+                                if (showFaceOverlay && latestVisibleItem.id == targetItem.id) {
                                     if (result != null && result.canLink) {
                                         activeTargetedFaceScan = result
                                     } else {
@@ -995,7 +986,7 @@ fun ViewerScreen(
                                     tapNormY = normY,
                                     allowManualBoxLink = false
                                 )
-                                if (latestVisibleItem.id == targetItem.id) {
+                                if (showFaceOverlay && latestVisibleItem.id == targetItem.id) {
                                     if (result != null && result.foundByDetector) {
                                         activeTargetedFaceScan = result
                                     } else if (result != null) {
@@ -1870,6 +1861,15 @@ fun ViewerScreen(
                     if (removed > 0) viewModel.showMessage("Similar detections will be ignored")
                 }
             },
+            onMarkAsBystander = if (!scanResult.isPet) {
+                { faceIdToDemote ->
+                    activeTargetedFaceScan = null
+                    coroutineScope.launch {
+                        val moved = appContainer.smartRecognitionManager.markFaceAsBystanderInPhoto(faceIdToDemote)
+                        if (moved) viewModel.showMessage("Marked as bystander · AI updated")
+                    }
+                }
+            } else null,
             onRemoveDetection = { faceIdToRemove ->
                 activeTargetedFaceScan = null
                 coroutineScope.launch {

@@ -1537,6 +1537,7 @@ internal fun ViewerFaceHighlightOverlay(
         }
     }
     val measuredPillSizes = remember(faces) { androidx.compose.runtime.mutableStateMapOf<String, IntSize>() }
+    val measuredPillSizesSnapshot = measuredPillSizes.toMap()
 
     // Precompute collision-free tag anchors once so Canvas callout tethers & Floating Pills align 1:1
     val pillVisualSpecs = remember(
@@ -1547,7 +1548,8 @@ internal fun ViewerFaceHighlightOverlay(
         mainFaceIds,
         scanningFaceId,
         density,
-        useGroupLayout
+        useGroupLayout,
+        measuredPillSizesSnapshot
     ) {
         if (useGroupLayout) return@remember emptyList()
         orderedLocalizedFaces.mapNotNull { item ->
@@ -1560,10 +1562,12 @@ internal fun ViewerFaceHighlightOverlay(
             )
             val isScanningThis = scanningFaceId == item.faceId
             val isMainSubject = item.faceId in mainFaceIds
+            val measuredSize = measuredPillSizes[item.faceId]
             val extraBadgePx = if (item.isPet && !item.cropPath.isNullOrBlank()) 14f else 0f
-            val estPillWidthPx = with(density) {
+            val estPillWidthPx = measuredSize?.width?.toFloat()?.takeIf { it > 0f } ?: with(density) {
                 ((item.displayName.length.coerceIn(5, 16) * 8.2f + 48f + extraBadgePx).coerceAtMost(168f)).dp.toPx()
             }
+            val actualPillHeightPx = measuredSize?.height?.toFloat()?.takeIf { it > 0f } ?: estPillHeightPx
             val priority = when {
                 isMainSubject -> 3
                 item.isNamed -> 2
@@ -1577,7 +1581,7 @@ internal fun ViewerFaceHighlightOverlay(
                     faceId = item.faceId,
                     faceRect = anchorRect,
                     pillWidthPx = estPillWidthPx,
-                    pillHeightPx = estPillHeightPx,
+                    pillHeightPx = actualPillHeightPx,
                     priority = priority
                 )
             )
@@ -1744,9 +1748,11 @@ internal fun ViewerFaceHighlightOverlay(
                                 }
                             } while (event.changes.any { it.pressed })
 
-                            if (zoomState != null && hadMultiplePointers && transform.scale in 1.001f..1.05f) {
+                            if (zoomState != null && hadMultiplePointers && transform.scale <= 1.05f) {
                                 latestOnZoomStateChanged(false)
-                                coroutineScope.launch { zoomState.animateTo() }
+                                if (transform.scale > 1.0001f || transform.offset != Offset.Zero) {
+                                    coroutineScope.launch { zoomState.animateTo() }
+                                }
                             }
 
                             val isTap = !hadMultiplePointers && !isDrag
@@ -2665,6 +2671,7 @@ internal fun FaceRescanLinkBottomSheet(
     onOpenPersonAlbum: ((personId: String) -> Unit)?,
     onRemoveDetection: ((faceId: String) -> Unit)?,
     onIgnoreSimilar: ((faceId: String) -> Unit)? = null,
+    onMarkAsBystander: ((faceId: String) -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val imageLoader = LocalGalleryImageLoader.current
@@ -3014,10 +3021,46 @@ internal fun FaceRescanLinkBottomSheet(
                 }
             }
 
-            // Optional "Remove / Ignore similar (Not a face)" footer for existing boxes
+            // Optional "Bystander / Not a face / Remove" footer for existing boxes
             val existingId = scanResult.existingFaceId
-            if (existingId != null && (onRemoveDetection != null || onIgnoreSimilar != null)) {
+            if (existingId != null && (onRemoveDetection != null || onIgnoreSimilar != null || (!scanResult.isPet && onMarkAsBystander != null))) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                if (!scanResult.isPet && onMarkAsBystander != null) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onMarkAsBystander(existingId) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Person,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Bystander · ignore in this photo",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Moves out of People and teaches the AI to ignore similar passersby",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2
+                                )
+                            }
+                        }
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,

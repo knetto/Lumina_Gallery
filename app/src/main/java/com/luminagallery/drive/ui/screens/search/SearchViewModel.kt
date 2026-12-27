@@ -224,9 +224,8 @@ class SearchViewModel(
         smartRecognitionManager.allPersonsFlow,
         smartRecognitionManager.allActiveLightFacesFlow,
         smartRecognitionManager.smartIndexMapFlow,
-        smartRecognitionManager.progress,
         peopleFilterPrefsFlow
-    ) { persons, faces, smartMap, smartProg, (skipYoungChildren, enabledPetSpecies) ->
+    ) { persons, faces, smartMap, (skipYoungChildren, enabledPetSpecies) ->
         val validBlobs = HashMap<String, ByteArray>(smartMap.size)
         for ((itemId, entry) in smartMap) {
             val blob = entry.semanticEmbeddingBlob
@@ -239,7 +238,6 @@ class SearchViewModel(
             faces = faces,
             smartIndexByItem = smartMap,
             semanticBlobsByItem = validBlobs,
-            smartProgress = smartProg,
             skipYoungChildren = skipYoungChildren,
             enabledPetSpecies = enabledPetSpecies
         )
@@ -249,22 +247,18 @@ class SearchViewModel(
         extrasRepository.cachedLocationsMapFlow,
         extrasRepository.mediaAnnotationsFlow,
         extrasRepository.ocrTextMapFlow,
-        combine(ocrIndexerManager.progress, preferencesManager.recentSearchesFlow) { ocrProg, recents ->
-            ocrProg to recents
-        },
+        preferencesManager.recentSearchesFlow,
         smartAiEnrichmentFlow
-    ) { locs, annotations, ocrMap, (ocrProg, recents), smartAi ->
+    ) { locs, annotations, ocrMap, recents, smartAi ->
         SearchEnrichment(
             locationsByItem = locs,
             annotationsByItem = annotations,
             ocrByItem = ocrMap,
-            ocrProgress = ocrProg,
             recentSearches = recents,
             persons = smartAi.persons,
             faces = smartAi.faces,
             smartIndexByItem = smartAi.smartIndexByItem,
             semanticBlobsByItem = smartAi.semanticBlobsByItem,
-            smartProgress = smartAi.smartProgress,
             skipYoungChildren = smartAi.skipYoungChildren,
             enabledPetSpecies = smartAi.enabledPetSpecies
         )
@@ -295,6 +289,12 @@ class SearchViewModel(
             facesByPerson.getOrPut(pid) { mutableListOf() }.add(face)
             if (person.name.isNotBlank()) {
                 personNamesByPhoto.getOrPut(face.itemId) { mutableListOf() }.add(person.name)
+            }
+            if (person.isPet) {
+                val speciesLabel = PetRecognitionEngine.PetSpecies.labelForEntityKind(person.entityKind)
+                if (speciesLabel.isNotBlank()) {
+                    personNamesByPhoto.getOrPut(face.itemId) { mutableListOf() }.add(speciesLabel)
+                }
             }
         }
 
@@ -343,14 +343,17 @@ class SearchViewModel(
         val selectedPeopleList = params.selectedPersonIds.mapNotNull { selId ->
             visiblePeople.firstOrNull { it.personId == selId }
         }
-        val selectedIntersectionPhotoIds: Set<String>? = if (selectedPeopleList.isNotEmpty()) {
-            var acc: Set<String> = selectedPeopleList.first().photoIds
-            for (idx in 1 until selectedPeopleList.size) {
-                acc = acc.intersect(selectedPeopleList[idx].photoIds)
+        // If any selected person was merged/deleted/hidden, do NOT silently widen to the whole gallery!
+        val selectedIntersectionPhotoIds: Set<String>? = when {
+            params.selectedPersonIds.isEmpty() -> null
+            selectedPeopleList.size < params.selectedPersonIds.size -> emptySet()
+            else -> {
+                var acc: Set<String> = selectedPeopleList.first().photoIds
+                for (idx in 1 until selectedPeopleList.size) {
+                    acc = acc.intersect(selectedPeopleList[idx].photoIds)
+                }
+                acc
             }
-            acc
-        } else {
-            null
         }
         val companionPeople = if (selectedIntersectionPhotoIds != null && selectedIntersectionPhotoIds.isNotEmpty()) {
             visiblePeople.mapNotNull { candidate ->
@@ -686,8 +689,6 @@ class SearchViewModel(
             smartScenes = smartScenes,
             similarAnchorItem = similarAnchorItem,
             isComputingSimilar = isComputingSimilar,
-            ocrProgress = enrich.ocrProgress,
-            smartProgress = enrich.smartProgress,
             isSemanticSearchReady = hasSemanticEmbeddings,
             semanticMatchCount = semanticMatchCount
         )
@@ -713,13 +714,18 @@ class SearchViewModel(
         SearchInteraction(selected, exporting, progress, info, share, snack)
     }
 
+    private val liveProgressFlow = combine(
+        ocrIndexerManager.progress,
+        smartRecognitionManager.progress
+    ) { ocrProg, smartProg -> ocrProg to smartProg }
+
     val uiState: StateFlow<SearchUiState> = combine(
         queryControlsFlow,
         searchResultsFlow,
-        preferencesManager.preferencesFlow,
-        networkMonitor.networkState,
+        combine(preferencesManager.preferencesFlow, networkMonitor.networkState) { p, n -> p to n },
+        liveProgressFlow,
         interactionFlow
-    ) { controls, computed, prefs, net, interaction ->
+    ) { controls, computed, (prefs, net), (ocrProg, smartProg), interaction ->
         val (resolvedFrom, resolvedTo) = resolveDateRange(
             controls.preset,
             controls.custom.localFromMs,
@@ -748,8 +754,8 @@ class SearchViewModel(
             similarAnchorItem = computed.similarAnchorItem,
             isComputingSimilar = computed.isComputingSimilar,
             onlyWithText = controls.onlyWithText,
-            ocrProgress = computed.ocrProgress,
-            smartProgress = computed.smartProgress,
+            ocrProgress = ocrProg,
+            smartProgress = smartProg,
             isSemanticSearchReady = computed.isSemanticSearchReady,
             semanticMatchCount = computed.semanticMatchCount,
             gridColumns = prefs.gridColumns,
@@ -1162,7 +1168,6 @@ class SearchViewModel(
         val faces: List<LightFaceRow>,
         val smartIndexByItem: Map<String, PhotoSmartIndexEntity>,
         val semanticBlobsByItem: Map<String, ByteArray>,
-        val smartProgress: SmartIndexProgress,
         val skipYoungChildren: Boolean = false,
         val enabledPetSpecies: Set<String> = PersonClusterEntity.DEFAULT_ENABLED_PET_KINDS
     )
@@ -1171,16 +1176,28 @@ class SearchViewModel(
         val locationsByItem: Map<String, PhotoLocationEntity>,
         val annotationsByItem: Map<String, MediaAnnotationEntity>,
         val ocrByItem: Map<String, PhotoOcrEntity>,
-        val ocrProgress: OcrIndexProgress,
         val recentSearches: List<String>,
         val persons: List<PersonClusterEntity>,
         val faces: List<LightFaceRow>,
         val smartIndexByItem: Map<String, PhotoSmartIndexEntity>,
         val semanticBlobsByItem: Map<String, ByteArray>,
-        val smartProgress: SmartIndexProgress,
         val skipYoungChildren: Boolean = false,
         val enabledPetSpecies: Set<String> = PersonClusterEntity.DEFAULT_ENABLED_PET_KINDS
     )
+
+    fun snapshotResultsForViewer() {
+        val state = uiState.value
+        val personIds = state.selectedPeople.map { it.personId }
+        val key = buildSearchViewerHandoffKey(
+            query = state.query,
+            mediaType = state.selectedMediaType,
+            fromEpochMs = state.resolvedFromEpochMs,
+            toEpochMs = state.resolvedToEpochMs,
+            onlyWithText = state.onlyWithText,
+            personIds = personIds
+        )
+        SearchViewerHandoff.publish(key, state.results.map { it.id })
+    }
 
     fun setSimilarToItem(itemId: String?) {
         val clean = itemId?.takeIf { it.isNotBlank() }
@@ -1229,8 +1246,6 @@ class SearchViewModel(
         val smartScenes: List<SmartSceneCategoryChip> = emptyList(),
         val similarAnchorItem: MediaItem? = null,
         val isComputingSimilar: Boolean = false,
-        val ocrProgress: OcrIndexProgress,
-        val smartProgress: SmartIndexProgress,
         val isSemanticSearchReady: Boolean = false,
         val semanticMatchCount: Int = 0
     )
@@ -1254,6 +1269,41 @@ class SearchViewModel(
 
     companion object {
         private val localCameraMetaCache = ConcurrentHashMap<String, String>()
+
+        fun buildSearchViewerHandoffKey(
+            query: String,
+            mediaType: MediaType?,
+            fromEpochMs: Long?,
+            toEpochMs: Long?,
+            onlyWithText: Boolean,
+            personIds: List<String>
+        ): String = listOf(
+            query.trim().lowercase(Locale.ROOT),
+            mediaType?.name.orEmpty(),
+            fromEpochMs?.toString().orEmpty(),
+            toEpochMs?.toString().orEmpty(),
+            onlyWithText.toString(),
+            personIds.joinToString(",")
+        ).joinToString("|")
+    }
+
+    /**
+     * Thread-safe handoff of the exact ordered search results (including SigLIP 2 semantic
+     * ranking, `parsePersonAndSceneQuery`, and `"Find similar"`) from SearchScreen to ViewerViewModel.
+     */
+    object SearchViewerHandoff {
+        @Volatile
+        private var lastKey: String? = null
+        @Volatile
+        private var lastOrderedItemIds: List<String>? = null
+
+        fun publish(key: String, orderedItemIds: List<String>) {
+            lastKey = key
+            lastOrderedItemIds = orderedItemIds
+        }
+
+        fun peekMatchingItemIds(key: String): List<String>? =
+            if (lastKey == key) lastOrderedItemIds else null
     }
 
     class Factory(

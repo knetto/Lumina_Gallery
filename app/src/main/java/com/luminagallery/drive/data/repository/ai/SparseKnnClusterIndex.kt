@@ -45,10 +45,35 @@ internal object SparseKnnClusterIndex {
         if (invNorm <= 0f) return out
         val scale = invNorm * 127f
         for (i in vec.indices) {
-            val q = (vec[i] * scale).toInt().coerceIn(-127, 127)
+            val q = kotlin.math.round(vec[i] * scale).toInt().coerceIn(-127, 127)
             out[i] = q.toByte()
         }
         return out
+    }
+
+    /**
+     * Per-vector dynamic-range SQ8 quantization (`[-127..127]` scaled by `maxAbs(u) / 127`) with
+     * round-to-nearest so high-dimensional unit embeddings (512-d ArcFace / 1760-d Pet v2, typical
+     * component magnitude ~0.04..0.15) keep full 8-bit dynamic range and near-zero cosine quantization
+     * bias (`dotInt8(qa, qb) * scaleA * scaleB ~= cos(a, b)`).
+     */
+    internal fun quantizeUnitInt8Dynamic(vec: FloatArray, invNorm: Float): Pair<ByteArray, Float> {
+        val out = ByteArray(vec.size)
+        if (invNorm <= 0f || vec.isEmpty()) return out to 0f
+        var maxAbs = 0f
+        for (x in vec) {
+            val ax = abs(x)
+            if (ax > maxAbs) maxAbs = ax
+        }
+        val maxUnit = maxAbs * invNorm
+        if (!maxUnit.isFinite() || maxUnit <= 1e-8f) return out to 0f
+        val invQuant = 127f / maxUnit
+        val mul = invNorm * invQuant
+        for (i in vec.indices) {
+            val q = kotlin.math.round(vec[i] * mul).toInt().coerceIn(-127, 127)
+            out[i] = q.toByte()
+        }
+        return out to (maxUnit / 127f)
     }
 
     internal fun dotInt8(a: ByteArray, b: ByteArray): Int {
@@ -132,16 +157,19 @@ internal object SparseKnnClusterIndex {
         }
 
         val invNorms = FloatArray(n) { nodes[it].centroidInvNorm }
+        val qCentroidScales = FloatArray(n)
         val qCentroids = Array<ByteArray?>(n) { i ->
             val c = nodes[i]
             if (c.centroid.size == majorityDim && invNorms[i] > 0f) {
-                quantizeUnitInt8(c.centroid, invNorms[i])
+                val (qb, sc) = quantizeUnitInt8Dynamic(c.centroid, invNorms[i])
+                qCentroidScales[i] = sc
+                qb
             } else null
         }
         // Quantize up to 3 diverse prototypes/exemplars per cluster for pose/age/angle recall
-        val qAltProtos = Array<List<ByteArray>>(n) { i ->
+        val qAltProtos = Array<List<Pair<ByteArray, Float>>>(n) { i ->
             val c = nodes[i]
-            val selected = ArrayList<ByteArray>(3)
+            val selected = ArrayList<Pair<ByteArray, Float>>(3)
             val candidates = ArrayList<FloatArray>(c.prototypes.size + c.exemplarEmbeddings.size)
             for (p in c.prototypes) if (p.embedding.size == majorityDim) candidates.add(p.embedding)
             for (ex in c.exemplarEmbeddings) if (ex.size == majorityDim) candidates.add(ex)
@@ -149,7 +177,7 @@ internal object SparseKnnClusterIndex {
                 if (selected.size >= 3) break
                 if (FaceClusteringEngine.cosineSimilarity(vec, c.centroid) < 0.85f) {
                     val vi = FaceClusteringEngine.computeInvNorm(vec)
-                    if (vi > 0f) selected.add(quantizeUnitInt8(vec, vi))
+                    if (vi > 0f) selected.add(quantizeUnitInt8Dynamic(vec, vi))
                 }
             }
             selected
@@ -159,63 +187,87 @@ internal object SparseKnnClusterIndex {
         val nValid = validIndices.size
         val shortCap = min(nValid - 1, max(kCap * 2, SHORTLIST_CAP)).coerceAtLeast(1)
 
-        val shortIdx = IntArray(shortCap)
-        val shortScore = IntArray(shortCap)
+        // Step 1: Symmetric O(N^2 / 2) dynamic SQ8 shortlist scan (computes each unordered pair once!)
+        val useDirectExact = nValid <= kCap + 1
+        val shortIdxAll = Array(n) { if (qCentroids[it] != null) IntArray(shortCap) else IntArray(0) }
+        val shortScoreAll = Array(n) { if (qCentroids[it] != null) FloatArray(shortCap) { -2f } else FloatArray(0) }
+        val shortFilled = IntArray(n)
+        val shortMinPos = IntArray(n)
+        val shortMinScore = FloatArray(n) { Float.POSITIVE_INFINITY }
 
-        val neighbors = Array(n) { i ->
-            val qi = qCentroids[i] ?: return@Array NeighborList(IntArray(0), FloatArray(0), 0)
-            val ci = nodes[i]
-            val qAltsI = qAltProtos[i]
+        fun offerShortlist(nodeIdx: Int, peerIdx: Int, score: Float) {
+            val sIdx = shortIdxAll[nodeIdx]
+            val sSc = shortScoreAll[nodeIdx]
+            val filled = shortFilled[nodeIdx]
+            if (filled < shortCap) {
+                sIdx[filled] = peerIdx
+                sSc[filled] = score
+                if (filled == 0 || score < shortMinScore[nodeIdx]) {
+                    shortMinScore[nodeIdx] = score
+                    shortMinPos[nodeIdx] = filled
+                }
+                shortFilled[nodeIdx] = filled + 1
+            } else if (score > shortMinScore[nodeIdx]) {
+                val mp = shortMinPos[nodeIdx]
+                sIdx[mp] = peerIdx
+                sSc[mp] = score
+                var newMin = sSc[0]
+                var newPos = 0
+                for (m in 1 until shortCap) {
+                    if (sSc[m] < newMin) {
+                        newMin = sSc[m]
+                        newPos = m
+                    }
+                }
+                shortMinScore[nodeIdx] = newMin
+                shortMinPos[nodeIdx] = newPos
+            }
+        }
 
-            // Step 1: exact INT8 shortlist scan (fast 128-byte SIMD-friendly integer dot)
-            var sFilled = 0
-            var minSPos = 0
-            var minSScore = Int.MIN_VALUE
-            val useDirectExact = nValid <= kCap + 1
-            if (!useDirectExact) {
-                for (vi in 0 until nValid) {
-                    val j = validIndices.data[vi]
-                    if (j == i) continue
+        if (!useDirectExact) {
+            for (va in 0 until nValid) {
+                val i = validIndices.data[va]
+                val qi = qCentroids[i] ?: continue
+                val sci = qCentroidScales[i]
+                val qAltsI = qAltProtos[i]
+                for (vb in (va + 1) until nValid) {
+                    val j = validIndices.data[vb]
                     val qj = qCentroids[j] ?: continue
-                    var sc = dotInt8(qi, qj)
+                    val scj = qCentroidScales[j]
+                    var sc = dotInt8(qi, qj) * sci * scj
                     val qAltsJ = qAltProtos[j]
-                    for (aj in qAltsJ) {
-                        val s2 = dotInt8(qi, aj)
+                    for ((aj, scAj) in qAltsJ) {
+                        val s2 = dotInt8(qi, aj) * sci * scAj
                         if (s2 > sc) sc = s2
                     }
-                    for (ai in qAltsI) {
-                        val s3 = dotInt8(ai, qj)
+                    for ((ai, scAi) in qAltsI) {
+                        val s3 = dotInt8(ai, qj) * scAi * scj
                         if (s3 > sc) sc = s3
                     }
-                    if (sFilled < shortCap) {
-                        shortIdx[sFilled] = j
-                        shortScore[sFilled] = sc
-                        if (sFilled == 0 || sc < minSScore) {
-                            minSScore = sc
-                            minSPos = sFilled
-                        }
-                        sFilled++
-                    } else if (sc > minSScore) {
-                        shortIdx[minSPos] = j
-                        shortScore[minSPos] = sc
-                        minSScore = shortScore[0]
-                        minSPos = 0
-                        for (m in 1 until shortCap) {
-                            if (shortScore[m] < minSScore) {
-                                minSScore = shortScore[m]
-                                minSPos = m
-                            }
-                        }
-                    }
-                }
-            } else {
-                for (vi in 0 until nValid) {
-                    val j = validIndices.data[vi]
-                    if (j != i) shortIdx[sFilled++] = j
+                    offerShortlist(i, j, sc)
+                    offerShortlist(j, i, sc)
                 }
             }
+        } else {
+            for (va in 0 until nValid) {
+                val i = validIndices.data[va]
+                val sIdx = shortIdxAll[i]
+                var f = 0
+                for (vb in 0 until nValid) {
+                    val j = validIndices.data[vb]
+                    if (j != i) sIdx[f++] = j
+                }
+                shortFilled[i] = f
+            }
+        }
 
-            // Step 2: exact float cosine re-ranking to top-K (preserving strong pose/lighting sub-prototypes)
+        val neighbors = Array(n) { i ->
+            if (qCentroids[i] == null) return@Array NeighborList(IntArray(0), FloatArray(0), 0)
+            val ci = nodes[i]
+            val sFilled = shortFilled[i]
+            val shortIdx = shortIdxAll[i]
+
+            // Step 2: exact float cosine re-ranking to top-K (preserving prototypes & exemplars)
             val topIdx = IntArray(min(kCap, sFilled))
             val topSim = FloatArray(min(kCap, sFilled)) { -2f }
             var filled = 0
@@ -237,6 +289,24 @@ internal object SparseKnnClusterIndex {
                     for (p in cj.prototypes) {
                         if (p.embedding.size == ci.centroid.size) {
                             val ps = FaceClusteringEngine.fastCosineSimilarity(ci.centroid, invNorms[i], p.embedding, p.invNorm)
+                            if (ps > s) s = ps
+                        }
+                    }
+                }
+                for (ex in ci.exemplarEmbeddings) {
+                    if (ex.size == cj.centroid.size) {
+                        val exInv = FaceClusteringEngine.computeInvNorm(ex)
+                        if (exInv > 0f) {
+                            val ps = FaceClusteringEngine.fastCosineSimilarity(ex, exInv, cj.centroid, invNorms[j])
+                            if (ps > s) s = ps
+                        }
+                    }
+                }
+                for (ex in cj.exemplarEmbeddings) {
+                    if (ex.size == ci.centroid.size) {
+                        val exInv = FaceClusteringEngine.computeInvNorm(ex)
+                        if (exInv > 0f) {
+                            val ps = FaceClusteringEngine.fastCosineSimilarity(ci.centroid, invNorms[i], ex, exInv)
                             if (ps > s) s = ps
                         }
                     }
@@ -306,6 +376,20 @@ internal object SparseKnnClusterIndex {
         }
 
         // Precompute median-centered CSLS hubness term per node (resistant to 1 giant split cluster!)
+        val majorityDim = rawKindClusters
+            .filter { it.centroid.isNotEmpty() }
+            .groupingBy { it.centroid.size }
+            .eachCount()
+            .maxByOrNull { it.value }?.key ?: 512
+        val petSpeciesForHub = if (isHuman) null else PetRecognitionEngine.PetSpecies.fromEntityKind(entityKind)
+        val splitExcludeFloor = when {
+            isHuman && FaceClusteringEngine.isArcFace512(majorityDim) -> 0.44f
+            isHuman -> 0.56f
+            PetRecognitionEngine.isPetV2Embedding(majorityDim) ->
+                (PetRecognitionEngine.clusterThresholdFor(majorityDim, petSpeciesForHub) - 0.04f).coerceAtLeast(0.32f)
+            else ->
+                (PetRecognitionEngine.clusterThresholdFor(majorityDim, petSpeciesForHub) - 0.04f).coerceAtLeast(0.50f)
+        }
         val hubVals = FloatArray(n)
         val tmpHub = FloatArray(8)
         for (i in 0 until n) {
@@ -317,7 +401,7 @@ internal object SparseKnnClusterIndex {
                 val j = nb.indices[k]
                 val cj = rawKindClusters[j]
                 val ineligible = !FaceClusteringEngine.isAutoConsolidationPairEligible(ci, cj, rejectedPairs, effYouthIds)
-                if (ineligible || (nb.sims[k] >= 0.15f && nb.sims[k] < 0.44f)) {
+                if (ineligible || (nb.sims[k] >= 0.15f && nb.sims[k] < splitExcludeFloor)) {
                     tmpHub[cnt++] = nb.sims[k].coerceAtLeast(0f)
                 }
             }
@@ -389,8 +473,11 @@ internal object SparseKnnClusterIndex {
                 if (!nodeEligibleWithRival) continue
                 val partnerIncompatible = !FaceClusteringEngine.isAutoConsolidationPairEligible(cPartner, cr, rejectedPairs, effYouthIds)
                 if (!partnerIncompatible) continue
-                val temporalOnlySeparation = !hasHardConflict(cPartner, cr) &&
-                    nb.sims[k] >= min(edgeSim - 0.12f, hardFloor)
+                val partnerRivalSim = FaceClusteringEngine.combinedAutoConsolidationSim(cPartner, cr, isHuman, dogCache = dogCache).second
+                val partnerRivalHardConflict = hasHardConflict(cPartner, cr) ||
+                    FaceClusteringEngine.isGraphNegativeVetoed(cPartner, cr, max(partnerRivalSim, 0f), isHuman)
+                val temporalOnlySeparation = !partnerRivalHardConflict &&
+                    partnerRivalSim >= min(edgeSim - 0.12f, hardFloor)
                 if (temporalOnlySeparation) continue
                 if (nb.sims[k] >= edgeSim - margin) return true
             }
@@ -467,7 +554,37 @@ internal object SparseKnnClusterIndex {
                     })
                 }
                 if (!okEx) continue
+                // Mirror dense graph pet safety guard: headless multi-photo cat/dog clusters must
+                // clear reciprocal top-1 + raw centroid floor so sparse >1,200 scaling has zero safety cliff!
+                if (!isHuman && entityKind != PersonClusterEntity.KIND_PET_BIRD &&
+                    PetRecognitionEngine.isDinoPetEmbedding(ci.centroid.size)
+                ) {
+                    val headPairSim = PetRecognitionEngine.evaluateDualPetHeadPair(ci, cj)
+                    val bothHaveHeads = headPairSim > PetRecognitionEngine.HEAD_SIM_UNAVAILABLE_GUARD
+                    if (!bothHaveHeads) {
+                        val nbLo = index.neighbors[lo]
+                        val nbHi = index.neighbors[hi]
+                        val mutualTop1 = (nbLo.count > 0 && nbLo.indices[0] == hi) &&
+                            (nbHi.count > 0 && nbHi.indices[0] == lo)
+                        val established = ci.sampleCount >= 3 && cj.sampleCount >= 3
+                        val bothMulti = ci.sampleCount >= 2 && cj.sampleCount >= 2
+                        val autoFloor = PetRecognitionEngine.autoConsolidateThresholdFor(
+                            ci.centroid.size, PetRecognitionEngine.PetSpecies.fromEntityKind(entityKind)
+                        )
+                        if (!mutualTop1) continue
+                        if (established && centroidSim < autoFloor + 0.09f) continue
+                        if (entityKind == PersonClusterEntity.KIND_PET_CAT && bothMulti && centroidSim < autoFloor + 0.05f) continue
+                    }
+                }
                 val csls = sim - 0.20f * (hubVals[lo] + hubVals[hi]) + 0.05f * jaccard
+                // CSLS hubness veto parity with dense graph (`sim - 0.5*(hubLo+hubHi)` below safe floor)
+                val cslsBypassFloor = if (isHuman && FaceClusteringEngine.isArcFace512(majorityDim)) 0.62f
+                else if (isHuman) 0.72f
+                else PetRecognitionEngine.autoConsolidateThresholdFor(majorityDim, petSpeciesForHub) + 0.06f
+                val meanHub = 0.5f * (hubVals[lo] + hubVals[hi])
+                if (sim < cslsBypassFloor && meanHub >= splitExcludeFloor * 0.75f && (sim - meanHub) < 0.06f) {
+                    continue
+                }
                 edges.add(CandidateEdge(lo, hi, sim, csls))
             }
         }

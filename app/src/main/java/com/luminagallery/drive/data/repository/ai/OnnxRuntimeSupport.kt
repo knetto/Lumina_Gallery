@@ -69,6 +69,13 @@ internal object OnnxRuntimeSupport {
     fun isHardwareAcceleratedFor(modelKey: String): Boolean =
         isQnnHtpActiveFor(modelKey) || isWebGpuActiveFor(modelKey)
 
+    fun clearActiveModelKey(modelKey: String) {
+        if (modelKey.isNotBlank()) {
+            qnnHtpActiveModelKeys.remove(modelKey)
+            webGpuActiveModelKeys.remove(modelKey)
+        }
+    }
+
     /**
      * Selects safe multi-core thread count (`4` on 4+ core CPUs, bounded `1..2` on dual-core).
      */
@@ -493,12 +500,12 @@ internal object OnnxRuntimeSupport {
                         val fpHash = Build.FINGERPRINT.hashCode().toUInt().toString(16)
                         File(qnnContextCacheDir(context), "${safeName}_${srcFile.length()}_$fpHash.qnn.onnx")
                     } else null
-                    val qnnOpts = mapOf(
-                        "backend_path" to htpBackendFile.absolutePath,
-                        "htp_performance_mode" to qnnPerformanceMode,
-                        "enable_htp_fp16_precision" to "1",
-                        "htp_graph_finalization_optimization_mode" to "3"
-                    )
+                    val qnnOpts = buildMap {
+                        put("backend_path", htpBackendFile.absolutePath)
+                        put("htp_performance_mode", qnnPerformanceMode)
+                        if (!isQuantizedInt8) put("enable_htp_fp16_precision", "1")
+                        put("htp_graph_finalization_optimization_mode", "3")
+                    }
                     try {
                         // Fast path: load previously compiled HTP context binary (~50 ms startup)
                         val created = if (prevState == AcceleratorProbeState.VERIFIED_OK &&
@@ -567,7 +574,14 @@ internal object OnnxRuntimeSupport {
                     } catch (err: Throwable) {
                         if (err is VirtualMachineError && err !is OutOfMemoryError) throw err
                         runCatching { ctxFile?.delete() }
-                        writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
+                        if (err is OutOfMemoryError) {
+                            // Never permanently block QNN HTP on a transient OOM during scanning.
+                            if (prevState == AcceleratorProbeState.UNTESTED) {
+                                writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v2", AcceleratorProbeState.UNTESTED, srcFileLen)
+                            }
+                        } else {
+                            writeAcceleratorProbeStateSync(context, modelKey, "qnn_htp_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
+                        }
                         Log.d(TAG, "QNN HTP EP fallback for $modelKey (${err.message}); trying WebGPU/CPU")
                     }
                 }
@@ -628,7 +642,13 @@ internal object OnnxRuntimeSupport {
                     }
                 } catch (err: Throwable) {
                     if (err is VirtualMachineError && err !is OutOfMemoryError) throw err
-                    writeAcceleratorProbeStateSync(context, modelKey, "webgpu_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
+                    if (err is OutOfMemoryError) {
+                        if (prevState == AcceleratorProbeState.UNTESTED) {
+                            writeAcceleratorProbeStateSync(context, modelKey, "webgpu_v2", AcceleratorProbeState.UNTESTED, srcFileLen)
+                        }
+                    } else {
+                        writeAcceleratorProbeStateSync(context, modelKey, "webgpu_v2", AcceleratorProbeState.BLOCKED, srcFileLen)
+                    }
                     Log.d(TAG, "WebGPU EP fallback for $modelKey (${err.message}); using CPU")
                 }
             }

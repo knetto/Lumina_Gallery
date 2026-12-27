@@ -756,8 +756,9 @@ class FaceEmbeddingEngine(private val context: Context) {
         }
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val halfSpan = cropSpan * 0.65f
-        val touchesHorizEdge = (cx - halfSpan < 0f) || (cx + halfSpan > source.width.toFloat())
-        if (touchesHorizEdge && source.width >= 32 && source.height >= 32) {
+        val touchesAnyEdge = (cx - halfSpan < 0f) || (cx + halfSpan > source.width.toFloat()) ||
+            (cy - halfSpan < 0f) || (cy + halfSpan > source.height.toFloat())
+        if (touchesAnyEdge && source.width >= 32 && source.height >= 32) {
             val rL = floor(cx - halfSpan).toInt()
             val rT = floor(cy - halfSpan).toInt()
             val rR = ceil(cx + halfSpan).toInt()
@@ -1073,11 +1074,13 @@ class FaceEmbeddingEngine(private val context: Context) {
                         val avgNorm = (n0 + n1) * 0.5f
                         val merged = fusePreL2NormWeightedEmbeddings(listOf(v0 to 1.0f, v1 to 1.0f))
                         if (merged.isEmpty()) return@runCatching null
+                        val flipCos = FaceClusteringEngine.cosineSimilarity(v0, v1).coerceIn(-1f, 1f)
                         out[cropsByIndex[k].first] = EmbeddingWithNorm(
                             embedding = merged,
                             rawFeatureNorm = if (ada101 && avgNorm <= 1.5f) 0f else avgNorm,
                             isFlagshipR50 = r50,
-                            isFlagshipR100 = r100
+                            isFlagshipR100 = r100,
+                            flipConsistencyCosine = flipCos
                         )
                     }
                     out
@@ -1270,7 +1273,46 @@ class FaceEmbeddingEngine(private val context: Context) {
                             }
                         }
                     }.getOrDefault(false)
-                    if (batchOk || isUsingQnnNpu) return@runCatching
+                    if (batchOk) return@runCatching
+                    if (isUsingQnnNpu) {
+                        // Mid-scan QNN HTP failure: fall back cleanly to CPU session for this face instead of silently dropping it!
+                        val activeKey = loadedModelName ?: activeModelAssetName
+                        val fallbackFile = materializeModelFile(activeKey)
+                        if (fallbackFile != null) {
+                            runCatching {
+                                OrtSession.SessionOptions().use { cpuOpts ->
+                                    OnnxRuntimeSupport.configureSessionOptions(
+                                        opts = cpuOpts,
+                                        intraOpThreads = OnnxRuntimeSupport.optimalInferenceThreads(),
+                                        enableXnnpack = false,
+                                        isQuantizedInt8 = false,
+                                        hasStaticShape = false,
+                                        minimizeMemory = OnnxRuntimeSupport.shouldMinimizeMemoryForLightModel(context)
+                                    )
+                                    val cpuSess = env.createSession(fallbackFile.absolutePath, cpuOpts)
+                                    runCatching { ortSession?.close() }
+                                    ortSession = cpuSess
+                                    OnnxRuntimeSupport.clearActiveModelKey(activeKey)
+                                    val fbShape = longArrayOf(2L, 3L, h.toLong(), w.toLong())
+                                    batched.rewind()
+                                    OnnxTensor.createTensor(env, batched, fbShape).use { t ->
+                                        cpuSess.run(mapOf(inputName to t)).use { res ->
+                                            val rows = res[0].value as? Array<*>
+                                            val v0 = rows?.getOrNull(0) as? FloatArray
+                                            val v1 = rows?.getOrNull(1) as? FloatArray
+                                            if (v0 != null && v0.size >= 32 && v1 != null && v1.size >= 32) {
+                                                outRawNorms?.add(vectorL2Norm(v0))
+                                                outRawNorms?.add(vectorL2Norm(v1))
+                                                outWeightedRaw.add(v0 to scaleWeight)
+                                                outWeightedRaw.add(v1 to scaleWeight)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return@runCatching
+                    }
                     supportsDynamicBatch = false
                 }
 
@@ -1327,9 +1369,11 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     fun close() {
         synchronized(inferenceLock) {
+            val prevKey = loadedModelName
             runCatching { ortSession?.close() }
             ortSession = null
             loadedModelName = null
+            prevKey?.let(OnnxRuntimeSupport::clearActiveModelKey)
             initAttempted = false
             reusablePixels = null
             reusableNchwArr = null

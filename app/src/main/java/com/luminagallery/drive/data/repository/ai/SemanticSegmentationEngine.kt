@@ -111,7 +111,8 @@ class SemanticSegmentationEngine(private val context: Context) {
     data class PersonAffordanceMetrics(
         val holdingPhoneDisengaged: Boolean = false,
         val sharedSocialAnchorGroup: Boolean = false,
-        val interactingWithPetOrProp: Boolean = false
+        val interactingWithPetOrProp: Boolean = false,
+        val holdingPhoneAtEar: Boolean = false
     )
 
     data class SceneOverview(
@@ -2415,7 +2416,8 @@ class SemanticSegmentationEngine(private val context: Context) {
 
         /**
          * Person-Object behavioral affordance graph (zero extra YOLO inference):
-         * - `holdingPhoneDisengaged`: person looking down with `cell phone` (67) inside torso/hand zone (not mirror selfie!).
+         * - `holdingPhoneDisengaged`: person looking down with `cell phone` (67) inside torso/hand zone
+         *   OR holding a `cell phone` against their ear/cheek on a phone call while turned off-camera (not mirror selfie!).
          * - `sharedSocialAnchorGroup`: 2+ persons sharing the same `dining table` (60), `couch` (57), or `cake` (55).
          * - `interactingWithPetOrProp`: person overlapping/adjacent to a foreground pet (`dog`/`cat`) or `sports ball` (32).
          */
@@ -2426,27 +2428,47 @@ class SemanticSegmentationEngine(private val context: Context) {
             petBoxes: List<PersonMemoryEngine.FaceBox>,
             eulerXs: FloatArray,
             gazePitches: FloatArray,
-            isMirrorScene: Boolean = false
+            isMirrorScene: Boolean = false,
+            absEulerYs: FloatArray = FloatArray(0),
+            cameraEyeContacts: FloatArray = FloatArray(0)
         ): List<PersonAffordanceMetrics> {
             val n = faceBoxes.size
             if (n == 0) return emptyList()
             val phoneHeld = BooleanArray(n)
+            val phoneAtEar = BooleanArray(n)
             val sharedAnchor = BooleanArray(n)
             val petOrProp = BooleanArray(n)
 
             for (obj in affordanceObjects) {
                 if (!obj.box.isValidBox) continue
                 when (obj.cocoClassId) {
-                    67 -> if (!isMirrorScene && obj.score >= 0.28f) {
+                    67 -> if (!isMirrorScene && obj.score >= 0.25f) {
                         for (i in 0 until n) {
                             val pb = matchedPersonBoxes.getOrNull(i) ?: faceBoxes[i]
+                            val fBox = faceBoxes[i]
                             val cx = obj.box.centerX; val cy = obj.box.centerY
-                            val inTorso = cx in (pb.left - pb.width * 0.15f)..(pb.right + pb.width * 0.15f) &&
-                                cy in (faceBoxes[i].bottom)..(pb.bottom + pb.height * 0.10f)
+                            val inTorso = obj.score >= 0.28f &&
+                                cx in (pb.left - pb.width * 0.15f)..(pb.right + pb.width * 0.15f) &&
+                                cy in (fBox.bottom)..(pb.bottom + pb.height * 0.10f)
                             val pitch = gazePitches.getOrNull(i) ?: Float.NaN
                             val headPitch = eulerXs.getOrNull(i) ?: 0f
                             val lookingDown = (pitch.isFinite() && pitch < -14f) || headPitch < -12f
-                            if (inTorso && lookingDown) phoneHeld[i] = true
+                            val fw = fBox.width.coerceAtLeast(0.02f)
+                            val fh = fBox.height.coerceAtLeast(0.02f)
+                            val atEarOrCheek = cx in (fBox.left - fw * 0.75f)..(fBox.right + fw * 0.75f) &&
+                                cy in (fBox.top - fh * 0.25f)..(fBox.bottom + fh * 0.45f) &&
+                                obj.box.area <= maxOf(fBox.area * 2.5f, 0.03f)
+                            val absYaw = absEulerYs.getOrNull(i) ?: Float.NaN
+                            val eyeContact = cameraEyeContacts.getOrNull(i) ?: -1f
+                            val notCameraEngaged = (absYaw.isFinite() && absYaw >= 24f) ||
+                                (eyeContact in 0f..0.38f) ||
+                                (!absYaw.isFinite() && eyeContact < 0f)
+                            if (inTorso && lookingDown) {
+                                phoneHeld[i] = true
+                            } else if (atEarOrCheek && notCameraEngaged) {
+                                phoneHeld[i] = true
+                                phoneAtEar[i] = true
+                            }
                         }
                     }
                     55, 57, 60 -> {
@@ -2488,7 +2510,8 @@ class SemanticSegmentationEngine(private val context: Context) {
                 PersonAffordanceMetrics(
                     holdingPhoneDisengaged = phoneHeld[i],
                     sharedSocialAnchorGroup = sharedAnchor[i],
-                    interactingWithPetOrProp = petOrProp[i]
+                    interactingWithPetOrProp = petOrProp[i],
+                    holdingPhoneAtEar = phoneAtEar[i]
                 )
             }
         }

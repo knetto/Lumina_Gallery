@@ -1100,7 +1100,22 @@ internal object WidgetMediaRepository {
             val persons = runCatching { smartDao.getAllPersons() }.getOrDefault(emptyList())
             val faces = runCatching { smartDao.getAllActiveLightFacesSync() }.getOrDefault(emptyList())
             val smartIndex = if (needTagData) {
-                runCatching { smartDao.getAllSmartIndex() }.getOrDefault(emptyList())
+                runCatching {
+                    // Use BLOB-free metadata projection to avoid loading 30-50 MB of semantic
+                    // embedding vectors inside the low-memory widget provider process!
+                    smartDao.getAllSmartIndexMeta().map { meta ->
+                        PhotoSmartIndexEntity(
+                            itemId = meta.itemId,
+                            dateModifiedMs = meta.dateModifiedMs,
+                            faceCount = meta.faceCount,
+                            labelsCsv = meta.labelsCsv,
+                            labelSearchTokens = meta.labelSearchTokens,
+                            isDriveItem = meta.isDriveItem,
+                            indexedAtEpochMs = meta.indexedAtEpochMs,
+                            semanticEmbeddingBlob = ByteArray(0)
+                        )
+                    }
+                }.getOrDefault(emptyList())
             } else emptyList()
             val annotations = if (needTagData) {
                 runCatching { extrasDao.getAllAnnotations() }.getOrDefault(emptyList())
