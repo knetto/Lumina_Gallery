@@ -1100,12 +1100,18 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         bodyOn, FaceClusteringEngine.computeInvNorm(bodyOn),
                         separateHeadOn, FaceClusteringEngine.computeInvNorm(separateHeadOn)
                     )
-                    if (agreement >= headAgreementFloor) {
-                        fusedOn = fuseDualCropPetVectors(
-                            bodyOn,
-                            separateHeadOn,
-                            headWeight = headFusionWeight
-                        )
+                    // Smooth continuous confidence & agreement fusion (replaces brittle binary step!)
+                    val agreeFloor = headAgreementFloor - 0.08f
+                    if (agreement >= agreeFloor) {
+                        val agreeScale = ((agreement - agreeFloor) / 0.16f).coerceIn(0f, 1f)
+                        val effHeadW = (headFusionWeight * headConf.coerceIn(0.35f, 1.0f) * agreeScale).coerceIn(0f, headFusionWeight)
+                        if (effHeadW > 0.02f) {
+                            fusedOn = fuseDualCropPetVectors(
+                                bodyOn,
+                                separateHeadOn,
+                                headWeight = effHeadW
+                            )
+                        }
                     }
                 } else {
                     headConf = 0f

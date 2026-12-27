@@ -44,7 +44,8 @@ internal class FaceOutlineDetector(private val context: Context) {
         val contour: List<FaceClusteringEngine.Point2D>,
         val zConvexity: Float,
         val eyeAspectRatio: Float,
-        val mouthApertureRatio: Float
+        val mouthApertureRatio: Float,
+        val mouthCornerLift: Float = 0f
     )
 
     fun confirmsLowContrastFace(source: Bitmap, box: PersonMemoryEngine.FaceBox, roll: Float): Boolean {
@@ -218,12 +219,18 @@ internal class FaceOutlineDetector(private val context: Context) {
             val mouthW = dist2d(78, 308).coerceAtLeast(1e-3f)
             val mouthH = dist2d(13, 14)
             val mar = (mouthH / mouthW).coerceIn(0f, 2.0f)
+            // Positive mouthCornerLift indicates upturned smiling mouth corners (landmarks 61/291 vs 13/14)
+            val outerMouthW = dist2d(61, 291).coerceAtLeast(1e-3f)
+            val centerMouthY = (ly(13) + ly(14)) * 0.5f
+            val cornersMouthY = (ly(61) + ly(291)) * 0.5f
+            val mouthCornerLift = ((centerMouthY - cornersMouthY) / outerMouthW).coerceIn(-0.6f, 0.6f)
 
             return FaceMesh3DMetrics(
                 contour = points,
                 zConvexity = zConvexity,
                 eyeAspectRatio = ear,
-                mouthApertureRatio = mar
+                mouthApertureRatio = mar,
+                mouthCornerLift = mouthCornerLift
             )
         } catch (e: Exception) {
             Log.w("FaceOutline", "Mesh unavailable, using ML Kit contours", e)

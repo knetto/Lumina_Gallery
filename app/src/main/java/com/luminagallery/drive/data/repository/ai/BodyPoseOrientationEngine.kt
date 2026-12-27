@@ -47,8 +47,111 @@ internal object BodyPoseOrientationScorer {
         val shoulderConfidence: Float,
         val torsoEngagementScore: Float,
         val armsEngagedScore: Float = 0f,
-        val bodyOrientationToGroup: Float = 0f
+        val bodyOrientationToGroup: Float = 0f,
+        val posingGestureScore: Float = 0f,
+        val phoneTuckedPosture: Float = 0f,
+        val headLeanX: Float = 0f,
+        val leftWristNorm: Pair<Float, Float>? = null,
+        val rightWristNorm: Pair<Float, Float>? = null,
+        val shoulderBoxNorm: PersonMemoryEngine.FaceBox? = null,
+        val leftShoulderNorm: Pair<Float, Float>? = null,
+        val rightShoulderNorm: Pair<Float, Float>? = null
     )
+
+    /**
+     * 3D torso/shoulder facing vs. head yaw shift:
+     * - Head turned toward a friend (`32..64°`) while shoulders stay square/open to camera (`+0.22f`)
+     * - Sideways-walking profile torso with deep shoulder offset and no posing gesture (`-0.24f`)
+     */
+    fun compute3DTorsoFacingShift(
+        pose: BodyPosePrediction?,
+        absEulerY: Float,
+        leftShoulderDepth: Float,
+        rightShoulderDepth: Float
+    ): Float {
+        if (pose == null || pose.shoulderConfidence < 0.30f) return 0f
+        val hasBothDepths = leftShoulderDepth in 0f..1f && rightShoulderDepth in 0f..1f
+        val shDepthDiff = if (hasBothDepths) abs(leftShoulderDepth - rightShoulderDepth) else -1f
+        if (absEulerY in 32f..64f && pose.signedShoulderSpan >= 1.15f && (!hasBothDepths || shDepthDiff <= 0.14f)) {
+            return 0.22f
+        }
+        if (pose.shoulderConfidence >= 0.32f &&
+            abs(pose.signedShoulderSpan) <= 0.45f &&
+            hasBothDepths &&
+            shDepthDiff >= 0.16f &&
+            pose.armsEngagedScore < 0.25f &&
+            pose.posingGestureScore < 0.25f
+        ) {
+            return -0.24f
+        }
+        return 0f
+    }
+
+    data class LimbContactMetrics(
+        val hasLimbContactWithPeer: Boolean = false,
+        val inwardLeanPairCount: Int = 0
+    )
+
+    /**
+     * Detects genuine physical arm-around-shoulder / hug / carrying contact (wrist inside a
+     * depth-compatible peer's expanded upper-torso/shoulder box) and inward head-lean convergence
+     * between adjacent peers — far more specific than raw dilated mask overlap in crowds!
+     */
+    fun computeLimbContactAndLeanPairs(
+        poses: Map<Int, BodyPosePrediction>,
+        faceCentersX: Map<Int, Float>,
+        faceDepths: Map<Int, Float>
+    ): Map<Int, LimbContactMetrics> {
+        if (poses.size < 2) return emptyMap()
+        val contact = HashSet<Int>()
+        val leanCounts = HashMap<Int, Int>()
+        val keys = poses.keys.toList()
+        for (idxA in keys.indices) {
+            val i = keys[idxA]
+            val pi = poses[i] ?: continue
+            val di = faceDepths[i] ?: -1f
+            val cxi = faceCentersX[i] ?: continue
+            for (idxB in keys.indices) {
+                if (idxA == idxB) continue
+                val j = keys[idxB]
+                val pj = poses[j] ?: continue
+                val dj = faceDepths[j] ?: -1f
+                if (di in 0f..1f && dj in 0f..1f && abs(di - dj) > 0.16f) continue
+                val shBoxJ = pj.shoulderBoxNorm
+                if (shBoxJ != null && shBoxJ.isValidBox) {
+                    val padX = shBoxJ.width * 0.18f
+                    val padY = shBoxJ.height * 0.25f
+                    val wL = pi.leftWristNorm
+                    val wR = pi.rightWristNorm
+                    val lHit = wL != null && wL.first in (shBoxJ.left - padX)..(shBoxJ.right + padX) &&
+                        wL.second in (shBoxJ.top - padY)..(shBoxJ.bottom + padY)
+                    val rHit = wR != null && wR.first in (shBoxJ.left - padX)..(shBoxJ.right + padX) &&
+                        wR.second in (shBoxJ.top - padY)..(shBoxJ.bottom + padY)
+                    if (lHit || rHit) {
+                        contact.add(i)
+                        contact.add(j)
+                    }
+                }
+                if (idxB > idxA) {
+                    val cxj = faceCentersX[j] ?: continue
+                    val dist = abs(cxj - cxi)
+                    if (dist in 0.05f..0.42f) {
+                        val dirIJ = cxj - cxi
+                        if (pi.headLeanX * dirIJ > 0.14f && pj.headLeanX * (-dirIJ) > 0.14f) {
+                            leanCounts[i] = (leanCounts[i] ?: 0) + 1
+                            leanCounts[j] = (leanCounts[j] ?: 0) + 1
+                        }
+                    }
+                }
+            }
+        }
+        return keys.associateWith { id ->
+            LimbContactMetrics(
+                hasLimbContactWithPeer = id in contact,
+                inwardLeanPairCount = leanCounts[id] ?: 0
+            )
+        }
+    }
 
     data class SquareCropSpec(
         val x0: Int,
@@ -189,9 +292,53 @@ internal object BodyPoseOrientationScorer {
         } else 0f
         val orientation = (spanNorm + towardGroupBonus).coerceIn(-1f, 1f)
 
+        // Split posing gesture (raised wrist to cheek/head/shoulder) vs phone-tucked posture
+        val fw = faceBox.width.coerceAtLeast(1e-4f)
+        val nose = keypointsNormImg[KP_NOSE]
+        val lw = keypointsNormImg[KP_LEFT_WRIST]
+        val rw = keypointsNormImg[KP_RIGHT_WRIST]
+        val shMidX = 0.5f * (ls[0] + rs[0])
+        val shoulderW = abs(ls[0] - rs[0]).coerceAtLeast(fw * 0.8f)
+        var posingGesture = 0f
+        for (wr in arrayOf(lw, rw)) {
+            if (wr[2] >= 0.25f && wr[1] <= shY + 0.15f * fh) {
+                val heightLift = ((shY + 0.15f * fh - wr[1]) / (fh * 1.1f)).coerceIn(0f, 1f)
+                val s = heightLift * wr[2].coerceIn(0f, 1f)
+                if (s > posingGesture) posingGesture = s
+            }
+        }
+        val hipY = if (lh[2] >= 0.2f && rh[2] >= 0.2f) 0.5f * (lh[1] + rh[1]) else shY + fh * 3.0f
+        val leftTucked = lw[2] >= 0.25f && abs(lw[0] - shMidX) < shoulderW * 0.72f &&
+            lw[1] in (shY + fh * 0.6f)..hipY
+        val rightTucked = rw[2] >= 0.25f && abs(rw[0] - shMidX) < shoulderW * 0.72f &&
+            rw[1] in (shY + fh * 0.6f)..hipY
+        val phoneTucked = when {
+            leftTucked && rightTucked -> 0.90f
+            (leftTucked || rightTucked) && posingGesture < 0.2f -> 0.55f
+            else -> 0f
+        }
+        val headLeanX = if (nose[2] >= 0.25f && ls[2] >= 0.25f && rs[2] >= 0.25f) {
+            ((nose[0] - shMidX) / fw).coerceIn(-1.5f, 1.5f)
+        } else 0f
+        val shBox = if (ls[2] >= 0.22f && rs[2] >= 0.22f) {
+            val sl = minOf(ls[0], rs[0]).coerceIn(0f, 1f)
+            val sr = maxOf(ls[0], rs[0]).coerceIn(0f, 1f)
+            val st = (minOf(ls[1], rs[1]) - fh * 0.20f).coerceIn(0f, 1f)
+            val sb = (maxOf(ls[1], rs[1]) + fh * 1.40f).coerceIn(0f, 1f)
+            PersonMemoryEngine.FaceBox(sl, st, sr, sb).takeIf { it.isValidBox }
+        } else null
+
         return base.copy(
             armsEngagedScore = bestArm.coerceIn(0f, 1f),
-            bodyOrientationToGroup = orientation
+            bodyOrientationToGroup = orientation,
+            posingGestureScore = posingGesture.coerceIn(0f, 1f),
+            phoneTuckedPosture = phoneTucked,
+            headLeanX = headLeanX,
+            leftWristNorm = if (lw[2] >= 0.25f) lw[0] to lw[1] else null,
+            rightWristNorm = if (rw[2] >= 0.25f) rw[0] to rw[1] else null,
+            shoulderBoxNorm = shBox,
+            leftShoulderNorm = if (ls[2] >= 0.22f) ls[0].coerceIn(0f, 1f) to ls[1].coerceIn(0f, 1f) else null,
+            rightShoulderNorm = if (rs[2] >= 0.22f) rs[0].coerceIn(0f, 1f) to rs[1].coerceIn(0f, 1f) else null
         )
     }
 }

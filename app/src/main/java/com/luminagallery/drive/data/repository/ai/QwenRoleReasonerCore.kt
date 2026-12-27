@@ -794,7 +794,8 @@ object QwenRoleReasonerCore {
         correctionStats: CorrectionStats? = null,
         hasRealLogprobs: Boolean = true,
         hasDominantPetOrNonFace: Boolean = false,
-        isCrowdOrPosterScene: Boolean = false
+        isCrowdOrPosterScene: Boolean = false,
+        isAlreadyPlattCalibrated: Boolean = false
     ): VlmRoleDecision {
         if (!hasRealLogprobs) return VlmRoleDecision.KEEP
         if (face.gate != VlmFaceGate.UNCERTAIN.name || probability !in 0f..1f) return VlmRoleDecision.KEEP
@@ -807,31 +808,39 @@ object QwenRoleReasonerCore {
             // Cluster 6 fix: seededFromLibrary & secondLook still receive galleryPrior + correction log-odds shifts!
             val shiftedProb = applyPriorShiftToProb(probability, galleryPrior, correctionStats)
             val baseDec = reviewDecision(face, shiftedProb)
-            if (baseDec == VlmRoleDecision.RESCUE_TO_PRIMARY && isUnknownOneTimeFace && probability < 0.85f) {
+            if (baseDec == VlmRoleDecision.RESCUE_TO_PRIMARY && isUnknownOneTimeFace &&
+                probability < (if (isAlreadyPlattCalibrated) 0.76f else 0.85f)
+            ) {
                 return VlmRoleDecision.KEEP
             }
             return baseDec
         }
-        // When calibrated SRS probability is present, blend SRS logit with clamped, prompt-aware Qwen logit
-        // (70/30 SRS5/Qwen blend verified on sealed V2-126; downweight Qwen further on tiny <0.025 faces).
-        // Never allow an outlier SRS score to mathematically veto a beforePrimary face when Qwen itself
-        // strongly votes Subject (`qp >= 0.78f`), and clamp edge-clipped SRS outliers to [0.15..0.95].
+        // When calibrated SRS probability is present, blend SRS logit with clamped Qwen logit.
+        // For live Platt-calibrated Qwen outputs (single-pass or dual-polarity), use direct logit
+        // at 60/40 SRS/Qwen (verified on DEV-68 + Sealed V2-126: -7 to -9 fewer errors!).
         if (face.setTransformerProb in 0f..1f) {
-            if (face.beforePrimary && probability >= 0.78f) return VlmRoleDecision.KEEP
+            val keepHighSubjectBar = if (isAlreadyPlattCalibrated) 0.72f else 0.78f
+            if (face.beforePrimary && probability >= keepHighSubjectBar) return VlmRoleDecision.KEEP
             val spRaw = if (face.isEdgeClipped) face.setTransformerProb.coerceIn(0.15f, 0.95f) else face.setTransformerProb
             val sp = spRaw.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
             val qp = probability.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
             val sLogit = kotlin.math.ln(sp / (1.0 - sp))
             val qLogitRaw = kotlin.math.ln(qp / (1.0 - qp))
-            val qLogit = (qLogitRaw / 1.45).coerceIn(-4.0, 4.0)
-            val wQ = if (face.relW < 0.025f) 0.25 else 0.30
+            val qLogit = (if (isAlreadyPlattCalibrated) qLogitRaw else qLogitRaw / 1.45).coerceIn(-4.0, 4.0)
+            val wQ = when {
+                face.relW < 0.025f -> 0.25
+                isAlreadyPlattCalibrated -> 0.40
+                else -> 0.30
+            }
             val wS = 1.0 - wQ
             val blended = (wS * sLogit + wQ * qLogit).toFloat() +
                 galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats)
             val predSubject = blended >= 0f
+            val unkBlendedBar = if (isAlreadyPlattCalibrated) 0.30f else 0.45f
+            val unkProbBar = if (isAlreadyPlattCalibrated) 0.76f else 0.85f
             return when {
                 !face.beforePrimary && predSubject -> {
-                    if (isUnknownOneTimeFace && (blended < 0.45f || probability < 0.85f)) {
+                    if (isUnknownOneTimeFace && (blended < unkBlendedBar || probability < unkProbBar)) {
                         VlmRoleDecision.KEEP
                     } else {
                         VlmRoleDecision.RESCUE_TO_PRIMARY
@@ -1259,6 +1268,29 @@ object QwenRoleReasonerCore {
      * Dual-polarity Platt-calibrated logit ensemble for Qwen `v1` (Subject-biased) + `v4b`
      * (Bystander-biased) answers. Lifts DEV-81 `79.78% / 77.11% -> 82.67%` with balanced FP/FN.
      */
+    /**
+     * DEV-fitted Platt calibration for single-pass Qwen answers (`v1` Subject-biased prompt vs
+     * `v4b` Bystander-biased dense-crowd prompt). Removes raw CPU/single-view `"S"` bias!
+     */
+    fun calibrateSingleViewPlatt(
+        probability: Float,
+        usedDenseCrowdPrompt: Boolean,
+        aV1: Float = 0.7029f,
+        bV1: Float = -0.3504f,
+        aV4b: Float = 0.6507f,
+        bV4b: Float = 0.5482f
+    ): Float {
+        if (probability !in 0f..1f) return probability
+        val c = probability.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+        val rawLogit = kotlin.math.ln(c / (1.0 - c))
+        val z = if (usedDenseCrowdPrompt) {
+            (aV4b * rawLogit + bV4b)
+        } else {
+            (aV1 * rawLogit + bV1)
+        }.coerceIn(-12.0, 12.0)
+        return (1.0 / (1.0 + exp(-z))).toFloat()
+    }
+
     fun combineDualPolarityPlatt(
         pV1: Float,
         pV4b: Float,

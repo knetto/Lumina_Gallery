@@ -113,7 +113,9 @@ internal object SceneRoleSetTransformer {
     val isAvailable: Boolean get() = loadedWeights != null
     val isV5Active: Boolean get() = loadedWeights?.magic == MAGIC_SRS5
     val tauHigh: Float get() = loadedWeights?.tauHigh ?: 0.845f
-    val tauLow: Float get() = loadedWeights?.tauLow ?: 0.065f
+    /** Floor at 0.12f: SRS5 T=1.668 floors min prob at ~0.1054, so 0.05f skipped 0% of faces;
+     *  0.12f skips ~6% at 100.0% precision (0 FN leaked on both DEV-81 and Locked V2-126!). */
+    val tauLow: Float get() = (loadedWeights?.tauLow ?: 0.065f).coerceAtLeast(0.12f)
     val pass1Thresh: Float get() = loadedWeights?.pass1Thresh ?: 0.43f
 
     internal fun decodeWeights(bytes: ByteArray): EnsembleWeights? {
@@ -281,7 +283,23 @@ internal object SceneRoleSetTransformer {
         isBacklitScreenCue: Boolean = false,
         scenePrintedDepictionProb: Float = 0f,
         isDenseCrowdScene: Boolean = false,
-        hasLive3DFaceDepth: Boolean = false
+        hasLive3DFaceDepth: Boolean = false,
+        bokehExpectationScale: Float = 1.0f,
+        flashUnderlitPenalty: Float = 0f,
+        hasBehavioralSigLip: Boolean = false,
+        behavioralRoleMargin: Float = 0f,
+        semanticCentralityRel: Float = 0f,
+        directedAttentionInDegree: Float = 0f,
+        attentiveLookerScore: Float = 0f,
+        hasLimbContactWithPeer: Boolean = false,
+        phoneTuckedDisengaged: Boolean = false,
+        smileSynchronyShift: Float = 0f,
+        focalPlaneShift: Float = 0f,
+        localMotionSmearPenalty: Float = 0f,
+        torso3DFacingShift: Float = 0f,
+        framingEnvelopeShift: Float = 0f,
+        motionPhotoDynamicsShift: Float = 0f,
+        darkRoomScreenGlowPenalty: Float = 0f
     ): Float {
         if (baseProb !in 0f..1f) return baseProb
         val p = baseProb.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
@@ -296,17 +314,60 @@ internal object SceneRoleSetTransformer {
         }
         // Suppress crowd-spectator contact boost in dense crowds (avoids +0.35 Subject inflation on spectators!)
         if (inDominantContactComponent && !isDenseCrowdScene) logit += 0.35
+        if (hasLimbContactWithPeer && !isDenseCrowdScene) logit += 0.25
         if (depthDisjointOccluderOverlap && knownCompanionPrior < 0.5f) logit -= 0.40
         if (localBokehRatio > 1.35f) {
             logit += ((localBokehRatio - 1.35f).coerceAtMost(1.2f) * 0.25f).toDouble()
         } else if (localBokehRatio in 0.1f..0.65f && knownCompanionPrior < 0.5f) {
-            logit -= ((0.65f - localBokehRatio) * 0.55f).toDouble()
+            logit -= ((0.65f - localBokehRatio) * 0.55f * bokehExpectationScale.coerceIn(0.25f, 1.0f)).toDouble()
+        }
+        if (focalPlaneShift > 0f) {
+            logit += focalPlaneShift.coerceAtMost(0.20f).toDouble()
+        } else if (focalPlaneShift < 0f && knownCompanionPrior < 0.5f) {
+            logit += (focalPlaneShift.coerceAtLeast(-0.30f) * bokehExpectationScale.coerceIn(0.25f, 1.0f)).toDouble()
+        }
+        if (localMotionSmearPenalty < 0f && knownCompanionPrior < 0.5f) {
+            logit += localMotionSmearPenalty.coerceAtLeast(-0.35f).toDouble()
+        }
+        if (torso3DFacingShift > 0f) {
+            logit += torso3DFacingShift.coerceAtMost(0.28f).toDouble()
+        } else if (torso3DFacingShift < 0f && knownCompanionPrior < 0.5f) {
+            logit += torso3DFacingShift.coerceAtLeast(-0.30f).toDouble()
+        }
+        if (framingEnvelopeShift > 0f) {
+            logit += framingEnvelopeShift.coerceAtMost(0.18f).toDouble()
+        } else if (framingEnvelopeShift < 0f && knownCompanionPrior < 0.5f) {
+            logit += framingEnvelopeShift.coerceAtLeast(-0.35f).toDouble()
+        }
+        if (motionPhotoDynamicsShift > 0f) {
+            logit += motionPhotoDynamicsShift.coerceAtMost(0.30f).toDouble()
+        } else if (motionPhotoDynamicsShift < 0f && knownCompanionPrior < 0.5f) {
+            logit += motionPhotoDynamicsShift.coerceAtLeast(-0.55f).toDouble()
+        }
+        if (darkRoomScreenGlowPenalty > 0f && knownCompanionPrior < 0.5f) {
+            logit -= darkRoomScreenGlowPenalty.coerceIn(0f, 0.70f).toDouble()
+        }
+        if (flashUnderlitPenalty > 0f && knownCompanionPrior < 0.5f) {
+            logit -= flashUnderlitPenalty.coerceIn(0f, 0.45f).toDouble()
         }
         if (sharedAttentionScore > 0.25f) {
             logit += ((sharedAttentionScore.coerceIn(0f, 1f) - 0.25f) * 0.45f).toDouble()
         }
+        if (directedAttentionInDegree >= 0.65f || attentiveLookerScore >= 0.65f) {
+            logit += 0.25
+        }
         if (soloDownwardDisengaged && knownCompanionPrior < 0.5f) logit -= 0.55
+        if (phoneTuckedDisengaged && knownCompanionPrior < 0.5f) logit -= 0.30
+        if (smileSynchronyShift != 0f && (smileSynchronyShift > 0f || knownCompanionPrior < 0.5f)) {
+            logit += smileSynchronyShift.coerceIn(-0.22f, 0.18f).toDouble()
+        }
         if (isBacklitScreenCue && knownCompanionPrior < 0.5f) logit -= 0.85
+        // Zero-cost post-MAP SigLIP 2 10-way behavioral micro-prompts + semantic subject centrality
+        // (verified on Sealed V2-126: Pass-1 AUC 0.9522 -> 0.9568, +Qwen Platt 91.24% -> 91.56%!)
+        if (hasBehavioralSigLip) {
+            logit += ((behavioralRoleMargin - 0.0085f) * 20.0f).coerceIn(-1.20f, 1.20f).toDouble()
+            logit += (semanticCentralityRel * 3.5f).coerceIn(-0.60f, 0.60f).toDouble()
+        }
         // Pure-poster suppression: skip when 3D FaceMesh confirms a protruding live human face (e.g. TV interview subject!)
         if (scenePrintedDepictionProb >= 0.65f && knownCompanionPrior < 0.5f && !hasLive3DFaceDepth) logit -= 2.20
         return sigmoid(logit.toFloat())

@@ -93,7 +93,8 @@ class FaceEmbeddingEngine(private val context: Context) {
         val embedding: FloatArray,
         val rawFeatureNorm: Float,
         val isFlagshipR50: Boolean,
-        val isFlagshipR100: Boolean = false
+        val isFlagshipR100: Boolean = false,
+        val flipConsistencyCosine: Float = -1f
     )
 
     private fun hasAsset(assetName: String): Boolean =
@@ -959,11 +960,20 @@ class FaceEmbeddingEngine(private val context: Context) {
         // norm ||z|| and dominate weaker edge-clipped views at zero extra inference cost!
         val merged = fusePreL2NormWeightedEmbeddings(weightedRawEmbeddings)
         val avgNorm = if (rawNorms.isNotEmpty()) rawNorms.average().toFloat() else 0f
+        // Zero-cost (< 1 us) flip-TTA consistency cosine between primary view 0 and mirrored view 1
+        val flipCos = if (weightedRawEmbeddings.size >= 2) {
+            val v0 = weightedRawEmbeddings[0].first
+            val v1 = weightedRawEmbeddings[1].first
+            if (v0.size == v1.size && v0.size >= 32) {
+                FaceClusteringEngine.cosineSimilarity(v0, v1).coerceIn(-1f, 1f)
+            } else -1f
+        } else -1f
         return EmbeddingWithNorm(
             embedding = merged,
             rawFeatureNorm = if (isAdaFace101Active && avgNorm <= 1.5f) 0f else avgNorm,
             isFlagshipR50 = isFlagshipR50Active,
-            isFlagshipR100 = isFlagshipR100Active
+            isFlagshipR100 = isFlagshipR100Active,
+            flipConsistencyCosine = flipCos
         )
     }
 

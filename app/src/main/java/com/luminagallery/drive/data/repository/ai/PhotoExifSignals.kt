@@ -10,8 +10,11 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.InputStream
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 
 /**
  * Fast, header-only EXIF & hardware Portrait-depth (`GDepth` XMP) extractor for local photos.
@@ -41,13 +44,103 @@ internal data class PhotoExifSignals(
     val isHardwarePortraitMode: Boolean = false,
     val ownerPackageName: String? = null,
     val subjectAreaBox: PersonMemoryEngine.FaceBox? = null,
-    val hardwareDepthMap: DepthSubjectEngine.DepthMap? = null
+    val hardwareDepthMap: DepthSubjectEngine.DepthMap? = null,
+    val brightnessValueApex: Float = Float.NaN,
+    val exposureBiasEv: Float = 0f,
+    val jpegDqtLumaSum: Int = -1,
+    val isEditedCameraPhoto: Boolean = false,
+    val hasUltraHdrGainMap: Boolean = false
 ) {
-    /** Effective 35mm focal length accounting for digital zoom (> 1.0x). */
+    /**
+     * Effective 35mm focal length accounting for true digital crop only (fixes multi-lens phones
+     * where `TAG_DIGITAL_ZOOM_RATIO` encodes total UI zoom relative to 1× ~24mm rather than crop
+     * relative to the active telephoto lens, e.g. Samsung 3× `f35=69, dz=3.0` -> `69mm` and
+     * 10×+2.3× `f35=230, dz=23.05` -> `~553mm` instead of `5,301mm`!).
+     */
     val effectiveFocal35mm: Float
-        get() = if (focalLength35mm > 0) {
-            focalLength35mm.toFloat() * (if (digitalZoomRatio > 1f) digitalZoomRatio else 1f)
-        } else -1f
+        get() {
+            if (focalLength35mm <= 0) return -1f
+            if (digitalZoomRatio <= 1f) return focalLength35mm.toFloat()
+            if (focalLength35mm >= 35) {
+                val estOpticalZoom = focalLength35mm / 24f
+                return if (digitalZoomRatio <= estOpticalZoom * 1.25f) {
+                    focalLength35mm.toFloat()
+                } else {
+                    24f * digitalZoomRatio
+                }
+            }
+            return focalLength35mm.toFloat() * digitalZoomRatio
+        }
+
+    /** True digital crop factor relative to the active optical lens (`1.0f` when pure optical). */
+    val trueDigitalCropFactor: Float
+        get() {
+            if (digitalZoomRatio <= 1.05f) return 1f
+            if (focalLength35mm >= 35) {
+                val estOpticalZoom = focalLength35mm / 24f
+                return (digitalZoomRatio / estOpticalZoom).coerceAtLeast(1f)
+            }
+            return digitalZoomRatio.coerceAtLeast(1f)
+        }
+
+    /** Physical scene illuminance EV100 (independent of HDR tone-mapping). */
+    val ev100: Float
+        get() {
+            if (brightnessValueApex.isFinite()) return brightnessValueApex + 5f
+            if (fNumber > 0.4f && exposureTimeSec > 0f && isoSpeed > 0) {
+                val evAtIso = ln((fNumber * fNumber / exposureTimeSec).toDouble()) / ln(2.0)
+                val isoShift = ln((isoSpeed / 100.0)) / ln(2.0)
+                val res = (evAtIso - isoShift).toFloat()
+                if (res.isFinite()) return res
+            }
+            return Float.NaN
+        }
+
+    val isPhysicallyDarkScene: Boolean
+        get() = (ev100.isFinite() && ev100 <= 4.0f) || exposureBiasEv <= -1.5f
+
+    val isPhysicallyBrightDaylight: Boolean
+        get() = ev100.isFinite() && ev100 >= 11.0f
+
+    val isUltrawideLens: Boolean
+        get() = effectiveFocal35mm in 8f..19.5f
+
+    val isHeavilyRecompressedJpeg: Boolean
+        get() = jpegDqtLumaSum >= 850
+
+    /**
+     * Smooth physical attenuation factor in `[0.55f..1.0f]` estimating expected in-focus face
+     * sharpness ceiling from slow shutter / focal-length handshake, high-ISO denoising, true
+     * digital crop, and heavy JPEG DQT quantization (works even with stripped EXIF!).
+     */
+    val physicalSoftnessFactor: Float
+        get() {
+            var factor = 1.0f
+            if (exposureTimeSec > 0f) {
+                val effFocal = if (effectiveFocal35mm > 0f) effectiveFocal35mm else 28f
+                val handshakeRisk = exposureTimeSec * (effFocal / 35f)
+                if (handshakeRisk > 1f / 40f) {
+                    val excess = ((handshakeRisk - 1f / 40f) / (1f / 12f)).coerceIn(0f, 1f)
+                    factor *= (1f - 0.22f * excess)
+                }
+            }
+            if (isoSpeed >= 1200) {
+                val isoSteps = (ln(isoSpeed / 1200.0) / ln(2.0)).toFloat().coerceIn(0f, 3f)
+                factor *= (1f - 0.06f * isoSteps)
+            }
+            if (trueDigitalCropFactor > 1.8f) {
+                val cropPenalty = ((trueDigitalCropFactor - 1.8f) / 3.0f).coerceIn(0f, 1f)
+                factor *= (1f - 0.14f * cropPenalty)
+            }
+            if (jpegDqtLumaSum >= 850) {
+                val dqtPenalty = ((jpegDqtLumaSum - 850f) / 600f).coerceIn(0f, 1f)
+                factor *= (1f - 0.20f * dqtPenalty)
+            } else if (jpegDqtLumaSum >= 400) {
+                val mildDqt = ((jpegDqtLumaSum - 400f) / 450f).coerceIn(0f, 1f)
+                factor *= (1f - 0.08f * mildDqt)
+            }
+            return factor.coerceIn(0.55f, 1.0f)
+        }
 
     /** Wide-aperture or telephoto optical setup where real background blur is physically expected. */
     val expectsOpticalBokeh: Boolean
@@ -59,7 +152,7 @@ internal data class PhotoExifSignals(
 
     /** Low-light / slow-shutter capture where genuine foreground subjects may show mild softness. */
     val isLowLightOrSlowShutter: Boolean
-        get() = (isoSpeed >= 1200) || (exposureTimeSec >= 1f / 25f)
+        get() = (isoSpeed >= 1200) || (exposureTimeSec >= 1f / 25f) || isPhysicallyDarkScene
 
     companion object {
         val EMPTY = PhotoExifSignals()
@@ -104,34 +197,70 @@ internal object PhotoExifSignalExtractor {
 
     fun extractFromLocalUri(context: Context, uri: Uri, extractGDepth: Boolean = true): PhotoExifSignals =
         runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                extractFromStreamSinglePass(input, extractGDepth)
+            val baseResult = context.contentResolver.openInputStream(uri)?.use { input ->
+                extractFromStreamSinglePassWithRotation(input, extractGDepth)
+            } ?: return@runCatching PhotoExifSignals()
+            var signals = baseResult.first
+            val rot = baseResult.second
+            val flipped = baseResult.third
+            // Strictly bounded <= 512 KB tail scan on local URIs via AssetFileDescriptor FileChannel
+            // so Samsung SEFT (Front_Cam_Selfie_Info, PhotoEditor_Re_Edit_Data, DepthMap_Data) and
+            // Android DDF depth trailers are actually read on local phone photos!
+            if (extractGDepth && (signals.hardwareDepthMap == null || !signals.isFrontCameraSelfie || !signals.isEditedCameraPhoto)) {
+                runCatching {
+                    context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                        val len = afd.length
+                        if (len > 64L && len > FAST_EXIF_HEADER_BYTES.toLong()) {
+                            val readSize = minOf(len, MAX_TAIL_SCAN_BYTES.toLong()).toInt()
+                            val tail = ByteArray(readSize)
+                            java.io.FileInputStream(afd.fileDescriptor).use { fis ->
+                                val ch = fis.channel
+                                val baseOff = afd.startOffset.coerceAtLeast(0L)
+                                ch.position(baseOff + len - readSize)
+                                val bb = java.nio.ByteBuffer.wrap(tail)
+                                var got = 0
+                                while (got < readSize) {
+                                    val n = ch.read(bb)
+                                    if (n <= 0) break
+                                    got += n
+                                }
+                                if (got >= 32) {
+                                    signals = parseTailMetadata(tail, got, signals, rot, flipped)
+                                }
+                            }
+                        }
+                    }
+                }
             }
+            signals
         }.getOrNull() ?: PhotoExifSignals()
 
     fun extractFromFile(file: File, extractGDepth: Boolean = true): PhotoExifSignals {
         if (!file.isFile) return PhotoExifSignals()
         return runCatching {
-            val signals = file.inputStream().use { input ->
-                extractFromStreamSinglePass(input, extractGDepth)
+            val baseResult = file.inputStream().use { input ->
+                extractFromStreamSinglePassWithRotation(input, extractGDepth)
             }
-            if (signals.hardwareDepthMap == null && file.length() > MAX_XMP_SCAN_BYTES) {
-                val tailInfo = scanTailForDepthAndPortrait(file, signals)
-                tailInfo
+            val signals = baseResult.first
+            if (file.length() > FAST_EXIF_HEADER_BYTES.toLong() &&
+                (signals.hardwareDepthMap == null || !signals.isFrontCameraSelfie || !signals.isEditedCameraPhoto)
+            ) {
+                scanTailForDepthAndPortrait(file, signals, baseResult.second, baseResult.third)
             } else signals
         }.getOrNull() ?: PhotoExifSignals()
     }
 
     /**
-     * Strictly bounded tail scan (`<= 128 KB`) detecting Android Dynamic Depth Format (DDF)
-     * `Container:Directory` trailers or OEM Portrait markers without ever reading the whole file.
-     */
-    /**
      * Strictly bounded tail scan (`<= 512 KB`) detecting & decoding Android Dynamic Depth Format
-     * (DDF), Samsung SEFT `DepthMap_Data`, or Xiaomi `DepthMap` embedded grayscale JPEG/PNG trailers
-     * without ever reading the whole file.
+     * (DDF), Samsung SEFT `DepthMap_Data`, `Front_Cam_Selfie_Info`, `PhotoEditor_Re_Edit_Data`,
+     * or Xiaomi `DepthMap` embedded grayscale JPEG/PNG trailers without ever reading the whole file.
      */
-    private fun scanTailForDepthAndPortrait(file: File, base: PhotoExifSignals): PhotoExifSignals {
+    private fun scanTailForDepthAndPortrait(
+        file: File,
+        base: PhotoExifSignals,
+        rotationDegrees: Int = 0,
+        isFlipped: Boolean = false
+    ): PhotoExifSignals {
         val len = file.length()
         if (len < 32L) return base
         val readSize = minOf(len, MAX_TAIL_SCAN_BYTES.toLong()).toInt()
@@ -141,16 +270,43 @@ internal object PhotoExifSignalExtractor {
                 raf.seek(len - readSize)
                 raf.readFully(buf)
             }
-            val hasMarker = containsDynamicDepthOrPortraitMarker(buf, readSize)
-            val trailerDepth = if (hasMarker) {
-                extractTrailerDepthMapFromBytes(buf, readSize)
-            } else null
-            when {
-                trailerDepth != null -> base.copy(hardwareDepthMap = trailerDepth, isHardwarePortraitMode = true)
-                hasMarker && !base.isHardwarePortraitMode -> base.copy(isHardwarePortraitMode = true)
-                else -> base
-            }
+            parseTailMetadata(buf, readSize, base, rotationDegrees, isFlipped)
         }.getOrDefault(base)
+    }
+
+    internal fun parseTailMetadata(
+        buf: ByteArray,
+        length: Int,
+        base: PhotoExifSignals,
+        rotationDegrees: Int = 0,
+        isFlipped: Boolean = false
+    ): PhotoExifSignals {
+        val bounded = length.coerceIn(0, buf.size)
+        if (bounded < 16) return base
+        val hasSeftSelfie = containsAsciiBytes(buf, bounded, SAMSUNG_FRONT_SELFIE_MARKER)
+        val hasSeftEdited = containsAsciiBytes(buf, bounded, SAMSUNG_PHOTO_EDITOR_MARKER)
+        val hasGainMap = containsAsciiBytes(buf, bounded, ULTRA_HDR_HDRGM_MARKER) ||
+            containsAsciiBytes(buf, bounded, ULTRA_HDR_GAINMAP_MARKER)
+        val hasMarker = containsDynamicDepthOrPortraitMarker(buf, bounded)
+        val trailerDepth = if (base.hardwareDepthMap == null && hasMarker) {
+            extractTrailerDepthMapFromBytes(buf, bounded, rotationDegrees, isFlipped)
+        } else null
+        var updated = base
+        if (hasSeftSelfie && !updated.isFrontCameraSelfie) {
+            updated = updated.copy(isFrontCameraSelfie = true)
+        }
+        if (hasSeftEdited && !updated.isEditedCameraPhoto) {
+            updated = updated.copy(isEditedCameraPhoto = true)
+        }
+        if (hasGainMap && !updated.hasUltraHdrGainMap) {
+            updated = updated.copy(hasUltraHdrGainMap = true)
+        }
+        if (trailerDepth != null) {
+            updated = updated.copy(hardwareDepthMap = trailerDepth, isHardwarePortraitMode = true)
+        } else if (hasMarker && !updated.isHardwarePortraitMode) {
+            updated = updated.copy(isHardwarePortraitMode = true)
+        }
+        return updated
     }
 
     /**
@@ -281,7 +437,65 @@ internal object PhotoExifSignalExtractor {
             containsAsciiBytes(bytes, bounded, SAMSUNG_BOKEH_MARKER)
     }
 
-    private fun extractFromStreamSinglePass(input: InputStream, extractGDepth: Boolean): PhotoExifSignals {
+    /**
+     * Header-only JPEG luminance DQT (`0xFF 0xDB`) quantization table sum (`< 0.1 ms`).
+     * Works on 100% of JPEGs even when EXIF is stripped (e.g. Snapchat `~1109`, Vogel Rok `~441`,
+     * native camera `~264-318`). Returns `-1` for non-JPEG or missing DQT.
+     */
+    internal fun parseJpegDqtLumaSum(bytes: ByteArray, length: Int): Int {
+        val bounded = length.coerceIn(0, bytes.size)
+        if (bounded < 16 || (bytes[0].toInt() and 0xFF) != 0xFF || (bytes[1].toInt() and 0xFF) != 0xD8) {
+            return -1
+        }
+        var pos = 2
+        while (pos + 4 <= bounded) {
+            if ((bytes[pos].toInt() and 0xFF) != 0xFF) {
+                pos++
+                continue
+            }
+            while (pos < bounded && (bytes[pos].toInt() and 0xFF) == 0xFF) pos++
+            if (pos >= bounded) break
+            val marker = bytes[pos].toInt() and 0xFF
+            pos++
+            if (marker == 0xDA || marker == 0xD9) break // Start of Scan / EOI
+            if (marker == 0x01 || marker in 0xD0..0xD7) continue
+            if (pos + 2 > bounded) break
+            val segLen = ((bytes[pos].toInt() and 0xFF) shl 8) or (bytes[pos + 1].toInt() and 0xFF)
+            if (segLen < 2 || pos + segLen > bounded) break
+            if (marker == 0xDB) {
+                var off = pos + 2
+                val end = pos + segLen
+                while (off < end) {
+                    val pqTq = bytes[off].toInt() and 0xFF
+                    off++
+                    val precision = pqTq ushr 4
+                    val tableId = pqTq and 0x0F
+                    val entryBytes = if (precision == 0) 64 else 128
+                    if (off + entryBytes > end) break
+                    if (tableId == 0) {
+                        var sum = 0
+                        if (precision == 0) {
+                            for (k in 0 until 64) sum += bytes[off + k].toInt() and 0xFF
+                        } else {
+                            for (k in 0 until 64) {
+                                sum += ((bytes[off + k * 2].toInt() and 0xFF) shl 8) or
+                                    (bytes[off + k * 2 + 1].toInt() and 0xFF)
+                            }
+                        }
+                        if (sum > 0) return sum
+                    }
+                    off += entryBytes
+                }
+            }
+            pos += segLen
+        }
+        return -1
+    }
+
+    private fun extractFromStreamSinglePassWithRotation(
+        input: InputStream,
+        extractGDepth: Boolean
+    ): Triple<PhotoExifSignals, Int, Boolean> {
         val fastBuf = fastHeaderBuf.get() ?: ByteArray(FAST_EXIF_HEADER_BYTES)
         var firstRead = 0
         while (firstRead < fastBuf.size) {
@@ -289,23 +503,37 @@ internal object PhotoExifSignalExtractor {
             if (n <= 0) break
             firstRead += n
         }
-        if (firstRead < 16) return PhotoExifSignals()
+        if (firstRead < 16) return Triple(PhotoExifSignals(), 0, false)
         val exif = runCatching {
             ExifInterface(java.io.ByteArrayInputStream(fastBuf, 0, firstRead))
-        }.getOrNull() ?: return PhotoExifSignals()
-        val signals = parseExif(exif)
+        }.getOrNull() ?: return Triple(PhotoExifSignals(), 0, false)
+        val dqtSum = parseJpegDqtLumaSum(fastBuf, firstRead)
+        val signals = parseExif(exif).let { s ->
+            if (dqtSum > 0) s.copy(jpegDqtLumaSum = dqtSum) else s
+        }
         val hasPortraitHeader = containsDynamicDepthOrPortraitMarker(fastBuf, firstRead)
-        val mergedSignals = if (hasPortraitHeader && !signals.isHardwarePortraitMode) {
-            signals.copy(isHardwarePortraitMode = true)
-        } else signals
-        if (!extractGDepth || !containsXmpOrDepthMarker(fastBuf, firstRead)) return mergedSignals
+        val hasSeftSelfie = containsAsciiBytes(fastBuf, firstRead, SAMSUNG_FRONT_SELFIE_MARKER)
+        val hasSeftEdited = containsAsciiBytes(fastBuf, firstRead, SAMSUNG_PHOTO_EDITOR_MARKER)
+        val hasGainMap = containsAsciiBytes(fastBuf, firstRead, ULTRA_HDR_HDRGM_MARKER) ||
+            containsAsciiBytes(fastBuf, firstRead, ULTRA_HDR_GAINMAP_MARKER)
+        val mergedSignals = signals.copy(
+            isHardwarePortraitMode = signals.isHardwarePortraitMode || hasPortraitHeader,
+            isFrontCameraSelfie = signals.isFrontCameraSelfie || hasSeftSelfie,
+            isEditedCameraPhoto = signals.isEditedCameraPhoto || hasSeftEdited,
+            hasUltraHdrGainMap = signals.hasUltraHdrGainMap || hasGainMap
+        )
+        val rot = exif.rotationDegrees
+        val flipped = exif.isFlipped
+        if (!extractGDepth || !containsXmpOrDepthMarker(fastBuf, firstRead)) {
+            return Triple(mergedSignals, rot, flipped)
+        }
 
         val depthMap = if (firstRead < FAST_EXIF_HEADER_BYTES) {
             extractGDepthMapFromBytes(
                 header = fastBuf,
                 total = firstRead,
-                rotationDegrees = exif.rotationDegrees,
-                isFlipped = exif.isFlipped
+                rotationDegrees = rot,
+                isFlipped = flipped
             )
         } else {
             val fullBuf = xmpHeaderBuf.get() ?: ByteArray(MAX_XMP_SCAN_BYTES)
@@ -319,11 +547,14 @@ internal object PhotoExifSignalExtractor {
             extractGDepthMapFromBytes(
                 header = fullBuf,
                 total = total,
-                rotationDegrees = exif.rotationDegrees,
-                isFlipped = exif.isFlipped
+                rotationDegrees = rot,
+                isFlipped = flipped
             )
         }
-        return if (depthMap != null) mergedSignals.copy(hardwareDepthMap = depthMap, isHardwarePortraitMode = true) else mergedSignals
+        val finalSignals = if (depthMap != null) {
+            mergedSignals.copy(hardwareDepthMap = depthMap, isHardwarePortraitMode = true)
+        } else mergedSignals
+        return Triple(finalSignals, rot, flipped)
     }
 
     internal fun containsXmpOrDepthMarker(bytes: ByteArray, length: Int): Boolean {
@@ -341,9 +572,15 @@ internal object PhotoExifSignalExtractor {
         val lensMake = exif.getAttribute(ExifInterface.TAG_LENS_MAKE)?.trim().orEmpty()
         val fNumber = exif.getAttributeDouble(ExifInterface.TAG_F_NUMBER, -1.0)
             .takeIf { it > 0.0 }?.toFloat()
-            ?: exif.getAttributeDouble(ExifInterface.TAG_APERTURE_VALUE, -1.0)
-                .takeIf { it > 0.0 }?.toFloat()
+            ?: exif.getAttributeDouble(ExifInterface.TAG_APERTURE_VALUE, Double.NaN)
+                .takeIf { it.isFinite() && it >= -1.0 }
+                ?.let { apex -> 2.0.pow(apex / 2.0).toFloat() }
+                ?.takeIf { it in 0.5f..64f }
             ?: -1f
+        val brightnessVal = exif.getAttributeDouble(ExifInterface.TAG_BRIGHTNESS_VALUE, Double.NaN)
+            .takeIf { it.isFinite() }?.toFloat() ?: Float.NaN
+        val exposureBiasEv = exif.getAttributeDouble(ExifInterface.TAG_EXPOSURE_BIAS_VALUE, 0.0)
+            .takeIf { it.isFinite() }?.toFloat() ?: 0f
         val focal35 = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, -1)
         val focalRaw = exif.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, -1.0).toFloat()
         val iso = exif.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, -1)
@@ -380,6 +617,7 @@ internal object PhotoExifSignalExtractor {
         val imgH = exif.getAttributeInt(ExifInterface.TAG_PIXEL_Y_DIMENSION, 0)
             .takeIf { it > 0 } ?: exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
         val subjectAreaRaw = exif.getAttribute(ExifInterface.TAG_SUBJECT_AREA)
+            ?: exif.getAttribute(ExifInterface.TAG_SUBJECT_LOCATION)
         val subjectBox = parseSubjectAreaBox(
             raw = subjectAreaRaw,
             sensorW = imgW,
@@ -408,7 +646,9 @@ internal object PhotoExifSignalExtractor {
             software = software,
             isHardwarePortraitMode = isSwPortrait,
             subjectAreaBox = subjectBox,
-            hardwareDepthMap = null
+            hardwareDepthMap = null,
+            brightnessValueApex = brightnessVal,
+            exposureBiasEv = exposureBiasEv
         )
     }
 
@@ -577,6 +817,10 @@ internal object PhotoExifSignalExtractor {
     private val OEM_PORTRAIT_MARKER = "PortraitDepth".toByteArray(Charsets.US_ASCII)
     private val SAMSUNG_LIVEFOCUS_MARKER = "LiveFocus".toByteArray(Charsets.US_ASCII)
     private val SAMSUNG_BOKEH_MARKER = "BokehCapture".toByteArray(Charsets.US_ASCII)
+    private val SAMSUNG_FRONT_SELFIE_MARKER = "Front_Cam_Selfie_Info".toByteArray(Charsets.US_ASCII)
+    private val SAMSUNG_PHOTO_EDITOR_MARKER = "PhotoEditor_Re_Edit_Data".toByteArray(Charsets.US_ASCII)
+    private val ULTRA_HDR_HDRGM_MARKER = "hdrgm:Version".toByteArray(Charsets.US_ASCII)
+    private val ULTRA_HDR_GAINMAP_MARKER = "GainMap".toByteArray(Charsets.US_ASCII)
     private val PNG_IEND_BYTES = byteArrayOf(0x49, 0x45, 0x4E, 0x44, 0xAE.toByte(), 0x42, 0x60, 0x82.toByte())
     private val GDEPTH_MARKER = "GDepth:Data".toByteArray(Charsets.US_ASCII)
     private val GDEPTH_DATA_REGEX = Regex("""GDepth:Data\s*=\s*"([A-Za-z0-9+/=\s]+)""")

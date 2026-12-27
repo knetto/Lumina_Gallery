@@ -181,6 +181,62 @@ class MotionPhotoDetector(private val context: Context) {
     }
 
     /**
+     * Brand-agnostic bounded URI temporal frame extractor for Apple Live Photo `.MOV`,
+     * Xiaomi/Pixel `GCamera` Motion Photos, and Samsung Motion Photos. Returns up to 2 frames at
+     * `midMs ± offsetMs`, scaled to `<= maxEdge` px. Caller owns recycling returned bitmaps.
+     */
+    fun extractTemporalOffsetsFromUri(
+        videoUri: Uri,
+        offsetMs: Long = 450L,
+        maxEdge: Int = 480
+    ): List<Bitmap> {
+        val retriever = MediaMetadataRetriever()
+        val out = ArrayList<Bitmap>(2)
+        val safeMaxEdge = maxEdge.coerceIn(128, 960)
+        return try {
+            retriever.setDataSource(context, videoUri)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            if (durationMs < 350L || durationMs > 10_000L) return emptyList()
+            val midMs = durationMs / 2L
+            val targets = listOf(
+                (midMs - offsetMs).coerceAtLeast(0L),
+                (midMs + offsetMs).coerceAtMost((durationMs - 40L).coerceAtLeast(0L))
+            ).distinct()
+            for (tMs in targets) {
+                val frame = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                    runCatching {
+                        retriever.getScaledFrameAtTime(tMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST, safeMaxEdge, safeMaxEdge)
+                    }.getOrNull()
+                } else {
+                    runCatching {
+                        retriever.getFrameAtTime(tMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                    }.getOrNull()
+                } ?: continue
+                if (maxOf(frame.width, frame.height) > safeMaxEdge) {
+                    val sc = safeMaxEdge.toFloat() / maxOf(frame.width, frame.height).toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        frame,
+                        (frame.width * sc).toInt().coerceAtLeast(64),
+                        (frame.height * sc).toInt().coerceAtLeast(64),
+                        true
+                    )
+                    if (scaled !== frame) frame.recycle()
+                    out.add(scaled)
+                } else {
+                    out.add(frame)
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            out.forEach { if (!it.isRecycled) it.recycle() }
+            emptyList()
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    /**
      * Resolves a directly playable URI for Media3 ExoPlayer without loading the full photo into RAM:
      * - For iPhone Live Photos: returns the companion `.MOV` URI immediately.
      * - For Samsung / Xiaomi / Pixel embedded MP4s: stream-copies only the embedded MP4 byte range

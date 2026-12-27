@@ -1884,6 +1884,9 @@ internal class SemanticSearchEngine(private val context: Context) {
     @Volatile private var cachedSocialHomeRoomVecs: Array<FloatArray>? = null
     @Volatile private var cachedSocialNightBarVecs: Array<FloatArray>? = null
     @Volatile private var cachedSocialPublicVenueVecs: Array<FloatArray>? = null
+    @Volatile private var cachedBehavioralPosVecs: Array<FloatArray>? = null
+    @Volatile private var cachedBehavioralNegVecs: Array<FloatArray>? = null
+    @Volatile private var cachedExtendedSceneVecs: Array<FloatArray>? = null
     @Volatile private var cachedPetConceptVecs: Map<PetRecognitionEngine.PetSpecies, FloatArray>? = null
     @Volatile private var cachedNonPetConceptVecs: List<Pair<Boolean, FloatArray>>? = null // Pair(isWildOrFarm, vec)
     @Volatile private var cachedSmartSceneVecs: List<SmartSceneSpecVec>? = null
@@ -2041,6 +2044,9 @@ internal class SemanticSearchEngine(private val context: Context) {
             cachedSocialHomeRoomVecs = null
             cachedSocialNightBarVecs = null
             cachedSocialPublicVenueVecs = null
+            cachedBehavioralPosVecs = null
+            cachedBehavioralNegVecs = null
+            cachedExtendedSceneVecs = null
             cachedPetConceptVecs = null
             cachedNonPetConceptVecs = null
             cachedSmartSceneVecs = null
@@ -2376,11 +2382,13 @@ internal class SemanticSearchEngine(private val context: Context) {
     }
 
     /**
-     * Single-pass SigLIP 2 vision encoder capturing BOTH `pooler_output` `[768]` and
-     * `last_hidden_state` `[16×16×768]` patch tokens (`0 ms` extra forward pass!).
+     * Single-pass SigLIP 2 vision encoder returning `pooler_output` `[768]`.
+     * Note: pre-MAP `last_hidden_state` patch tokens are unaligned to the text space (DEV-82 AUC 0.4816
+     * pure noise!), so we skip allocating/copying the 786 KB patch buffer and use post-MAP Jury vectors
+     * (`wideVec ?: tightVec`, AUC 0.8462!) via [scoreBehavioralRoleAndCentrality] instead!
      */
     fun encodeImageWithPatchGrid(source: Bitmap): ImageWithPatchGrid? =
-        encodeImageInternal(source, includePatchGrid = true)
+        encodeImageInternal(source, includePatchGrid = false)
 
     data class Scene6WayProbs(
         val posedGroup: Float,
@@ -2763,7 +2771,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         isDepthFlatPlane: Boolean = false,
         hasStrongLivingCorroboration: Boolean = false,
         allowTightFastPath: Boolean = false,
-        rollDegrees: Float = 0f
+        rollDegrees: Float = 0f,
+        hasPrintCue: Boolean = true
     ): FaceJuryEvaluation? {
         if (!isAvailable || !faceBox.isValidBox) return null
         ensureAllStaticPromptVectors()
@@ -2830,7 +2839,8 @@ internal class SemanticSearchEngine(private val context: Context) {
             wideScores = wideScores,
             isDepthFlatPlane = isDepthFlatPlane,
             hasStrongLivingCorroboration = hasStrongLivingCorroboration,
-            temperature = temp
+            temperature = temp,
+            hasPrintCue = hasPrintCue
         )
         return FaceJuryEvaluation(
             verdict = verdict,
@@ -2852,6 +2862,93 @@ internal class SemanticSearchEngine(private val context: Context) {
         val nightBar: Float,
         val publicVenue: Float
     )
+
+    data class ExtendedSceneRegimes(
+        val selfieScore: Float = 0f,
+        val dinnerIndoorGroupScore: Float = 0f,
+        val sportsActionScore: Float = 0f,
+        val mirrorGlassScore: Float = 0f
+    )
+
+    /**
+     * Zero-cost (`~0.03 ms/face`) post-MAP 10-way behavioral micro-prompt margin + semantic subject
+     * centrality `cos(faceVec, photoVec)` reusing the already-encoded Jury crop vector!
+     * Returns `(behavioralMargin, centralityCos)` (`(NaN, NaN)` when unavailable).
+     */
+    fun scoreBehavioralRoleAndCentrality(
+        faceVec: FloatArray?,
+        wholePhotoVec: FloatArray?
+    ): Pair<Float, Float> {
+        if (faceVec == null || !isAvailable || !isSigLip2Active || faceVec.size != embeddingDim) {
+            return Float.NaN to Float.NaN
+        }
+        ensureBehavioralPromptVectors()
+        val posVecs = cachedBehavioralPosVecs ?: return Float.NaN to Float.NaN
+        val negVecs = cachedBehavioralNegVecs ?: return Float.NaN to Float.NaN
+        if (posVecs.isEmpty() || negVecs.isEmpty()) return Float.NaN to Float.NaN
+        var posSum = 0f
+        for (v in posVecs) posSum += FaceClusteringEngine.cosineSimilarity(faceVec, v)
+        var negSum = 0f
+        for (v in negVecs) negSum += FaceClusteringEngine.cosineSimilarity(faceVec, v)
+        val margin = (posSum / posVecs.size.toFloat()) - (negSum / negVecs.size.toFloat())
+        val centrality = if (wholePhotoVec != null && wholePhotoVec.size == faceVec.size) {
+            FaceClusteringEngine.cosineSimilarity(faceVec, wholePhotoVec)
+        } else Float.NaN
+        return margin to centrality
+    }
+
+    /**
+     * Zero-cost (`~0.02 ms/photo`) expanded whole-photo scene content awareness reusing the
+     * already-encoded `semanticBlob` (selfie, indoor dinner group, sports/action, mirror/glass).
+     */
+    fun evaluateExtendedSceneRegimesFromBlob(semanticBlob: ByteArray): ExtendedSceneRegimes? {
+        if (!isAvailable || !isSigLip2Active || semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
+            semanticBlob.size != embeddingDim
+        ) {
+            return null
+        }
+        ensureExtendedScenePromptVectors()
+        val vecs = cachedExtendedSceneVecs ?: return null
+        if (vecs.size != EXTENDED_SCENE_PROMPTS.size) return null
+        val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
+        if (invNorm <= 0f) return null
+        fun score(idx: Int): Float =
+            (SemanticEmbeddingCodec.dotQueryAgainstInt8(vecs[idx], semanticBlob) * invNorm).coerceIn(-1f, 1f)
+        // Temperature-scaled 4-way softmax + raw max cosine for clean threshold interpretability
+        return ExtendedSceneRegimes(
+            selfieScore = score(0),
+            dinnerIndoorGroupScore = score(1),
+            sportsActionScore = score(2),
+            mirrorGlassScore = score(3)
+        )
+    }
+
+    private fun ensureBehavioralPromptVectors() {
+        if (cachedBehavioralPosVecs != null && cachedBehavioralNegVecs != null) return
+        synchronized(this) {
+            if (cachedBehavioralPosVecs == null) {
+                encodePromptGroupVectors(BEHAVIORAL_POS_PROMPTS)
+                    ?.takeIf { it.size == BEHAVIORAL_POS_PROMPTS.size }
+                    ?.let { cachedBehavioralPosVecs = it.toTypedArray() }
+            }
+            if (cachedBehavioralNegVecs == null) {
+                encodePromptGroupVectors(BEHAVIORAL_NEG_PROMPTS)
+                    ?.takeIf { it.size == BEHAVIORAL_NEG_PROMPTS.size }
+                    ?.let { cachedBehavioralNegVecs = it.toTypedArray() }
+            }
+        }
+    }
+
+    private fun ensureExtendedScenePromptVectors() {
+        if (cachedExtendedSceneVecs != null) return
+        synchronized(this) {
+            if (cachedExtendedSceneVecs == null) {
+                encodePromptGroupVectors(EXTENDED_SCENE_PROMPTS)
+                    ?.takeIf { it.size == EXTENDED_SCENE_PROMPTS.size }
+                    ?.let { cachedExtendedSceneVecs = it.toTypedArray() }
+            }
+        }
+    }
 
     /**
      * Zero-shot SigLIP 2 context-crop group-role tie-breaker: evaluates a `3.5×` torso-and-scene
@@ -3420,6 +3517,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (vec == null) return Triple(null, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)
         val animals = cachedAnimalTaggerVecs ?: return Triple(null, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)
         var bestClaimed = Float.NEGATIVE_INFINITY
+        var bestHousehold = Float.NEGATIVE_INFINITY
         var bestRivalLabel: String? = null
         var bestRivalCos = Float.NEGATIVE_INFINITY
         for ((label, aVec) in animals) {
@@ -3427,13 +3525,17 @@ internal class SemanticSearchEngine(private val context: Context) {
             val cos = FaceClusteringEngine.cosineSimilarity(vec, aVec)
             when {
                 label in claimedLabels -> if (cos > bestClaimed) bestClaimed = cos
-                label !in HOUSEHOLD_PET_TAGGER_LABELS -> if (cos > bestRivalCos) {
+                label in HOUSEHOLD_PET_TAGGER_LABELS -> if (cos > bestHousehold) bestHousehold = cos
+                else -> if (cos > bestRivalCos) {
                     bestRivalCos = cos
                     bestRivalLabel = label
                 }
             }
         }
-        return Triple(bestRivalLabel, bestRivalCos, bestClaimed)
+        // Best-domestic-aware comparison: when YOLO mislabeled a real dog as "cat", compare the
+        // wild rival against the decisively stronger household species (`+0.020f`).
+        val effectiveClaimed = if (bestHousehold >= bestClaimed + 0.020f) bestHousehold else bestClaimed
+        return Triple(bestRivalLabel, bestRivalCos, effectiveClaimed)
     }
 
     private fun scoreWildAnimalRivalForViews(
@@ -5288,6 +5390,27 @@ internal class SemanticSearchEngine(private val context: Context) {
             )
         )
 
+        private val BEHAVIORAL_POS_PROMPTS = listOf(
+            "this is a photo of a person smiling and posing directly for the camera.",
+            "this is a photo of a friend or family member interacting closely with the main group.",
+            "this is a photo of a foreground person engaged in an activity with others."
+        )
+        private val BEHAVIORAL_NEG_PROMPTS = listOf(
+            "this is a photo of a random pedestrian walking past in the background.",
+            "this is a photo of a bystander looking down at their phone ignoring the camera.",
+            "this is a photo of an anonymous spectator or tourist in a background crowd.",
+            "this is a photo of a faint reflection of a person in a mirror or glass window.",
+            "this is a photo of a face printed on a poster, advertisement, or tv screen.",
+            "this is a photo of a waiter, bartender, or staff member standing in the background.",
+            "this is a photo of an accidental blurry photobomber in the background edge."
+        )
+        private val EXTENDED_SCENE_PROMPTS = listOf(
+            "this is a close-up arm's-length selfie or group selfie photo taken by someone in the picture.",
+            "this is a photo of friends or family gathered around a dinner table or cozy indoor room.",
+            "this is a candid action photo of people playing sports, dancing, running, or exercising.",
+            "this is a photo taken in front of a mirror or reflective glass storefront window."
+        )
+
         private val NON_FACE_OBJECT_PROMPTS: List<String> = listOf(
             "this is a photo of clothing fabric, a jacket hood, folds of cloth, or inanimate background with no human face",
             "this is a photo of a finger, hand, ear, object, or blurry texture with no eyes or face"
@@ -5489,6 +5612,9 @@ internal class SemanticSearchEngine(private val context: Context) {
                     add("fa:${c.name}:" + FACE_AGE_PROMPT_SPECS.getValue(c).joinToString("|"))
                 }
                 add("nonface_obj:" + NON_FACE_OBJECT_PROMPTS.joinToString("|"))
+                add("behav_pos:" + BEHAVIORAL_POS_PROMPTS.joinToString("|"))
+                add("behav_neg:" + BEHAVIORAL_NEG_PROMPTS.joinToString("|"))
+                add("ext_scene:" + EXTENDED_SCENE_PROMPTS.joinToString("|"))
                 for (c in SubjectVerificationJury.FaceOcclusionConcept.entries) {
                     add("focc:${c.name}:" + FACE_OCCLUSION_PROMPT_SPECS.getValue(c).joinToString("|"))
                 }

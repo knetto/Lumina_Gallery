@@ -1358,6 +1358,88 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Reconciles cross-detector pose disagreements when ML Kit predicts extreme yaw (`46..64°`) or
+     * pitch (`35..44°`) on a geometrically near-frontal 4-landmark SCRFD detection, preventing
+     * noisy Play Services pose spikes from triggering false Gate-1 drops.
+     */
+    fun reconcileCrossDetectorPose(
+        scrfdYaw: Float,
+        scrfdPitch: Float,
+        mlKitYaw: Float,
+        mlKitPitch: Float,
+        eyeA: Point2D?,
+        eyeB: Point2D?,
+        nose: Point2D?,
+        mouth: Point2D?
+    ): Pair<Float, Float> {
+        var outYaw = mlKitYaw
+        var outPitch = mlKitPitch
+        if (eyeA != null && eyeB != null && nose != null && mouth != null) {
+            val (lEye, rEye) = if (eyeA.x <= eyeB.x) eyeA to eyeB else eyeB to eyeA
+            val eyeDx = (rEye.x - lEye.x).coerceAtLeast(1e-3f)
+            val noseHorizRatio = (nose.x - lEye.x) / eyeDx
+            val midEyeY = (lEye.y + rEye.y) * 0.5f
+            val eyeToMouthY = (mouth.y - midEyeY).coerceAtLeast(1e-3f)
+            val noseVertRatio = (nose.y - midEyeY) / eyeToMouthY
+            if (abs(mlKitYaw) in 46f..64f && abs(scrfdYaw) <= 28f && noseHorizRatio in 0.28f..0.72f) {
+                outYaw = 0.65f * scrfdYaw + 0.35f * mlKitYaw
+            }
+            if (abs(mlKitPitch) in 35f..44f && abs(scrfdPitch) <= 22f && noseVertRatio in 0.25f..0.72f) {
+                outPitch = 0.65f * scrfdPitch + 0.35f * mlKitPitch
+            }
+        }
+        return outYaw to outPitch
+    }
+
+    /**
+     * Group Expression Synchrony (zero extra ML cost): uses ML Kit `smilingProb` (falling back to
+     * FaceMesh `mouthCornerLift`/`MAR`) + `eyeOpenProb`/`EAR` blink protection.
+     * Returns bounded log-odds shift per face index (`+0.15` for smiling peer in smiling group,
+     * `-0.18` for peripheral deadpan non-smiling face while >= 2 foreground peers smile).
+     */
+    fun computeGroupExpressionSynchrony(
+        smilingProbs: FloatArray,
+        isForegroundPeer: BooleanArray,
+        cameraEyeContactScores: FloatArray,
+        meshMouthCornerLifts: FloatArray = FloatArray(0),
+        meshMars: FloatArray = FloatArray(0)
+    ): FloatArray {
+        val n = smilingProbs.size
+        if (n < 3) return FloatArray(n)
+        val expr = FloatArray(n) { i ->
+            val ml = smilingProbs[i]
+            if (ml in 0f..1f) {
+                ml
+            } else {
+                val lift = meshMouthCornerLifts.getOrElse(i) { 0f }
+                val mar = meshMars.getOrElse(i) { 0f }
+                if (lift > 0.015f || mar > 0.22f) {
+                    (0.35f + lift * 4.5f + mar * 0.9f).coerceIn(0f, 1f)
+                } else -1f
+            }
+        }
+        var fgTotal = 0
+        var fgSmiling = 0
+        for (i in 0 until n) {
+            if (isForegroundPeer.getOrElse(i) { false } && expr[i] >= 0f) {
+                fgTotal++
+                if (expr[i] >= 0.55f) fgSmiling++
+            }
+        }
+        val groupSmiling = fgSmiling >= 2 && fgTotal > 0 && fgSmiling.toFloat() / fgTotal.toFloat() >= 0.65f
+        if (!groupSmiling) return FloatArray(n)
+        return FloatArray(n) { i ->
+            val e = expr[i]
+            when {
+                e >= 0.55f && isForegroundPeer.getOrElse(i) { false } -> 0.15f
+                e in 0f..0.15f && !isForegroundPeer.getOrElse(i) { false } &&
+                    cameraEyeContactScores.getOrElse(i) { -1f } in 0f..0.35f -> -0.18f
+                else -> 0f
+            }
+        }
+    }
+
+    /**
      * Strict human facial anatomy & quality gate that eliminates parrots, pets, statues, plush toys,
      * distant crowd specks, and extreme side profiles BEFORE generating a face embedding.
      *
@@ -1424,16 +1506,32 @@ object FaceClusteringEngine {
             else -> MAX_ABS_EULER_X
         }
 
-        if (w < effectiveMinPx || h < effectiveMinPx) return false
-        if (imageWidthPx > 0f && relWidth < effectiveMinRel) return false
-        if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
         val hasAllFourLandmarks = eyeA != null && eyeB != null && nose != null && mouth != null
         val hasClippedThreeLandmarks = (if (eyeA != null) 1 else 0) + (if (eyeB != null) 1 else 0) >= 1 &&
             nose != null && (mouth != null || mouthLeft != null || mouthRight != null)
-        val borderClippedFace = touchesHorizontalBorder && h >= 48f && (hasAllFourLandmarks || (hasClippedThreeLandmarks && allowNeuralProfileGeometry)) && (
+        // Compute borderClippedFace BEFORE size rejection so half-offscreen edge faces aren't
+        // rejected on their clipped width `w` before border-clipped geometry is even evaluated!
+        val borderClippedFace = touchesHorizontalBorder && h >= 48f &&
+            (imageHeightPx <= 0f || h >= imageHeightPx * 0.075f) &&
+            (hasAllFourLandmarks || (hasClippedThreeLandmarks && allowNeuralProfileGeometry)) && (
             isGiantCloseup || isGroupPhoto ||
-                (allowNeuralProfileGeometry && (relEffWidth >= 0.085f || (imageHeightPx > 0f && h >= imageHeightPx * 0.10f)) && w >= 28f)
+                (allowNeuralProfileGeometry && (relEffWidth >= 0.085f || (imageHeightPx > 0f && h >= imageHeightPx * 0.10f)) && w >= 24f)
             )
+        if (borderClippedFace) {
+            if (effectiveFullWidthPx < effectiveMinPx || h < effectiveMinPx) return false
+            if (w < max(24f, effectiveFullWidthPx * 0.34f)) return false
+            if (imageWidthPx > 0f && relEffWidth < effectiveMinRel) return false
+        } else {
+            // Height-capped pose-foreshortening effective width for turned 4-landmark faces (raw w >= 24f still enforced!)
+            val turnedEffW = if (allowNeuralProfileGeometry && hasAllFourLandmarks && abs(eulerY) in 35f..64f && w >= 24f) {
+                val cosY = kotlin.math.cos(Math.toRadians(min(abs(eulerY), 55f).toDouble())).toFloat().coerceAtLeast(0.55f)
+                min(h * 0.85f, w / cosY)
+            } else w
+            if (turnedEffW < effectiveMinPx || h < effectiveMinPx) return false
+            val relTurnedW = if (imageWidthPx > 0f) turnedEffW / imageWidthPx else relWidth
+            if (imageWidthPx > 0f && relTurnedW < effectiveMinRel) return false
+            if (imageHeightPx > 0f && relMaxDim < effectiveMinRelMaxDim) return false
+        }
         val aspect = w / h.coerceAtLeast(1f)
         val baseMinAspect = when {
             borderClippedFace -> 0.26f
@@ -2383,6 +2481,138 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Photo-relative focus & peer-scale context computed across all Gate-1 face candidates (plus
+     * preserved faces on Rescan/backfill) and a fast whole-photo patch sharpness sample.
+     * Prevents uniformly soft vintage/ride-souvenir/low-light photos from being treated as bokeh
+     * while continuing to reject genuinely out-of-focus background faces on sharp photos.
+     */
+    data class PhotoFocusContext(
+        val candidateCount: Int = 1,
+        val maxFaceSharpness: Float = 0f,
+        val medianFaceSharpness: Float = 0f,
+        val maxFaceEdgeAcuity: Float = 0f,
+        val medianFaceEdgeAcuity: Float = 0f,
+        val maxFaceRelWidth: Float = 0f,
+        val medianFaceRelWidth: Float = 0f,
+        val wholePhotoMedianSharpness: Float = 0f,
+        val wholePhotoP75Sharpness: Float = 0f,
+        val maxPeerDepth: Float = -1f,
+        val medianPeerDepth: Float = -1f,
+        val photoMeanLuma: Float = 128f,
+        val physicalSoftnessFactor: Float = 1.0f,
+        val globalGradX: Float = 0f,
+        val globalGradY: Float = 0f
+    ) {
+        val isUniformlySoftPhoto: Boolean
+            get() = maxFaceSharpness in 1.8f..10.5f &&
+                (wholePhotoMedianSharpness <= 0f || wholePhotoMedianSharpness <= 14.5f)
+
+        /** Whole-photo anisotropic blur (handheld panning / ride shake across the entire frame). */
+        val hasWholePhotoDirectionalShake: Boolean
+            get() = globalGradX > 0.5f && globalGradY > 0.5f &&
+                (min(globalGradX, globalGradY) / max(globalGradX, globalGradY)) < 0.72f
+
+        /** Crisp isotropic scene where a localized horizontal face smear signals a walking passerby. */
+        val isWholePhotoCrispIsotropic: Boolean
+            get() = wholePhotoP75Sharpness >= 14f && globalGradX > 0.5f && globalGradY > 0.5f &&
+                (min(globalGradX, globalGradY) / max(globalGradX, globalGradY)) >= 0.78f
+
+        fun relativeSharpness(faceSharpness: Float): Float =
+            if (maxFaceSharpness > 0.5f && faceSharpness > 0f) {
+                (faceSharpness / maxFaceSharpness).coerceIn(0f, 1.5f)
+            } else 0f
+
+        fun relativeMedianSharpness(faceSharpness: Float): Float =
+            if (medianFaceSharpness > 0.5f && faceSharpness > 0f) {
+                (faceSharpness / medianFaceSharpness).coerceIn(0f, 2.0f)
+            } else 0f
+
+        fun relativeEdgeAcuity(faceEdgeAcuity: Float): Float =
+            if (maxFaceEdgeAcuity > 1.0f && faceEdgeAcuity > 0f) {
+                (faceEdgeAcuity / maxFaceEdgeAcuity).coerceIn(0f, 1.5f)
+            } else 0f
+
+        fun relativeSizeToMedian(faceRelWidth: Float): Float =
+            if (medianFaceRelWidth > 0.005f && faceRelWidth > 0f) {
+                (faceRelWidth / medianFaceRelWidth).coerceIn(0f, 3.0f)
+            } else 0f
+
+        fun isInFocusRelativeToPhoto(faceSharpness: Float, faceEdgeAcuity: Float): Boolean {
+            if (!isUniformlySoftPhoto || faceSharpness < 2.2f || faceEdgeAcuity < 9.5f) return false
+            return if (candidateCount >= 2) {
+                (relativeSharpness(faceSharpness) >= 0.58f &&
+                    (relativeMedianSharpness(faceSharpness) >= 0.70f || relativeEdgeAcuity(faceEdgeAcuity) >= 0.72f)) ||
+                    (relativeSharpness(faceSharpness) >= 0.48f && relativeEdgeAcuity(faceEdgeAcuity) >= 0.85f)
+            } else {
+                wholePhotoMedianSharpness > 0.5f &&
+                    wholePhotoMedianSharpness <= 11.5f &&
+                    faceSharpness >= wholePhotoMedianSharpness * 0.55f &&
+                    faceEdgeAcuity >= 13.0f
+            }
+        }
+    }
+
+    fun buildPhotoFocusContext(
+        faceSharpnesses: List<Float>,
+        faceEdgeAcuities: List<Float>,
+        faceRelWidths: List<Float>,
+        faceDepths: List<Float> = emptyList(),
+        wholePhotoMedianSharpness: Float = 0f,
+        wholePhotoP75Sharpness: Float = 0f,
+        photoMeanLuma: Float = 128f,
+        physicalSoftnessFactor: Float = 1.0f,
+        globalGradX: Float = 0f,
+        globalGradY: Float = 0f
+    ): PhotoFocusContext {
+        val sharp = faceSharpnesses.filter { it > 0f }.sorted()
+        val edge = faceEdgeAcuities.filter { it > 0f }.sorted()
+        val relW = faceRelWidths.filter { it > 0f }.sorted()
+        val deps = faceDepths.filter { it >= 0f }.sorted()
+        return PhotoFocusContext(
+            candidateCount = maxOf(faceSharpnesses.size, faceRelWidths.size, 1),
+            maxFaceSharpness = sharp.lastOrNull() ?: 0f,
+            medianFaceSharpness = if (sharp.isNotEmpty()) sharp[sharp.size / 2] else 0f,
+            maxFaceEdgeAcuity = edge.lastOrNull() ?: 0f,
+            medianFaceEdgeAcuity = if (edge.isNotEmpty()) edge[edge.size / 2] else 0f,
+            maxFaceRelWidth = relW.lastOrNull() ?: 0f,
+            medianFaceRelWidth = if (relW.isNotEmpty()) relW[relW.size / 2] else 0f,
+            wholePhotoMedianSharpness = wholePhotoMedianSharpness.coerceAtLeast(0f),
+            wholePhotoP75Sharpness = wholePhotoP75Sharpness.coerceAtLeast(0f),
+            maxPeerDepth = deps.lastOrNull() ?: -1f,
+            medianPeerDepth = if (deps.isNotEmpty()) deps[deps.size / 2] else -1f,
+            photoMeanLuma = photoMeanLuma,
+            physicalSoftnessFactor = physicalSoftnessFactor.coerceIn(0.55f, 1.0f),
+            globalGradX = globalGradX.coerceAtLeast(0f),
+            globalGradY = globalGradY.coerceAtLeast(0f)
+        )
+    }
+
+    /**
+     * Penalizes a small, background face with strong horizontal motion smear inside a crisp,
+     * isotropic scene (`-0.25f`). Leaves handheld camera shake and foreground subjects untouched.
+     */
+    fun computeLocalMotionSmearPenalty(
+        photoFocusContext: PhotoFocusContext?,
+        faceSharpness: Float,
+        faceHorizEdge: Float,
+        faceVertEdge: Float,
+        inForegroundDepthPlane: Boolean,
+        faceRelWidth: Float
+    ): Float {
+        if (photoFocusContext == null ||
+            !photoFocusContext.isWholePhotoCrispIsotropic ||
+            inForegroundDepthPlane ||
+            faceRelWidth >= 0.085f ||
+            faceVertEdge < 8f
+        ) {
+            return 0f
+        }
+        val ratio = faceHorizEdge / faceVertEdge.coerceAtLeast(1f)
+        val softThreshold = photoFocusContext.wholePhotoMedianSharpness * 0.65f
+        return if (ratio < 0.52f && faceSharpness in 0.1f..softThreshold) -0.25f else 0f
+    }
+
+    /**
      * Rejects very low-resolution, blurry, motion-blurred, out-of-focus, or barely noticeable
      * background smudges before they can ever pollute People or tag random background ghosts.
      *
@@ -2402,12 +2632,41 @@ object FaceClusteringEngine {
         edgeAcuityScore: Float = 0f,
         minAxisEdgeAcuity: Float = 0f,
         maxAxisEdgeAcuity: Float = 0f,
-        isConfirmedForegroundSubject: Boolean = false
+        isConfirmedForegroundSubject: Boolean = false,
+        meanLuma: Float = 128f,
+        photoFocusContext: PhotoFocusContext? = null
     ): Boolean {
         val minSidePx = min(faceWidthPx, faceHeightPx)
         val relWidth = if (imageWidthPx > 0f) faceWidthPx / imageWidthPx else 0f
         val maxImageDim = if (imageHeightPx > 0f) max(imageWidthPx, imageHeightPx) else imageWidthPx
         val relMaxDim = if (maxImageDim > 0f) ((faceWidthPx + faceHeightPx) * 0.5f) / maxImageDim else relWidth
+
+        val isNonSmeared = (minAxisEdgeAcuity <= 0f || maxAxisEdgeAcuity < 15f ||
+            (minAxisEdgeAcuity / maxAxisEdgeAcuity) >= 0.42f) ||
+            (photoFocusContext?.hasWholePhotoDirectionalShake == true && isConfirmedForegroundSubject)
+        // Photo-relative in-focus bypass for confirmed foreground subjects in uniformly soft photos
+        // (keeps strict anti-smear & absolute readability floors!)
+        if (isConfirmedForegroundSubject &&
+            photoFocusContext != null &&
+            isNonSmeared &&
+            sharpnessScore >= 2.2f &&
+            edgeAcuityScore >= 9.5f &&
+            contrastScore >= 12f &&
+            photoFocusContext.isInFocusRelativeToPhoto(sharpnessScore, edgeAcuityScore)
+        ) {
+            return false
+        }
+
+        // Smooth exposure-gain + physical softness (EXIF shutter/ISO/DZ + JPEG DQT) compensation:
+        // retires abrupt meanLuma cliffs ONLY when Weber contrast confirms real facial structure!
+        val weberContrast = if (contrastScore > 0f) contrastScore / max(meanLuma, 28f) else 0f
+        val exposureScale = if (isConfirmedForegroundSubject && meanLuma in 12f..109f && weberContrast >= 0.24f && isNonSmeared) {
+            (meanLuma / 110f).coerceIn(0.45f, 1.0f)
+        } else 1.0f
+        val physScale = if (isConfirmedForegroundSubject && isNonSmeared) {
+            (photoFocusContext?.physicalSoftnessFactor ?: 1.0f).coerceIn(0.55f, 1.0f)
+        } else 1.0f
+        val dynBlurScale = min(exposureScale, physScale).coerceIn(0.45f, 1.0f)
 
         // 1. Completely out-of-focus bokeh / unreadable blur smudge at any size.
         //    AI-confirmed foreground subjects (U2-Net-P + SCRFD + YOLO/solo prominence) under dim
@@ -2426,8 +2685,8 @@ object FaceClusteringEngine {
             (sharpnessScore / edgeAcuityScore) >= 0.35f &&
             (minAxisEdgeAcuity <= 0f || maxAxisEdgeAcuity <= 0f || (minAxisEdgeAcuity / maxAxisEdgeAcuity) >= 0.65f)
         val minSharpFloor = when {
-            relWidth >= 0.16f -> 4.8f
-            relaxForConfirmedForeground -> 5.2f
+            relWidth >= 0.16f -> 4.8f * dynBlurScale
+            relaxForConfirmedForeground -> 5.2f * dynBlurScale
             else -> 6.2f
         }
         if (sharpnessScore > 0f && sharpnessScore < minSharpFloor) return true
@@ -2513,7 +2772,7 @@ object FaceClusteringEngine {
         //    (exempt large foreground close-ups >= 18% width under dim/neon club lighting!)
         val minContrastFloor = when {
             shadedForegroundFocus -> 9.0f
-            relaxForConfirmedForeground || allowCompactCrispFace -> 11.0f
+            relaxForConfirmedForeground || allowCompactCrispFace -> 11.0f * dynBlurScale
             else -> 13.5f
         }
         if (relWidth < 0.18f && contrastScore > 0f && contrastScore < minContrastFloor &&
@@ -2619,12 +2878,24 @@ object FaceClusteringEngine {
         isMessengerMedia: Boolean = false,
         isFullBodyPrimarySubject: Boolean = false,
         aiSubjectSaliency: Float = -1f,
-        isBorderClippedForeground: Boolean = false
+        isBorderClippedForeground: Boolean = false,
+        photoFocusContext: PhotoFocusContext? = null
     ): Boolean {
         if (isBorderClippedForeground &&
             rawFeatureNorm.isFinite() && rawFeatureNorm >= 14.2f &&
             (scrfdConfidence ?: 0f) >= 0.54f &&
             faceHeightPx >= 64f
+        ) {
+            return false
+        }
+        val nonSmeared = (minAxisEdgeAcuity <= 0f || maxAxisEdgeAcuity < 15f ||
+            minAxisEdgeAcuity >= maxAxisEdgeAcuity * 0.42f) ||
+            (photoFocusContext?.hasWholePhotoDirectionalShake == true && isFullBodyPrimarySubject)
+        if (photoFocusContext != null &&
+            nonSmeared &&
+            rawFeatureNorm.isFinite() && rawFeatureNorm >= 18.0f &&
+            (scrfdConfidence ?: 0f) >= 0.72f &&
+            photoFocusContext.isInFocusRelativeToPhoto(sharpnessScore, edgeAcuityScore)
         ) {
             return false
         }
@@ -2660,8 +2931,9 @@ object FaceClusteringEngine {
             // discriminative facial detail — skip heuristic softness/motion-smear demotions below!
             // Ultra-high norm (>= 22.0) also rescues phone-HDR-smoothed portraits down to sharp=6.0.
             val minSharpForNormRescue = if (rawFeatureNorm >= 22.0f) 6.0f else 7.5f
+            val effectiveSalOk = aiSubjectSaliency >= 0.65f || (aiSubjectSaliency < 0f && isFullBodyPrimarySubject)
             val salientShadedInFocus = !isMessengerMedia &&
-                aiSubjectSaliency >= 0.65f &&
+                effectiveSalOk &&
                 rawFeatureNorm >= 19.5f &&
                 sharpnessScore >= 6.2f &&
                 edgeAcuityScore >= 12.5f &&
@@ -2671,7 +2943,9 @@ object FaceClusteringEngine {
             ) {
                 return false
             }
-            val salientHighNormGroupFace = aiSubjectSaliency >= (if (isMessengerMedia) 0.55f else 0.50f) &&
+            val salGroupOk = aiSubjectSaliency >= (if (isMessengerMedia) 0.55f else 0.50f) ||
+                (aiSubjectSaliency < 0f && isFullBodyPrimarySubject && !isMessengerMedia)
+            val salientHighNormGroupFace = salGroupOk &&
                 rawFeatureNorm >= (if (isFlagshipR100) (if (isMessengerMedia) 19.5f else 19.0f) else 18.5f) &&
                 (scrfdConfidence ?: 0f) >= 0.72f &&
                 (sharpnessScore <= 0f || sharpnessScore >= 2.2f) &&
@@ -2703,7 +2977,10 @@ object FaceClusteringEngine {
         }
 
         // 4. Dark, muddy, low-contrast small/medium reflection or shadowed face
-        if (relWidth < 0.12f && meanLuma in 0.01f..62f &&
+        //    (skip when Weber contrast + high norm + SCRFD prove a crisp dim-light face!)
+        val weberDim = contrastScore / max(meanLuma, 28f)
+        val dimCrispHighNorm = weberDim >= 0.30f && rawFeatureNorm >= 18.5f && (scrfdConfidence ?: 0f) >= 0.75f
+        if (!dimCrispHighNorm && relWidth < 0.12f && meanLuma in 0.01f..62f &&
             contrastScore in 0.01f..25f &&
             sharpnessScore in 0.01f..12.0f
         ) {
@@ -8516,7 +8793,11 @@ object FaceClusteringEngine {
             cohesionSum += cosineSimilarity(unitVecs[i], meanVec) * w
         }
         val meanCohesion = (cohesionSum / wTot).toFloat()
-        val cohesionFloor = if (isPet && dim >= 600) 0.78f else 0.62f
+        val cohesionFloor = when {
+            isPet && PetRecognitionEngine.isPetV2Embedding(dim) -> 0.48f
+            isPet && dim >= 600 -> 0.78f
+            else -> 0.62f
+        }
         if (meanCohesion >= cohesionFloor) return meanVec
         // High internal dispersion -> quality-guarded burst-weighted medoid so blurry mean-collapsed
         // frames never become the 65%-weighted medoid over crisp portraits!
@@ -8736,12 +9017,14 @@ object FaceClusteringEngine {
         }
         val coreCentroid = l2Normalize(coreAcc)
         val minSeedCoreSim = when {
+            isPet && PetRecognitionEngine.isPetV2Embedding(dim) -> 0.38f
             isPet && dim >= 600 -> 0.62f
             isPet -> 0.56f
             arcFace -> 0.40f
             else -> 0.50f
         }
         val peerSupportThreshold = when {
+            isPet && PetRecognitionEngine.isPetV2Embedding(dim) -> 0.50f
             isPet && dim >= 600 -> 0.76f
             isPet -> 0.68f
             arcFace -> 0.58f
@@ -12430,7 +12713,7 @@ object FaceClusteringEngine {
      * head-and-shoulders appearance, shared companions & pets, burst timing, venue, album) used by
      * both [findAutoConsolidationPairs] and [findGlobalGraphConsolidationGroups].
      */
-    private fun computeClusterPairOutingContextBoost(
+    internal fun computeClusterPairOutingContextBoost(
         a: ClusterCandidate,
         b: ClusterCandidate,
         isHuman: Boolean,
@@ -17479,8 +17762,31 @@ object FaceClusteringEngine {
         width: Int = 0,
         height: Int = 0,
         hasCameraExif: Boolean = false,
-        screenshotSceneScore: Float = 0f
+        screenshotSceneScore: Float = 0f,
+        ownerPackageName: String? = null,
+        isEditedCameraPhoto: Boolean = false
     ): MediaProvenance {
+        val ownerLower = (ownerPackageName ?: "").lowercase()
+        val isNativeCameraPkg = ownerLower == "com.sec.android.app.camera" ||
+            ownerLower == "com.google.android.googlecamera" ||
+            ownerLower == "com.android.camera" ||
+            ownerLower == "com.miui.camera" ||
+            ownerLower == "com.oplus.camera" ||
+            ownerLower == "com.oneplus.camera"
+        val isOsScreenshotPkg = ownerLower == "com.android.systemui"
+        val isSocialPkg = ownerLower == "com.whatsapp" ||
+            ownerLower == "com.snapchat.android" ||
+            ownerLower == "com.instagram.android" ||
+            ownerLower == "org.telegram.messenger"
+        if (isOsScreenshotPkg && !hasCameraExif && !isEditedCameraPhoto) {
+            return MediaProvenance.NON_CAMERA_CLUTTER
+        }
+        if ((isNativeCameraPkg || isEditedCameraPhoto) && screenshotSceneScore < 0.24f) {
+            return MediaProvenance.CAMERA_ORIGINAL
+        }
+        if (isSocialPkg && !hasCameraExif && screenshotSceneScore < 0.20f) {
+            return MediaProvenance.MESSENGER_SHARED
+        }
         val nameLower = fileName.lowercase()
         val pathLower = (relativePath ?: "").lowercase().replace('\\', '/')
         val pathSegments = pathLower.split('/').filter { it.isNotBlank() }.toSet()
@@ -19482,7 +19788,8 @@ object FaceClusteringEngine {
         city: String? = null,
         latitude: Double? = null,
         longitude: Double? = null,
-        alreadyUsedPersonIds: Set<String> = emptySet()
+        alreadyUsedPersonIds: Set<String> = emptySet(),
+        alreadyPresentTorsoDescriptors: List<FloatArray> = emptyList()
     ): List<BodyOnlyMatchResult> {
         if (bodies.isEmpty() || bodies.size > 4 || photoEpochMs <= 0L || candidates.isEmpty()) {
             return emptyList()
@@ -19490,9 +19797,17 @@ object FaceClusteringEngine {
         val validBodies = bodies.filter { isOsnetTorsoDescriptor(it.torsoDescriptor) }
         if (validBodies.isEmpty()) return emptyList()
 
-        // Suppress any bodies inside THIS photo that wear matching outfits with each other!
+        // Suppress any bodies inside THIS photo that wear matching outfits with each other
+        // OR with an already-present visible face's torso (uniform / team-jersey / suit guard!).
         val selfConflictingIdx = HashSet<Int>()
         for (i in validBodies.indices) {
+            if (alreadyPresentTorsoDescriptors.any {
+                    isOsnetTorsoDescriptor(it) &&
+                        computeTorsoSimilarity(validBodies[i].torsoDescriptor, it) >= OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE
+                }
+            ) {
+                selfConflictingIdx.add(validBodies[i].bodyIndex)
+            }
             for (j in (i + 1) until validBodies.size) {
                 if (computeTorsoSimilarity(validBodies[i].torsoDescriptor, validBodies[j].torsoDescriptor) >=
                     OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE
@@ -19841,5 +20156,269 @@ object FaceClusteringEngine {
             )
         }
         return results
+    }
+
+    /**
+     * Brand-agnostic group framing envelope & eye-line horizon check:
+     * - Flags unattached peripheral turned bystanders sitting well outside the foreground group envelope (`-0.28f`).
+     * - Gently rewards coherent in-envelope eye-line peers matching the group's median face scale (`+0.10f`).
+     */
+    fun computeGroupFramingAndHorizonShifts(
+        boxes: List<PersonMemoryEngine.FaceBox>,
+        saliencies: FloatArray,
+        rawRoleProbs: FloatArray,
+        absEulerYs: FloatArray,
+        eyeContactScores: FloatArray,
+        inContactComponents: BooleanArray,
+        knownCompanionPriors: FloatArray
+    ): FloatArray {
+        val n = boxes.size
+        val out = FloatArray(n)
+        if (n < 3) return out
+        val fgIndices = ArrayList<Int>(n)
+        for (i in 0 until n) {
+            val sal = saliencies.getOrElse(i) { -1f }
+            val rp = rawRoleProbs.getOrElse(i) { -1f }
+            if (sal >= 0.45f || rp >= 0.60f) fgIndices.add(i)
+        }
+        if (fgIndices.size < 2) return out
+        var grpMinX = 1f
+        var grpMaxX = 0f
+        val fgYs = FloatArray(fgIndices.size)
+        val fgWs = FloatArray(fgIndices.size)
+        for ((k, idx) in fgIndices.withIndex()) {
+            val b = boxes[idx]
+            if (b.centerX < grpMinX) grpMinX = b.centerX
+            if (b.centerX > grpMaxX) grpMaxX = b.centerX
+            fgYs[k] = b.centerY
+            fgWs[k] = b.width
+        }
+        fgYs.sort()
+        fgWs.sort()
+        val grpSpanX = (grpMaxX - grpMinX).coerceAtLeast(0.05f)
+        val grpCenterX = (grpMinX + grpMaxX) * 0.5f
+        val grpMedY = fgYs[fgYs.size / 2]
+        val grpSpanY = (fgYs.last() - fgYs.first()).coerceAtLeast(0.02f)
+        val grpMedW = fgWs[fgWs.size / 2].coerceAtLeast(0.01f)
+        for (i in 0 until n) {
+            val b = boxes[i]
+            val cx = b.centerX
+            val cy = b.centerY
+            val gapToGroupX = when {
+                cx < grpMinX -> grpMinX - cx
+                cx > grpMaxX -> cx - grpMaxX
+                else -> 0f
+            }
+            val inContact = inContactComponents.getOrElse(i) { false }
+            val compPrior = knownCompanionPriors.getOrElse(i) { 0f }
+            val eyeScore = eyeContactScores.getOrElse(i) { 0f }
+            val absYaw = absEulerYs.getOrElse(i) { 0f }
+            val isEdgeOutlier = (cx < 0.06f || cx > 0.94f) &&
+                grpCenterX in 0.25f..0.75f &&
+                grpSpanX <= 0.55f
+            val farOutlierX = gapToGroupX >= max(0.18f, grpSpanX * 0.45f)
+            val verticalOrScaleOff = abs(cy - grpMedY) >= max(0.05f, grpSpanY * 1.25f) ||
+                b.width < grpMedW * 0.80f
+            if (!inContact &&
+                compPrior < 0.5f &&
+                eyeScore < 0.45f &&
+                absYaw >= 32f &&
+                b.width < grpMedW * 0.85f &&
+                (farOutlierX || isEdgeOutlier) &&
+                verticalOrScaleOff
+            ) {
+                out[i] = -0.28f
+            } else if (cx in (grpMinX - 0.04f)..(grpMaxX + 0.04f) &&
+                abs(cy - grpMedY) <= max(0.06f, grpMedW * 1.1f) &&
+                b.width in (grpMedW * 0.72f)..(grpMedW * 1.40f)
+            ) {
+                out[i] = 0.10f
+            }
+        }
+        return out
+    }
+
+    enum class MotionPhotoDynamicsKind {
+        NEUTRAL,
+        POSING_STILL_SUBJECT,
+        WALKING_PASSERBY,
+        STATIC_PRINTED_RIGID
+    }
+
+    data class MotionPhotoDynamicsResult(
+        val kind: MotionPhotoDynamicsKind,
+        val roleLogitShift: Float,
+        val netDisplacement: Float,
+        val cameraDrift: Float
+    )
+
+    /**
+     * Brand-agnostic 3-frame Motion Photo / Live Photo velocity & liveness classifier.
+     * Cancels global handheld camera drift before measuring subject displacement across `t-Δ, t, t+Δ`.
+     */
+    fun classifyMotionPhotoSubjectDynamics(
+        stillBox: PersonMemoryEngine.FaceBox,
+        stillEulerY: Float,
+        prevFrameBoxes: List<Pair<PersonMemoryEngine.FaceBox, Float>>,
+        nextFrameBoxes: List<Pair<PersonMemoryEngine.FaceBox, Float>>,
+        cameraDriftX: Float = 0f,
+        cameraDriftY: Float = 0f,
+        isDepthFlatPlane: Boolean = false,
+        juryTopNonHumanProb: Float = 0f
+    ): MotionPhotoDynamicsResult {
+        val camDrift = hypot(cameraDriftX.toDouble(), cameraDriftY.toDouble()).toFloat()
+        fun findMatch(frame: List<Pair<PersonMemoryEngine.FaceBox, Float>>): Pair<PersonMemoryEngine.FaceBox, Float>? {
+            var best: Pair<PersonMemoryEngine.FaceBox, Float>? = null
+            var bestDist = 0.18f
+            for (cand in frame) {
+                val b = cand.first
+                val ratio = b.width / stillBox.width.coerceAtLeast(1e-4f)
+                if (ratio !in 0.65f..1.55f) continue
+                val d = hypot(
+                    (b.centerX - stillBox.centerX - cameraDriftX).toDouble(),
+                    (b.centerY - stillBox.centerY - cameraDriftY).toDouble()
+                ).toFloat()
+                if (d < bestDist) {
+                    bestDist = d
+                    best = cand
+                }
+            }
+            return best
+        }
+        val prev = findMatch(prevFrameBoxes)
+        val next = findMatch(nextFrameBoxes)
+        if (prev == null || next == null) {
+            return MotionPhotoDynamicsResult(MotionPhotoDynamicsKind.NEUTRAL, 0f, 0f, camDrift)
+        }
+        val dx1 = stillBox.centerX - prev.first.centerX - cameraDriftX
+        val dx2 = next.first.centerX - stillBox.centerX - cameraDriftX
+        val dy1 = stillBox.centerY - prev.first.centerY - cameraDriftY
+        val dy2 = next.first.centerY - stillBox.centerY - cameraDriftY
+        val netDisp = hypot((dx1 + dx2).toDouble(), (dy1 + dy2).toDouble()).toFloat()
+        val yawDelta = abs(next.second - prev.second)
+        return when {
+            dx1 * dx2 > 0f && abs(dx1 + dx2) >= max(0.045f, stillBox.width * 0.75f) && abs(stillEulerY) >= 28f ->
+                MotionPhotoDynamicsResult(MotionPhotoDynamicsKind.WALKING_PASSERBY, -0.45f, netDisp, camDrift)
+            netDisp < 0.004f && yawDelta < 1.2f && camDrift >= 0.015f &&
+                (isDepthFlatPlane || juryTopNonHumanProb >= 0.08f) ->
+                MotionPhotoDynamicsResult(MotionPhotoDynamicsKind.STATIC_PRINTED_RIGID, -0.50f, netDisp, camDrift)
+            netDisp <= stillBox.width * 0.30f && (yawDelta >= 1.5f || abs(stillEulerY) <= 22f) ->
+                MotionPhotoDynamicsResult(MotionPhotoDynamicsKind.POSING_STILL_SUBJECT, 0.25f, netDisp, camDrift)
+            else ->
+                MotionPhotoDynamicsResult(MotionPhotoDynamicsKind.NEUTRAL, 0f, netDisp, camDrift)
+        }
+    }
+
+    /**
+     * In-photo uniform / matching-outfit guard: marks every pair of distinct faces inside the same
+     * photo that wear virtually identical outfits (`>= OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE`).
+     */
+    fun detectUniformOutfitsInPhoto(torsoDescriptors: List<FloatArray?>): BooleanArray {
+        val n = torsoDescriptors.size
+        val flagged = BooleanArray(n)
+        for (i in 0 until n) {
+            val ti = torsoDescriptors[i] ?: continue
+            if (!isOsnetTorsoDescriptor(ti)) continue
+            for (j in (i + 1) until n) {
+                val tj = torsoDescriptors[j] ?: continue
+                if (!isOsnetTorsoDescriptor(tj)) continue
+                if (computeTorsoSimilarity(ti, tj) >= OSNET_TORSO_SHARED_OUTFIT_CONFLICT_COSINE) {
+                    flagged[i] = true
+                    flagged[j] = true
+                }
+            }
+        }
+        return flagged
+    }
+
+    /**
+     * Cross-day pure-identity bridge resolving the deadlock between uncurated 1-photo adult
+     * singleton clusters (`sampleCount == 1`) and silent sightings in `background_face_memory`.
+     * Strictly requires `>= 12h` separation, 512-d ArcFace cosine `>= 0.56f`, and `>= 0.06f` margin
+     * over any rival human cluster — ZERO outfit assumptions!
+     */
+    fun findCrossDaySingletonToBackgroundBridges(
+        allClusters: List<ClusterCandidate>,
+        sightings: List<BackgroundMemorySighting>,
+        rejectedPairs: Set<String> = emptySet()
+    ): List<BatchBackgroundMemoryPromotion> {
+        if (allClusters.isEmpty() || sightings.isEmpty()) return emptyList()
+        val adultHumans = allClusters.filter {
+            it.entityKind == PersonClusterEntity.KIND_HUMAN &&
+                it.centroid.size == 512 &&
+                it.ageBand == FaceAgeBand.STANDARD
+        }
+        val singletons = adultHumans.filter {
+            it.sampleCount == 1 && !it.isNamed && !it.isFavorite
+        }
+        if (singletons.isEmpty()) return emptyList()
+        val all512Humans = allClusters.filter {
+            it.entityKind == PersonClusterEntity.KIND_HUMAN && it.centroid.size == 512
+        }
+        val bestByPersonPhoto = HashMap<Pair<String, String>, BatchBackgroundMemoryPromotion>()
+        val minCrossDayMs = 12L * 3_600_000L
+        for (s in sightings) {
+            if (s.embedding.size != 512 || s.qualityScore < 0.42f || s.photoEpochMs <= 0L || s.ageBand.isYouth) {
+                continue
+            }
+            val qInv = computeInvNorm(s.embedding)
+            var bestTarget: ClusterCandidate? = null
+            var bestSim = -1f
+            var secondSim = -1f
+            for (c in all512Humans) {
+                val sim = fastCosineSimilarity(s.embedding, qInv, c.centroid, c.centroidInvNorm)
+                if (sim > bestSim) {
+                    secondSim = bestSim
+                    bestSim = sim
+                    bestTarget = c
+                } else if (sim > secondSim) {
+                    secondSim = sim
+                }
+            }
+            val target = bestTarget ?: continue
+            if (target !in singletons) continue
+            if (bestSim < 0.56f || (bestSim - secondSim) < 0.06f) continue
+            if (s.itemId in target.photoIds || s.itemId in target.excludedPhotoIds) continue
+            val m0 = target.recentMoments.firstOrNull { it.epochMs > 0L } ?: continue
+            if (abs(s.photoEpochMs - m0.epochMs) < minCrossDayMs) continue
+            val pairKey = "${target.personId}|${s.itemId}"
+            val pairKeyRev = "${s.itemId}|${target.personId}"
+            if (pairKey in rejectedPairs || pairKeyRev in rejectedPairs) continue
+            val key = target.personId to s.itemId
+            val existing = bestByPersonPhoto[key]
+            if (existing == null || bestSim > existing.rawVisualSimilarity) {
+                bestByPersonPhoto[key] = BatchBackgroundMemoryPromotion(
+                    targetPersonId = target.personId,
+                    sighting = s,
+                    rawVisualSimilarity = bestSim,
+                    effectiveSimilarity = bestSim
+                )
+            }
+        }
+        return bestByPersonPhoto.values.toList()
+    }
+
+    /**
+     * Brand-agnostic dark-room self-luminous screen glow penalty (works on plain SDR JPEGs AND
+     * cross-platform `ISO 21496-1` Ultra HDR gain maps across iOS 18+, Pixel, Xiaomi, Samsung).
+     * Never fires on flash shots or faces with confirmed 3D protruding FaceMesh convexity.
+     */
+    fun computeDarkRoomScreenGlowPenalty(
+        photoMeanLuma: Float,
+        faceMeanLuma: Float,
+        flashFired: Boolean,
+        isDepthFlatPlane: Boolean,
+        aiDepthScore: Float,
+        hasLive3DFaceDepth: Boolean,
+        hasUltraHdrGainMap: Boolean = false
+    ): Float {
+        if (flashFired || hasLive3DFaceDepth) return 0f
+        if (photoMeanLuma in 0.1f..48f &&
+            faceMeanLuma >= max(115f, photoMeanLuma + 75f) &&
+            (isDepthFlatPlane || (aiDepthScore in 0f..0.35f) || hasUltraHdrGainMap)
+        ) {
+            return 0.55f
+        }
+        return 0f
     }
 }

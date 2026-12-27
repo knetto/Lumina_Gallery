@@ -62,7 +62,8 @@ internal object SubjectVerificationJury {
          * and open-face ski helmets!).
          */
         val isMaskedOrHeavilyOccluded: Boolean
-            get() = dominantOccludedProb > clearFaceProb && dominantOccludedProb >= 0.15f
+            get() = (dominantOccludedProb >= clearFaceProb + 0.06f || dominantOccludedProb >= 0.52f) &&
+                dominantOccludedProb >= 0.15f
     }
 
     data class FaceAgeAssessment(
@@ -310,7 +311,9 @@ internal object SubjectVerificationJury {
         dominantOccProb: Float,
         tightRealHumanScore: Float,
         isConfirmedLargePosedGroupPeer: Boolean = false,
-        dualDetectorCorroborated: Boolean = false
+        dualDetectorCorroborated: Boolean = false,
+        isInFocusRelativeToSoftPhoto: Boolean = false,
+        aiSubjectSaliency: Float = -1f
     ): Boolean {
         if (isMaskedOrHeavilyOccluded || landmarkCompletenessCount < 4) return false
         // Branch 1: existing exact peace-sign / hand-near-cheek guard (unchanged thresholds)
@@ -395,7 +398,17 @@ internal object SubjectVerificationJury {
             clearFaceOccProb >= 0.65f &&
             dominantOccProb <= 0.22f &&
             clearFaceOccProb >= dominantOccProb * 3.0f
-        return dualCorroboratedGroupClearFace || (confirmedHumanGroupScene &&
+        val inFocusSoftPhotoRealFace = isInFocusRelativeToSoftPhoto &&
+            confirmedHumanGroupScene &&
+            scrfdConfidence >= 0.78f &&
+            realHumanProb >= 0.78f &&
+            topNonHumanProb <= 0.08f &&
+            tightRealHumanScore >= 0.085f &&
+            clearFaceOccProb >= 0.62f &&
+            dominantOccProb <= 0.24f &&
+            clearFaceOccProb >= dominantOccProb * 2.6f &&
+            aiSubjectSaliency >= 0.65f
+        return dualCorroboratedGroupClearFace || inFocusSoftPhotoRealFace || (confirmedHumanGroupScene &&
             scrfdConfidence >= 0.84f &&
             realHumanProb >= 0.80f &&
             topNonHumanProb <= 0.10f &&
@@ -487,7 +500,8 @@ internal object SubjectVerificationJury {
         wideScores: FloatArray?,
         isDepthFlatPlane: Boolean = false,
         hasStrongLivingCorroboration: Boolean = false,
-        temperature: Float = DEFAULT_TEMPERATURE
+        temperature: Float = DEFAULT_TEMPERATURE,
+        hasPrintCue: Boolean = true
     ): FaceVerdict {
         val n = FaceConcept.entries.size
         val validTight = tightScores?.takeIf { it.size == n }
@@ -577,10 +591,14 @@ internal object SubjectVerificationJury {
 
         val clearWinner = topP >= FACE_CLEAR_WIN_PROB && (topP - real) >= FACE_CLEAR_WIN_MARGIN
         val lowReal = real < (if (hasStrongLivingCorroboration) FACE_LOW_REAL_PROB_CORROBORATED else FACE_LOW_REAL_PROB)
-        val flatUnsure = isDepthFlatPlane && !hasStrongLivingCorroboration && real < FACE_FLAT_UNSURE_PROB
-        val reject = clearWinner || wideContextWin != null || wideFlatPosterWin != null || tightInherentWin != null || lowReal || flatUnsure
         val effectiveTop = top ?: wideContextWin ?: tightInherentWin ?: wideFlatPosterWin
         val effectiveTopP = maxOf(topP, wideContextWinProb, tightInherentWinProb)
+        // Open-set OOD wall-poster guard: require minimal depiction evidence (or real < 0.45) before
+        // rejecting solely on depth flatness so dark/vintage real faces with topNonHuman=0.02 survive!
+        val flatUnsure = isDepthFlatPlane && !hasStrongLivingCorroboration &&
+            real < FACE_FLAT_UNSURE_PROB &&
+            (hasPrintCue || effectiveTopP >= 0.06f || real < 0.45f)
+        val reject = clearWinner || wideContextWin != null || wideFlatPosterWin != null || tightInherentWin != null || lowReal || flatUnsure
         val reason = when {
             clearWinner -> "clear-${top?.name}"
             wideContextWin != null -> "wide-${wideContextWin.name}"
@@ -882,6 +900,16 @@ internal object SubjectVerificationJury {
             effectiveRawScores[topDomIdx] - effectiveRawScores[claimed.ordinal]
         } else null
         val minDomestic = if (hasLivestockOrZooInScene) PET_MIN_DOMESTIC_PROB_WILD_SCENE else PET_MIN_DOMESTIC_PROB
+        // Best-domestic-aware anchor: if YOLO tagged a real dog as "cat", compare wild rivals
+        // against the strongest domestic pet concept when decisively confirmed (`>= 0.45` & `1.5×`).
+        val effectiveClaimedP = maxOf(
+            claimedP,
+            if (topDom != null && topDom != claimed && topDomP >= 0.45f && topDomP >= claimedP * 1.5f) {
+                topDomP
+            } else {
+                claimedP
+            }
+        )
         val clearNonPet = topP >= PET_CLEAR_WIN_PROB && topP > domestic
         val primateOrWild = (top == PetConcept.MONKEY ||
             top == PetConcept.WILD_ZOO_ANIMAL ||
@@ -890,7 +918,7 @@ internal object SubjectVerificationJury {
             top == PetConcept.BEAR_WILD ||
             top == PetConcept.WILD_BIRD ||
             top == PetConcept.TOY_OR_STATUE) &&
-            topP >= PET_PRIMATE_WILD_PROB && topP >= claimedP
+            topP >= PET_PRIMATE_WILD_PROB && topP >= effectiveClaimedP
         val wildBirdP = p[PetConcept.WILD_BIRD.ordinal]
         val petBirdP = p[PetConcept.PET_BIRD.ordinal]
         val tightWildBirdBeatsPet = pTight != null &&
@@ -906,17 +934,23 @@ internal object SubjectVerificationJury {
         val pigBoarP = p[PetConcept.PIG_BOAR.ordinal]
         val farmP = p[PetConcept.FARM_ANIMAL.ordinal]
         val pigAndFarmP = pigBoarP + farmP
+        val tightAnchor = if (pTight != null) {
+            maxOf(pTight[claimed.ordinal], if (topDom != null && pTight[topDom.ordinal] >= 0.45f) pTight[topDom.ordinal] else 0f)
+        } else 0f
+        val wideAnchor = if (pWide != null) {
+            maxOf(pWide[claimed.ordinal], if (topDom != null && pWide[topDom.ordinal] >= 0.45f) pWide[topDom.ordinal] else 0f)
+        } else 0f
         val tightPigWin = pTight != null &&
             pTight[PetConcept.PIG_BOAR.ordinal] >= 0.30f &&
-            pTight[PetConcept.PIG_BOAR.ordinal] >= pTight[claimed.ordinal] * 0.90f
+            pTight[PetConcept.PIG_BOAR.ordinal] >= tightAnchor * 0.90f
         val widePigWin = pWide != null && (
             (pWide[PetConcept.PIG_BOAR.ordinal] >= 0.32f &&
-                pWide[PetConcept.PIG_BOAR.ordinal] >= pWide[claimed.ordinal] * 0.95f) ||
+                pWide[PetConcept.PIG_BOAR.ordinal] >= wideAnchor * 0.95f) ||
                 ((pWide[PetConcept.PIG_BOAR.ordinal] + pWide[PetConcept.FARM_ANIMAL.ordinal]) >= 0.38f &&
-                    (pWide[PetConcept.PIG_BOAR.ordinal] + pWide[PetConcept.FARM_ANIMAL.ordinal]) >= pWide[claimed.ordinal] * 1.10f)
+                    (pWide[PetConcept.PIG_BOAR.ordinal] + pWide[PetConcept.FARM_ANIMAL.ordinal]) >= wideAnchor * 1.10f)
             )
-        val pigBoarVeto = (pigBoarP >= 0.20f && pigBoarP >= claimedP * 0.55f) ||
-            (pigAndFarmP >= 0.28f && pigAndFarmP >= claimedP * 0.80f) ||
+        val pigBoarVeto = (pigBoarP >= 0.20f && pigBoarP >= effectiveClaimedP * 0.55f) ||
+            (pigAndFarmP >= 0.28f && pigAndFarmP >= effectiveClaimedP * 0.80f) ||
             tightPigWin ||
             widePigWin
         // Combined non-pet animal + statue/toy threat mass veto: catches farm/zoo/wild animals
@@ -933,8 +967,8 @@ internal object SubjectVerificationJury {
         val widePrimateAndWildZoo = pWide?.let {
             it[PetConcept.MONKEY.ordinal] + it[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         } ?: 0f
-        val primateZooSplitVeto = (primateAndWildZooProb >= 0.26f && primateAndWildZooProb >= claimedP * 0.85f) ||
-            (pWide != null && widePrimateAndWildZoo >= 0.34f && widePrimateAndWildZoo >= pWide[claimed.ordinal] * 1.10f)
+        val primateZooSplitVeto = (primateAndWildZooProb >= 0.26f && primateAndWildZooProb >= effectiveClaimedP * 0.85f) ||
+            (pWide != null && widePrimateAndWildZoo >= 0.34f && widePrimateAndWildZoo >= wideAnchor * 1.10f)
         val combinedWildAnimalVeto = (nonPetAnimalProb >= 0.36f && nonPetAnimalProb >= domestic * 0.85f) ||
             (combinedNonPetThreatProb >= 0.36f && combinedNonPetThreatProb >= domestic * 0.85f)
         val lowDomestic = domestic < minDomestic

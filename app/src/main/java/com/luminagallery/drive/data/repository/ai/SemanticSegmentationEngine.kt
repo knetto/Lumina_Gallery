@@ -101,12 +101,26 @@ class SemanticSegmentationEngine(private val context: Context) {
      * foreground body-height salience, dominant non-person exhibit/vehicle awareness,
      * and multi-pet localization without redundant inference!
      */
+    data class AffordanceObject(
+        val cocoClassId: Int,
+        val label: String,
+        val score: Float,
+        val box: PersonMemoryEngine.FaceBox
+    )
+
+    data class PersonAffordanceMetrics(
+        val holdingPhoneDisengaged: Boolean = false,
+        val sharedSocialAnchorGroup: Boolean = false,
+        val interactingWithPetOrProp: Boolean = false
+    )
+
     data class SceneOverview(
         val persons: List<ScenePerson>,
         val animals: List<SceneAnimal>,
         val teddyBears: List<ScenePerson> = emptyList(),
         val petHeads: List<SceneAnimal> = emptyList(),
-        val foregroundObjects: List<SceneForegroundObject> = emptyList()
+        val foregroundObjects: List<SceneForegroundObject> = emptyList(),
+        val affordanceObjects: List<AffordanceObject> = emptyList()
     )
 
     data class SemanticAnimalRegion(
@@ -184,7 +198,8 @@ class SemanticSegmentationEngine(private val context: Context) {
         val teddyBears: List<RawInstance> = emptyList(),
         val printSurfaces: List<RawInstance> = emptyList(),
         val petHeads: List<RawInstance> = emptyList(),
-        val foregroundObjects: List<RawInstance> = emptyList()
+        val foregroundObjects: List<RawInstance> = emptyList(),
+        val affordanceObjects: List<RawInstance> = emptyList()
     )
 
     private val inferenceLock = Any()
@@ -719,6 +734,27 @@ class SemanticSegmentationEngine(private val context: Context) {
             }
         }
 
+        val rawAffordanceObjects = ArrayList<RawInstance>()
+        for (cls in AFFORDANCE_OBJECT_CLASSES) {
+            if (cls >= totalClassCount) continue
+            val base = cls * numAnchors
+            val minArea = if (cls == 67) 0.0015f else 0.02f
+            val affRawFloor = if (isInt8Scores) {
+                kotlin.math.floor(AFFORDANCE_OBJECT_MIN_SCORE / sSpec.scale + sSpec.zeroPoint).toInt()
+            } else Int.MIN_VALUE
+            for (a in 0 until numAnchors) {
+                if (isInt8Scores && scoresBuf.get(base + a).toInt() < affRawFloor) continue
+                val score = readDequantized(scoresBuf, sSpec, base + a)
+                if (score >= AFFORDANCE_OBJECT_MIN_SCORE) {
+                    val inst = decodeAnchor(a, cls, score)
+                    if (inst != null && inst.origBox.area >= minArea) {
+                        rawAffordanceObjects.add(inst)
+                    }
+                }
+            }
+        }
+        val keptAffordanceObjects = nmsInstances(rawAffordanceObjects, iouThreshold = 0.50f, maxKeep = 12)
+
         val keptAnimals = nmsAnimalInstancesWithMaskIoU(
             instances = rawAnimals,
             pSpec = pSpec,
@@ -747,7 +783,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             teddyBears = keptTeddys,
             printSurfaces = nmsInstances(rawSurfaces, iouThreshold = 0.50f, maxKeep = 8),
             petHeads = keptPetHeads,
-            foregroundObjects = keptForegroundObjects
+            foregroundObjects = keptForegroundObjects,
+            affordanceObjects = keptAffordanceObjects
         )
         val slot = cachedSlots[writeSlotIdx]
         slot.bitmapRef = java.lang.ref.WeakReference(bitmap)
@@ -1619,6 +1656,14 @@ class SemanticSegmentationEngine(private val context: Context) {
                         maskW = if (oMask != null) FOREGROUND_OBJECT_MASK_GRID else 0,
                         maskH = if (oMask != null) FOREGROUND_OBJECT_MASK_GRID else 0
                     )
+                },
+                affordanceObjects = snap.affordanceObjects.map { inst ->
+                    AffordanceObject(
+                        cocoClassId = inst.classId,
+                        label = AFFORDANCE_OBJECT_LABELS[inst.classId] ?: "object",
+                        score = inst.score,
+                        box = inst.origBox
+                    )
                 }
             )
         }
@@ -2208,6 +2253,11 @@ class SemanticSegmentationEngine(private val context: Context) {
         private const val FOREGROUND_OBJECT_MASK_GRID = 32
         private const val FOREGROUND_OBJECT_MIN_SCORE = 0.35f
         private const val FOREGROUND_OBJECT_MIN_AREA = 0.04f
+        private const val AFFORDANCE_OBJECT_MIN_SCORE = 0.28f
+        private val AFFORDANCE_OBJECT_CLASSES = intArrayOf(32, 55, 57, 60, 67)
+        private val AFFORDANCE_OBJECT_LABELS: Map<Int, String> = mapOf(
+            32 to "sports ball", 55 to "cake", 57 to "couch", 60 to "dining table", 67 to "cell phone"
+        )
         private val FOREGROUND_OBJECT_CLASSES = intArrayOf(
             2, 3, 4, 5, 6, 7, 8, 13, 24, 25, 30, 31, 36, 37, 53, 55, 58, 62
         )
@@ -2231,7 +2281,8 @@ class SemanticSegmentationEngine(private val context: Context) {
             faceBoxes: List<PersonMemoryEngine.FaceBox>,
             matchedPersons: List<ScenePerson?>,
             faceDepths: FloatArray,
-            knownAnchorIndices: Set<Int> = emptySet()
+            knownAnchorIndices: Set<Int> = emptySet(),
+            faceProminenceScores: List<Float> = emptyList()
         ): List<SocialContactMetrics> {
             val n = faceBoxes.size
             if (n == 0) return emptyList()
@@ -2330,15 +2381,25 @@ class SemanticSegmentationEngine(private val context: Context) {
             }
 
             val compSizes = HashMap<Int, Int>()
+            val compProminence = HashMap<Int, Float>()
             val compHasAnchor = HashSet<Int>()
+            val useProminence = faceProminenceScores.size == n
             for (i in 0 until n) {
                 val r = find(i)
                 compSizes[r] = (compSizes[r] ?: 0) + 1
+                if (useProminence) {
+                    val anchorBoost = if (i in knownAnchorIndices) 1.5f else 0f
+                    compProminence[r] = (compProminence[r] ?: 0f) + faceProminenceScores[i].coerceAtLeast(0f) + anchorBoost
+                }
                 if (i in knownAnchorIndices) compHasAnchor.add(r)
             }
+            // Rank dominant contact component by foreground prominence + anchor bonus (prevents 3
+            // touching background spectators from beating 2 hugging foreground subjects!)
             val bestRoot = compSizes.entries
                 .filter { it.value >= 2 }
-                .maxByOrNull { it.value }
+                .maxByOrNull { entry ->
+                    if (useProminence) compProminence[entry.key] ?: 0f else entry.value.toFloat()
+                }
                 ?.key
 
             return List(n) { i ->
@@ -2348,6 +2409,86 @@ class SemanticSegmentationEngine(private val context: Context) {
                     inDominantContactComponent = bestRoot != null && r == bestRoot,
                     depthDisjointOccluderOverlap = occluded[i],
                     touchingKnownAnchor = r in compHasAnchor && (compSizes[r] ?: 0) >= 2
+                )
+            }
+        }
+
+        /**
+         * Person-Object behavioral affordance graph (zero extra YOLO inference):
+         * - `holdingPhoneDisengaged`: person looking down with `cell phone` (67) inside torso/hand zone (not mirror selfie!).
+         * - `sharedSocialAnchorGroup`: 2+ persons sharing the same `dining table` (60), `couch` (57), or `cake` (55).
+         * - `interactingWithPetOrProp`: person overlapping/adjacent to a foreground pet (`dog`/`cat`) or `sports ball` (32).
+         */
+        internal fun computePersonObjectAffordances(
+            faceBoxes: List<PersonMemoryEngine.FaceBox>,
+            matchedPersonBoxes: List<PersonMemoryEngine.FaceBox?>,
+            affordanceObjects: List<AffordanceObject>,
+            petBoxes: List<PersonMemoryEngine.FaceBox>,
+            eulerXs: FloatArray,
+            gazePitches: FloatArray,
+            isMirrorScene: Boolean = false
+        ): List<PersonAffordanceMetrics> {
+            val n = faceBoxes.size
+            if (n == 0) return emptyList()
+            val phoneHeld = BooleanArray(n)
+            val sharedAnchor = BooleanArray(n)
+            val petOrProp = BooleanArray(n)
+
+            for (obj in affordanceObjects) {
+                if (!obj.box.isValidBox) continue
+                when (obj.cocoClassId) {
+                    67 -> if (!isMirrorScene && obj.score >= 0.28f) {
+                        for (i in 0 until n) {
+                            val pb = matchedPersonBoxes.getOrNull(i) ?: faceBoxes[i]
+                            val cx = obj.box.centerX; val cy = obj.box.centerY
+                            val inTorso = cx in (pb.left - pb.width * 0.15f)..(pb.right + pb.width * 0.15f) &&
+                                cy in (faceBoxes[i].bottom)..(pb.bottom + pb.height * 0.10f)
+                            val pitch = gazePitches.getOrNull(i) ?: Float.NaN
+                            val headPitch = eulerXs.getOrNull(i) ?: 0f
+                            val lookingDown = (pitch.isFinite() && pitch < -14f) || headPitch < -12f
+                            if (inTorso && lookingDown) phoneHeld[i] = true
+                        }
+                    }
+                    55, 57, 60 -> {
+                        val touched = ArrayList<Int>(4)
+                        for (i in 0 until n) {
+                            val pb = matchedPersonBoxes.getOrNull(i) ?: faceBoxes[i]
+                            val overlapX = minOf(pb.right, obj.box.right) - maxOf(pb.left, obj.box.left)
+                            val overlapY = minOf(pb.bottom, obj.box.bottom) - maxOf(pb.top, obj.box.top)
+                            val nearTable = obj.cocoClassId == 60 &&
+                                faceBoxes[i].centerX in (obj.box.left - 0.10f)..(obj.box.right + 0.10f) &&
+                                faceBoxes[i].bottom <= obj.box.bottom &&
+                                faceBoxes[i].top >= obj.box.top - 0.45f
+                            if ((overlapX > -0.04f && overlapY > -0.04f) || nearTable) touched.add(i)
+                        }
+                        if (touched.size >= 2) {
+                            for (idx in touched) sharedAnchor[idx] = true
+                        }
+                    }
+                    32 -> {
+                        for (i in 0 until n) {
+                            val pb = matchedPersonBoxes.getOrNull(i) ?: faceBoxes[i]
+                            val dx = kotlin.math.abs(pb.centerX - obj.box.centerX)
+                            val dy = kotlin.math.abs(pb.centerY - obj.box.centerY)
+                            if (dx <= pb.width * 0.85f && dy <= pb.height * 0.85f) petOrProp[i] = true
+                        }
+                    }
+                }
+            }
+            for (pet in petBoxes) {
+                if (!pet.isValidBox) continue
+                for (i in 0 until n) {
+                    val pb = matchedPersonBoxes.getOrNull(i) ?: faceBoxes[i]
+                    val ix = minOf(pb.right, pet.right) - maxOf(pb.left, pet.left)
+                    val iy = minOf(pb.bottom, pet.bottom) - maxOf(pb.top, pet.top)
+                    if (ix > -0.03f && iy > -0.03f) petOrProp[i] = true
+                }
+            }
+            return List(n) { i ->
+                PersonAffordanceMetrics(
+                    holdingPhoneDisengaged = phoneHeld[i],
+                    sharedSocialAnchorGroup = sharedAnchor[i],
+                    interactingWithPetOrProp = petOrProp[i]
                 )
             }
         }

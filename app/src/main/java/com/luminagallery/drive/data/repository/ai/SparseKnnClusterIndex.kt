@@ -374,15 +374,17 @@ internal object SparseKnnClusterIndex {
                 if (sim < 0f) continue
                 val (edgeTh, exFloor, _) = FaceClusteringEngine.graphPairThresholds(ci, cj, isHuman, entityKind)
                 val jaccard = reciprocalJaccard(lo, hi)
-                val sameOuting = isHuman &&
-                    ci.recentMoments.isNotEmpty() && cj.recentMoments.isNotEmpty() &&
-                    FaceClusteringEngine.hasSameOutingMomentOverlap(ci, cj, SAME_OUTING_WINDOW_MS, requireSceneConsistency = true)
+                val outingBoost = if (isHuman && ci.recentMoments.isNotEmpty() && cj.recentMoments.isNotEmpty()) {
+                    FaceClusteringEngine.computeClusterPairOutingContextBoost(
+                        a = ci, b = cj, isHuman = true, rawSim = sim, allClusters = rawKindClusters
+                    ).coerceIn(0f, 0.030f)
+                } else 0f
                 val centroidSim = FaceClusteringEngine.fastCosineSimilarity(
                     ci.centroid, ci.centroidInvNorm, cj.centroid, cj.centroidInvNorm
                 )
                 // Gentle bounded bonus for strong mutual k-reciprocal neighborhoods & same-outing context
-                val ctxDiscount = (if (jaccard >= 0.35f) 0.015f else 0f) + (if (sameOuting) 0.010f else 0f)
-                val effEdgeTh = (if (centroidSim < edgeTh) edgeTh + 0.015f else edgeTh) - ctxDiscount.coerceAtMost(0.020f)
+                val ctxDiscount = (if (jaccard >= 0.35f) 0.015f else 0f) + outingBoost
+                val effEdgeTh = (if (centroidSim < edgeTh) edgeTh + 0.015f else edgeTh) - ctxDiscount.coerceAtMost(0.030f)
                 if (sim < effEdgeTh) continue
                 if (hasAmbiguousRival(lo, hi, sim) || hasAmbiguousRival(hi, lo, sim)) continue
                 if (!isHuman && !PetRecognitionEngine.passesCoatAndMarkingCompatibility(

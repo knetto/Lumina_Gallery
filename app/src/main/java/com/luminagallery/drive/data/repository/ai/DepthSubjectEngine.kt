@@ -611,9 +611,9 @@ internal object DepthSubjectScorer {
                     // Slanted flat poster/billboard/TV screen: linear depth ramp absorbed by OLS plane!
                     (planeResidualRms <= 0.0085f && planeR2 >= 0.84f && protrusionAboveWallPlane <= 0.010f) ||
                     // Handheld phone/tablet/printed photo held forward of a wall: flat interior + zero nose-dome!
-                    // Gated on >= 7% (>= 2.5 ViT patches at 518px) for mid-distance faces so real 3D heads
-                    // aren't misflagged, while large foreground flat screens (>= 25% of frame) always trigger!
-                    (((minBoxDimPx >= 36 && minRelDim >= 0.070f) || minRelDim >= 0.25f) &&
+                    // Uses `minBoxDimPx >= 18 && minRelDim >= 0.070f` (0.072*252=18.1px on QNN 252x252!)
+                    // so QNN matches CPU while tiny 10x10px distant real heads are never misflagged!
+                    (((minBoxDimPx >= 18 && minRelDim >= 0.070f) || minRelDim >= 0.25f) &&
                         planeResidualRms <= 0.0065f && centerConvexity <= 0.0030f && innerStdDev <= 0.024f)
                 )
 
@@ -824,6 +824,37 @@ internal object DepthSubjectScorer {
         )
     }
 
+    /**
+     * Unified perspective-invariant pet surface flatness check with 3D relief override:
+     * Returns `(isPetDepthFlat, isConfirmedPrintSurface)`.
+     *
+     * When a living cat/dog sits IN FRONT of a TV, monitor, or laptop (`isYoloPrintSurface == true`),
+     * Depth Anything V2's 3D OLS plane relief (`protrusionAboveWallPlane >= 0.045f && !isPetDepthFlat`)
+     * overrides the 2D box overlap so the living pet is never falsely discarded as a screen image!
+     */
+    fun evaluatePetSurfaceFlatness(
+        metrics: DepthFlatnessMetrics?,
+        isYoloPrintSurface: Boolean
+    ): Pair<Boolean, Boolean> {
+        if (metrics == null) {
+            return false to isYoloPrintSurface
+        }
+        val hasRes = metrics.minRelDim >= 0.06f && metrics.minBoxDimPx >= 8
+        val isPetDepthFlat = hasRes && metrics.innerMedian >= 0.18f && (
+            (metrics.depthJump <= 0.010f && metrics.innerStdDev <= 0.014f) ||
+                (metrics.planeResidualRms <= 0.010f && metrics.planeR2 >= 0.85f && metrics.protrusionAboveWallPlane <= 0.012f)
+            )
+        val hasStrong3DReliefOverride = hasRes && !isPetDepthFlat &&
+            metrics.protrusionAboveWallPlane >= 0.045f &&
+            metrics.innerStdDev >= 0.020f
+        val isConfirmedPrintSurface = if (isYoloPrintSurface && hasStrong3DReliefOverride) {
+            false
+        } else {
+            isYoloPrintSurface || isPetDepthFlat
+        }
+        return isPetDepthFlat to isConfirmedPrintSurface
+    }
+
     private fun quantileInRect(
         map: FloatArray,
         mw: Int,
@@ -857,6 +888,120 @@ internal object DepthSubjectScorer {
         vals.sort(0, count)
         val idx = ((count - 1) * quantile).toInt().coerceIn(0, count - 1)
         return vals[idx]
+    }
+
+    /**
+     * Optical focal-plane curve fit (`Sharpness` as a function of `Depth`) — brand-agnostic,
+     * works identically on Apple/Xiaomi/Pixel/Samsung/DSLR/WhatsApp photos even with stripped EXIF.
+     */
+    data class FocalPlaneCurve(
+        val peakFocalDepth: Float,
+        val peakSharpness: Float,
+        val minBinSharpness: Float,
+        val dofSharpnessRatio: Float,
+        val hasOpticalDof: Boolean
+    )
+
+    fun analyzeFocalPlaneCurve(
+        depthValues: FloatArray,
+        depthWidth: Int,
+        depthHeight: Int,
+        gridSharpness: FloatArray,
+        gridCols: Int = 6,
+        gridRows: Int = 6
+    ): FocalPlaneCurve {
+        val totalCells = gridCols * gridRows
+        if (depthWidth <= 0 || depthHeight <= 0 || depthValues.size < depthWidth * depthHeight ||
+            gridCols <= 0 || gridRows <= 0 || gridSharpness.size < totalCells
+        ) {
+            return FocalPlaneCurve(0.5f, 0f, 0f, 1f, false)
+        }
+        val cellDepths = FloatArray(totalCells)
+        val cellSharp = FloatArray(totalCells)
+        var validCells = 0
+        for (ry in 0 until gridRows) {
+            val top = ry.toFloat() / gridRows
+            val bot = (ry + 1).toFloat() / gridRows
+            for (rx in 0 until gridCols) {
+                val sharp = gridSharpness[ry * gridCols + rx]
+                if (!sharp.isFinite() || sharp <= 0f) continue
+                val left = rx.toFloat() / gridCols
+                val right = (rx + 1).toFloat() / gridCols
+                val medDepth = quantileInRect(depthValues, depthWidth, depthHeight, left, top, right, bot, 0.50f)
+                if (!medDepth.isFinite() || medDepth !in 0f..1f) continue
+                cellDepths[validCells] = medDepth
+                cellSharp[validCells] = sharp
+                validCells++
+            }
+        }
+        if (validCells < 6) {
+            return FocalPlaneCurve(0.5f, 0f, 0f, 1f, false)
+        }
+        val binLo = floatArrayOf(0.00f, 0.20f, 0.40f, 0.60f, 0.72f)
+        val binHi = floatArrayOf(0.28f, 0.48f, 0.68f, 0.88f, 1.00f)
+        val binCenters = floatArrayOf(0.14f, 0.34f, 0.54f, 0.74f, 0.86f)
+        var peakSharp = 0f
+        var peakDepth = 0.5f
+        var minBinSharp = Float.POSITIVE_INFINITY
+        var populatedBins = 0
+        for (b in binLo.indices) {
+            var sumW = 0.0
+            var sumWS = 0.0
+            var cnt = 0
+            for (i in 0 until validCells) {
+                val d = cellDepths[i]
+                if (d in binLo[b]..binHi[b]) {
+                    val mid = binCenters[b]
+                    val half = ((binHi[b] - binLo[b]) * 0.5f).coerceAtLeast(0.01f)
+                    val w = (1f - kotlin.math.abs(d - mid) / (half * 1.25f)).coerceAtLeast(0.2f).toDouble()
+                    sumW += w
+                    sumWS += w * cellSharp[i].toDouble()
+                    cnt++
+                }
+            }
+            if (cnt >= 2 && sumW > 0.0) {
+                val meanS = (sumWS / sumW).toFloat()
+                populatedBins++
+                if (meanS > peakSharp) {
+                    peakSharp = meanS
+                    peakDepth = binCenters[b]
+                }
+                if (meanS < minBinSharp) {
+                    minBinSharp = meanS
+                }
+            }
+        }
+        if (populatedBins < 2 || !minBinSharp.isFinite()) {
+            return FocalPlaneCurve(0.5f, peakSharp, 0f, 1f, false)
+        }
+        val ratio = peakSharp / minBinSharp.coerceAtLeast(1f)
+        return FocalPlaneCurve(
+            peakFocalDepth = peakDepth,
+            peakSharpness = peakSharp,
+            minBinSharpness = minBinSharp,
+            dofSharpnessRatio = ratio,
+            hasOpticalDof = ratio >= 1.65f && peakSharp >= 12f
+        )
+    }
+
+    /**
+     * Bounded role log-odds shift based on where a face sits relative to the optical focal plane.
+     * - Behind focal plane & softer than focal peak: up to `-0.22f`
+     * - Sitting cleanly on the focal plane & sharp: `+0.12f`
+     */
+    fun scoreFaceFocalPlaneShift(
+        curve: FocalPlaneCurve,
+        faceDepth: Float,
+        faceSharpness: Float
+    ): Float {
+        if (!curve.hasOpticalDof || faceDepth !in 0f..1f || faceSharpness <= 0f) return 0f
+        val dist = kotlin.math.abs(faceDepth - curve.peakFocalDepth)
+        return when {
+            faceDepth < curve.peakFocalDepth - 0.16f && dist >= 0.24f && faceSharpness < curve.peakSharpness * 0.48f ->
+                -0.22f * ((dist - 0.20f) / 0.30f).coerceIn(0f, 1f)
+            dist <= 0.14f && faceSharpness >= curve.peakSharpness * 0.65f -> 0.12f
+            else -> 0f
+        }
     }
 }
 

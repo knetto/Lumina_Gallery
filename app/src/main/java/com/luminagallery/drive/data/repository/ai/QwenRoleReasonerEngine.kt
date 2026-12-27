@@ -427,10 +427,22 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         ) ?: return null
         val firstResult = EvaluatedPhotoProbs(firstPass.probs, firstPass.realLogprobKeys)
 
+        val firstUsedDense = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
+        fun calibrateFirstPassSingleView(): EvaluatedPhotoProbs {
+            if (focused) return firstResult
+            val cal = HashMap<Int, Float>(firstPass.probs.size)
+            for ((som, p1) in firstPass.probs) {
+                cal[som] = if (som in firstPass.realLogprobKeys) {
+                    QwenRoleReasonerCore.calibrateSingleViewPlatt(p1, firstUsedDense)
+                } else p1
+            }
+            return EvaluatedPhotoProbs(cal, firstPass.realLogprobKeys)
+        }
+
         // Selective 2-view horizontal-flip ensembling ONLY on uncertain / SRS-conflicting cases
-        // (and only on Vulkan GPU so CPU fallback stays fast and single-pass).
+        // (and only on Vulkan GPU so CPU fallback stays fast and single-pass, with Platt calibration!).
         if (!allowTwoViewFlip || !activeUsingVulkan || stopRequested || sourceBitmap.isRecycled || sourceBitmap.width < 64) {
-            return firstResult
+            return calibrateFirstPassSingleView()
         }
         val needsFlip = payload.faces.any { f ->
             if (f.somNumber !in firstPass.realLogprobKeys) return@any false
@@ -438,13 +450,12 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             val srsP = galleryPriors[f.faceIndex]?.setTransformerProb ?: f.setTransformerProb
             QwenRoleReasonerCore.needsSecondViewEnsemble(p1, srsP)
         }
-        if (!needsFlip) return firstResult
+        if (!needsFlip) return calibrateFirstPassSingleView()
 
-        val firstUsedDense = QwenRoleReasonerCore.shouldUseDenseCrowdPrompt(payload)
         val flippedBitmap = runCatching {
             val m = android.graphics.Matrix().apply { postScale(-1f, 1f, sourceBitmap.width * 0.5f, sourceBitmap.height * 0.5f) }
             Bitmap.createBitmap(sourceBitmap, 0, 0, sourceBitmap.width, sourceBitmap.height, m, true)
-        }.getOrNull() ?: return firstResult
+        }.getOrNull() ?: return calibrateFirstPassSingleView()
         return try {
             val flippedFaces = QwenRoleReasonerCore.mirrorFacesHorizontally(payload.faces)
             val flippedZoomed = QwenRoleReasonerCore.selectZoomedCropFaces(flippedFaces, posterCue = payload.posterCue)
@@ -453,7 +464,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 faces = flippedFaces,
                 posterCue = payload.posterCue,
                 zoomedFaces = flippedZoomed
-            ) ?: return firstResult
+            ) ?: return calibrateFirstPassSingleView()
             // Dual-polarity flip ensemble: run the OPPOSITE-polarity prompt on the mirrored view
             // (v1 Subject-biased + v4b Bystander-biased) and combine via DEV-fitted Platt logits!
             val secondPass = executeSingleSomCallDetailed(
@@ -463,7 +474,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                 focused = focused,
                 galleryPriors = galleryPriors,
                 forceDenseCrowdOverride = if (focused) null else !firstUsedDense
-            ) ?: return firstResult
+            ) ?: return calibrateFirstPassSingleView()
             val combined = HashMap<Int, Float>(firstPass.probs.size)
             val combinedRealKeys = HashSet<Int>(firstPass.realLogprobKeys.size)
             for ((som, p1) in firstPass.probs) {
@@ -481,10 +492,10 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                     }
                     combinedRealKeys.add(som)
                 } else if (p1Real) {
-                    combined[som] = p1
+                    combined[som] = if (focused) p1 else QwenRoleReasonerCore.calibrateSingleViewPlatt(p1, firstUsedDense)
                     combinedRealKeys.add(som)
                 } else if (p2Real && p2 != null) {
-                    combined[som] = p2
+                    combined[som] = if (focused) p2 else QwenRoleReasonerCore.calibrateSingleViewPlatt(p2, !firstUsedDense)
                     combinedRealKeys.add(som)
                 } else {
                     combined[som] = p1

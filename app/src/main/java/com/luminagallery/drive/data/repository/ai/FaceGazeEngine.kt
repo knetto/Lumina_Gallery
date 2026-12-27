@@ -182,8 +182,15 @@ internal object FaceGazeScorer {
             val cx = box.centerX
             val cy = box.centerY
             for (peer in allFaces) {
-                if (peer.index == faceIdx || !peer.cameraGazeYawDeg.isFinite()) continue
-                val pDx = -kotlin.math.sin(Math.toRadians(peer.cameraGazeYawDeg.toDouble())).toFloat()
+                if (peer.index == faceIdx) continue
+                // Fall back to sign-corrected head pose `-peer.signedEulerY` when MobileOne-S0 gaze
+                // was skipped for anchor faces (`NaN`), so shared attention converges across 100% of peers!
+                val effectivePeerYaw = when {
+                    peer.cameraGazeYawDeg.isFinite() -> peer.cameraGazeYawDeg
+                    peer.signedEulerY.isFinite() && abs(peer.signedEulerY) in 10f..75f -> -peer.signedEulerY
+                    else -> continue
+                }
+                val pDx = -kotlin.math.sin(Math.toRadians(effectivePeerYaw.toDouble())).toFloat()
                 val pDy = if (peer.cameraGazePitchDeg.isFinite()) {
                     -kotlin.math.sin(Math.toRadians(peer.cameraGazePitchDeg.toDouble())).toFloat()
                 } else 0f
@@ -223,6 +230,93 @@ internal object FaceGazeScorer {
             cameraPeers >= 2
 
         return bestShared.coerceIn(0f, 1f) to soloDownward
+    }
+
+    data class DirectedAttentionNode(
+        val attentionInDegree: Float = 0f,
+        val attentiveLookerScore: Float = 0f,
+        val lookingAtForegroundTarget: Boolean = false
+    )
+
+    /**
+     * Directed 2.5D Attention Graph over 100% of faces (MobileOne-S0 `(yaw, pitch)` falling back
+     * smoothly to sign-corrected `(-signedEulerY, eulerX)`):
+     * - Credits `attentionInDegree(j)` on focal targets (baby, birthday person, bride, speaker)
+     *   even when turned sideways!
+     * - Credits `attentiveLookerScore(i)` & `lookingAtForegroundTarget(i)` on parents/friends
+     *   looking down at a held child, pet, or cake so they are never misclassified as disengaged!
+     */
+    fun computeDirectedAttentionGraph(
+        allFaces: List<FaceClusteringEngine.FaceSalienceInput>,
+        foregroundObjectBoxes: List<PersonMemoryEngine.FaceBox> = emptyList()
+    ): Map<Int, DirectedAttentionNode> {
+        if (allFaces.isEmpty()) return emptyMap()
+        val inDeg = HashMap<Int, Float>(allFaces.size)
+        val outScore = HashMap<Int, Float>(allFaces.size)
+        val hittingTarget = HashSet<Int>(allFaces.size)
+        for (src in allFaces) {
+            val yaw = when {
+                src.cameraGazeYawDeg.isFinite() -> src.cameraGazeYawDeg
+                src.signedEulerY.isFinite() && abs(src.signedEulerY) in 8f..75f -> -src.signedEulerY
+                else -> Float.NaN
+            }
+            val pitch = when {
+                src.cameraGazePitchDeg.isFinite() -> src.cameraGazePitchDeg
+                src.eulerX.isFinite() && abs(src.eulerX) in 8f..60f -> src.eulerX
+                else -> 0f
+            }
+            if (!yaw.isFinite() && abs(pitch) < 10f) continue
+            val useYaw = if (yaw.isFinite()) yaw else 0f
+            val dirX = -kotlin.math.sin(Math.toRadians(useYaw.toDouble())).toFloat()
+            val dirY = -kotlin.math.sin(Math.toRadians(pitch.toDouble())).toFloat()
+            val rayLen = hypot(dirX.toDouble(), dirY.toDouble()).toFloat()
+            if (rayLen < 0.14f) continue
+            val ux = dirX / rayLen
+            val uy = dirY / rayLen
+            val lookerWeight = if (src.inForegroundDepthPlane || src.aiSubjectSaliency >= 0.50f) 1.0f else 0.55f
+            var bestOut = 0f
+            for (dst in allFaces) {
+                if (dst.index == src.index) continue
+                if (src.aiDepthScore in 0f..1f && dst.aiDepthScore in 0f..1f &&
+                    abs(src.aiDepthScore - dst.aiDepthScore) > 0.24f
+                ) continue
+                val wx = dst.box.centerX - src.box.centerX
+                val wy = dst.box.centerY - src.box.centerY
+                val dist = hypot(wx.toDouble(), wy.toDouble()).toFloat()
+                if (dist !in 0.04f..0.85f) continue
+                val align = (wx * ux + wy * uy) / dist
+                if (align >= 0.78f) {
+                    val weight = ((align - 0.72f) / 0.28f).coerceIn(0f, 1f) *
+                        (1f - dist * 0.45f).coerceIn(0.4f, 1f)
+                    inDeg[dst.index] = (inDeg[dst.index] ?: 0f) + weight * lookerWeight
+                    val dstFgWeight = if (dst.inForegroundDepthPlane || dst.aiSubjectSaliency >= 0.50f) 1.0f else 0.45f
+                    val o = weight * dstFgWeight
+                    if (o > bestOut) bestOut = o
+                    if (dstFgWeight >= 0.9f && align >= 0.82f) hittingTarget.add(src.index)
+                }
+            }
+            for (obj in foregroundObjectBoxes) {
+                if (!obj.isValidBox) continue
+                val wx = obj.centerX - src.box.centerX
+                val wy = obj.centerY - src.box.centerY
+                val dist = hypot(wx.toDouble(), wy.toDouble()).toFloat()
+                if (dist !in 0.04f..0.85f) continue
+                val align = (wx * ux + wy * uy) / dist
+                if (align >= 0.80f) {
+                    val o = ((align - 0.72f) / 0.28f).coerceIn(0f, 1f) * 0.90f
+                    if (o > bestOut) bestOut = o
+                    hittingTarget.add(src.index)
+                }
+            }
+            if (bestOut > 0f) outScore[src.index] = bestOut.coerceIn(0f, 1f)
+        }
+        return allFaces.associate { f ->
+            f.index to DirectedAttentionNode(
+                attentionInDegree = (inDeg[f.index] ?: 0f).coerceIn(0f, 3f),
+                attentiveLookerScore = (outScore[f.index] ?: 0f).coerceIn(0f, 1f),
+                lookingAtForegroundTarget = f.index in hittingTarget
+            )
+        }
     }
 
     /**
