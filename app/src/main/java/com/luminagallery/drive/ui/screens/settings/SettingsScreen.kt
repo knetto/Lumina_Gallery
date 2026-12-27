@@ -620,12 +620,12 @@ fun SettingsScreen(
                         "Accuracy pack download paused · tap to retry"
                     qwenPack is AiModelPackState.NeedsDownload ->
                         "Waiting for Wi-Fi to finish accuracy setup"
-                    qwenCount > 0 && uiState.smartProgress.isPausedByUser ->
-                        "$qwenCount queued · scanning paused"
+                    qwenCount > 0 && !uiState.lastQwenOutcomeMessage.isNullOrBlank() ->
+                        "$qwenCount waiting · ${uiState.lastQwenOutcomeMessage} · tap to retry"
                     qwenCount > 0 ->
-                        "$qwenCount queued · refines automatically while charging · tap to run now"
+                        "$qwenCount waiting · refines automatically during scans · tap to run now"
                     else ->
-                        "Active automatically · refines ambiguous scenes while charging"
+                        "Active automatically · refines ambiguous scenes continuously during scans"
                 }
                 val canRunQwenNow = uiState.isQwenDeviceEligible &&
                     qwenCount > 0 &&

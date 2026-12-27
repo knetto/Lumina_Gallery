@@ -57,7 +57,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
+            .readTimeout(150, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)
             .build()
@@ -144,10 +144,22 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val realLogprobKeys: Set<Int>
     )
 
-    private fun vulkanBlockFlagFile(): File = File(
+    private fun legacyVulkanBlockFlagFile(): File = File(
         AiModelStorage.modelsDir(context),
         "qwen_vulkan_disabled_${Build.FINGERPRINT.hashCode().toUInt().toString(16)}.flag"
     )
+
+    private fun vulkanBlockFlagFile(): File = File(
+        AiModelStorage.modelsDir(context),
+        "qwen_vulkan_disabled_v2_${Build.FINGERPRINT.hashCode().toUInt().toString(16)}.flag"
+    )
+
+    private fun cleanupLegacyVulkanFlagIfPresent() {
+        runCatching {
+            val legacy = legacyVulkanBlockFlagFile()
+            if (legacy.isFile) legacy.delete()
+        }
+    }
 
     private fun markVulkanDisabledForBuild(reason: String) {
         vulkanGpuFailedForSession = true
@@ -155,6 +167,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
     }
 
     fun isVulkanGpuAvailable(): Boolean {
+        cleanupLegacyVulkanFlagIfPresent()
         if (vulkanGpuFailedForSession || vulkanBlockFlagFile().isFile) return false
         val nativeDir = context.applicationInfo.nativeLibraryDir
         if (!File(nativeDir, VULKAN_BACKEND_LIB_NAME).isFile) return false
@@ -183,7 +196,9 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val nativeDir = context.applicationInfo.nativeLibraryDir
         val serverBin = File(nativeDir, SERVER_LIB_NAME)
         if (!serverBin.isFile || !serverBin.canExecute()) return false
-        val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 6)
+        val cores = Runtime.getRuntime().availableProcessors()
+        val vulkanThreads = (cores / 2).coerceIn(2, 6)
+        val cpuThreads = (cores - 2).coerceIn(4, 6)
 
         val am = context.getSystemService(ActivityManager::class.java)
         val memInfo = am?.let { m -> ActivityManager.MemoryInfo().also { m.getMemoryInfo(it) } }
@@ -199,7 +214,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         }
 
         if (launchServerProcess(
-                serverBin, modelFile, mmprojFile, nativeDir, threads,
+                serverBin, modelFile, mmprojFile, nativeDir,
+                threads = if (tryVulkan) vulkanThreads else cpuThreads,
                 useVulkanGpu = tryVulkan, parallelSlots = requestedSlots
             )
         ) {
@@ -209,7 +225,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             Log.w(TAG, "Vulkan 2-slot boot failed — retrying with 1 slot (-np 1)")
             parallel2SlotFailedForSession = true
             if (launchServerProcess(
-                    serverBin, modelFile, mmprojFile, nativeDir, threads,
+                    serverBin, modelFile, mmprojFile, nativeDir, vulkanThreads,
                     useVulkanGpu = true, parallelSlots = 1
                 )
             ) {
@@ -220,7 +236,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             Log.w(TAG, "Vulkan GPU boot failed — falling back to CPU (--device none -ngl 0)")
             vulkanGpuFailedForSession = true
             return launchServerProcess(
-                serverBin, modelFile, mmprojFile, nativeDir, threads,
+                serverBin, modelFile, mmprojFile, nativeDir, cpuThreads,
                 useVulkanGpu = false, parallelSlots = 1
             )
         }
@@ -317,7 +333,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             put("max_tokens", 12)
             put("cache_prompt", false)
             put("logprobs", true)
-            put("top_logprobs", 6)
+            put("top_logprobs", 16)
             put("grammar", QwenRoleReasonerCore.buildRoleGrammar(1))
             put(
                 "messages",
@@ -331,7 +347,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                     add(
                         buildJsonObject {
                             put("role", "user")
-                            put("content", "Classify face #1 (a distant blurry tourist walking past a monument). Respond JSON only: {\"roles\":{\"1\":\"B\"}}")
+                            put("content", "Classify face #1 (a person standing slightly behind a small group, partially turned, unclear whether they are with the group or passing by). Output ONLY compact JSON with key \"1\" set to \"S\" or \"B\".")
                         }
                     )
                 }
@@ -341,8 +357,11 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
             .url("http://127.0.0.1:$port/v1/chat/completions")
             .post(requestJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
+        val selfTestClient = loopbackClient.newBuilder()
+            .callTimeout(30, TimeUnit.SECONDS)
+            .build()
         return runCatching {
-            loopbackClient.newCall(req).execute().use { resp ->
+            selfTestClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use false
                 val rawBody = resp.body?.string().orEmpty()
                 if (rawBody.isBlank()) return@use false
@@ -409,7 +428,8 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val firstResult = EvaluatedPhotoProbs(firstPass.probs, firstPass.realLogprobKeys)
 
         // Selective 2-view horizontal-flip ensembling ONLY on uncertain / SRS-conflicting cases
-        if (!allowTwoViewFlip || stopRequested || sourceBitmap.isRecycled || sourceBitmap.width < 64) {
+        // (and only on Vulkan GPU so CPU fallback stays fast and single-pass).
+        if (!allowTwoViewFlip || !activeUsingVulkan || stopRequested || sourceBitmap.isRecycled || sourceBitmap.width < 64) {
             return firstResult
         }
         val needsFlip = payload.faces.any { f ->
@@ -577,9 +597,20 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                     expectedCount = totalFaces
                 )
                 if (activeUsingVulkan && !parsed.hasAnyRealLogprobs && parsed.probs.isNotEmpty()) {
-                    Log.w(TAG, "Vulkan session returned fallback-only probabilities without real logprobs on ${payload.itemId} — disabling Vulkan for this build")
+                    Log.w(TAG, "Vulkan session returned fallback-only probabilities without real logprobs on ${payload.itemId} — disabling Vulkan for this build and retrying on CPU")
                     markVulkanDisabledForBuild("missing real logprobs during inference")
                     stopSession()
+                    if (!stopRequested && startSession(allowParallelBatching = false) && activePort > 0) {
+                        val cpuJpeg = if (payload.hasZoomedCropStrip) jpegBytes else jpegBytes
+                        return executeSingleSomCallDetailed(
+                            activePortNow = activePort,
+                            jpegBytes = cpuJpeg,
+                            payload = payload,
+                            focused = focused,
+                            galleryPriors = galleryPriors,
+                            forceDenseCrowdOverride = forceDenseCrowdOverride
+                        )
+                    }
                 }
                 parsed
             }
@@ -654,7 +685,11 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val srcW = source.width
         val srcH = source.height
         if (srcW < 32 || srcH < 32 || faces.isEmpty()) return null
-        val maxEdge = QwenRoleReasonerCore.adaptiveResolutionForFaces(faces, posterCue = posterCue)
+        val maxEdge = QwenRoleReasonerCore.adaptiveResolutionForFaces(
+            faces,
+            posterCue = posterCue,
+            isCpuFallback = !activeUsingVulkan && !isVulkanGpuAvailable()
+        )
         val scale = minOf(1.0f, maxEdge.toFloat() / maxOf(srcW, srcH).toFloat())
         val nw = (srcW * scale).roundToInt().coerceAtLeast(16)
         val nh = (srcH * scale).roundToInt().coerceAtLeast(16)

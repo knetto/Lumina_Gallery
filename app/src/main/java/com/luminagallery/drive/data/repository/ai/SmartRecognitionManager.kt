@@ -369,6 +369,8 @@ class SmartRecognitionManager(
     val isQwenReviewRunningFlow: StateFlow<Boolean> = _isQwenReviewRunning.asStateFlow()
     private val _qwenReviewStatus = MutableStateFlow<String?>(null)
     val qwenReviewStatusFlow: StateFlow<String?> = _qwenReviewStatus.asStateFlow()
+    private val _lastQwenOutcomeMessage = MutableStateFlow<String?>(null)
+    val lastQwenOutcomeMessageFlow: StateFlow<String?> = _lastQwenOutcomeMessage.asStateFlow()
 
     enum class QwenPassOutcome {
         COMPLETED_ALL,
@@ -452,6 +454,10 @@ class SmartRecognitionManager(
         preferencesManager.getCurrentPreferences().qwenSceneReasoningEnabled &&
             qwenRoleReasonerEngine.isReady &&
             (smartDao.countPendingVlmReviews() > 0 || hasUnreviewedLibraryPhotos())
+    }
+
+    suspend fun countPendingQwenReviewsSync(): Int = withContext(Dispatchers.IO) {
+        runCatching { smartDao.countPendingVlmReviews() }.getOrDefault(0)
     }
 
     suspend fun resetDelayedQwenRetriesNow() = withContext(Dispatchers.IO) {
@@ -1964,8 +1970,6 @@ class SmartRecognitionManager(
         shouldStop: () -> Boolean = { false },
         onProgressUpdate: (suspend (reviewed: Int, total: Int, statusText: String) -> Unit)? = null
     ): QwenPassStats = withContext(Dispatchers.IO) {
-        val sliceStartMs = android.os.SystemClock.elapsedRealtime()
-        val sliceDeadlineMs = if (maxWallClockMs > 0L) sliceStartMs + maxWallClockMs else Long.MAX_VALUE
         val reviewPrefs = preferencesManager.getCurrentPreferences()
         if (!reviewPrefs.qwenSceneReasoningEnabled || !qwenRoleReasonerEngine.isReady) {
             return@withContext QwenPassStats(
@@ -1974,20 +1978,28 @@ class SmartRecognitionManager(
             )
         }
         if (countReadyQwenReviews() <= 0 && !(isDeviceCharging() && hasUnreviewedLibraryPhotos())) {
+            _lastQwenOutcomeMessage.value = null
             return@withContext qwenPassStats(QwenPassOutcome.COMPLETED_ALL)
         }
 
         val requireCharging = !ignoreChargingRequirement && reviewPrefs.qwenChargingOnly
-        // Memory is checked after the scan models are released, not while they still occupy it.
+        // Check thermal/battery/charging BEFORE acquiring lock or unloading Pass-1 models;
+        // RAM is checked inside runQwenRoleReviewCoreLocked AFTER Pass-1 models are released!
         when (evaluateCurrentVlmRunAllowance(requireCharging, minAvailMemBytes = 0L)) {
             QwenRoleReasonerCore.VlmRunAllowance.IneligibleDevice ->
                 return@withContext qwenPassStats(QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE)
-            QwenRoleReasonerCore.VlmRunAllowance.PauseLowMemory ->
+            QwenRoleReasonerCore.VlmRunAllowance.PauseLowMemory -> {
+                _lastQwenOutcomeMessage.value = "Paused (low free RAM) · resumes automatically"
                 return@withContext qwenPassStats(QwenPassOutcome.PAUSED_LOW_MEMORY)
-            QwenRoleReasonerCore.VlmRunAllowance.PauseBatteryOrCharging ->
+            }
+            QwenRoleReasonerCore.VlmRunAllowance.PauseBatteryOrCharging -> {
+                _lastQwenOutcomeMessage.value = "Waiting for charger or >35% battery"
                 return@withContext qwenPassStats(QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING)
-            QwenRoleReasonerCore.VlmRunAllowance.PauseThermal ->
+            }
+            QwenRoleReasonerCore.VlmRunAllowance.PauseThermal -> {
+                _lastQwenOutcomeMessage.value = "Paused to keep phone cool · resumes automatically"
                 return@withContext qwenPassStats(QwenPassOutcome.PAUSED_THERMAL)
+            }
             QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed,
             is QwenRoleReasonerCore.VlmRunAllowance.AllowPaced -> Unit
         }
@@ -2009,6 +2021,44 @@ class SmartRecognitionManager(
         if (!locked) {
             return@withContext qwenPassStats(QwenPassOutcome.ALREADY_BUSY)
         }
+        try {
+            runQwenRoleReviewCoreLocked(
+                maxPhotosPerRun = maxPhotosPerRun,
+                maxWallClockMs = maxWallClockMs,
+                ignoreChargingRequirement = ignoreChargingRequirement,
+                bypassScanPause = bypassScanPause,
+                allowChargingLibrarySeed = true,
+                shouldStop = shouldStop,
+                onProgressUpdate = onProgressUpdate
+            )
+        } finally {
+            scanMutex.unlock()
+        }
+    }
+
+    /**
+     * Lock-free core of the `Qwen3.5-2B` Set-of-Mark review pass (caller MUST already hold [scanMutex]).
+     * Shared by [runDeferredQwenRoleReviewPass] and rolling micro-batch auto-drain in [syncSmartIndex].
+     */
+    private suspend fun runQwenRoleReviewCoreLocked(
+        maxPhotosPerRun: Int = 45,
+        maxWallClockMs: Long = 6L * 60L * 1000L,
+        ignoreChargingRequirement: Boolean = false,
+        bypassScanPause: Boolean = false,
+        allowChargingLibrarySeed: Boolean = true,
+        shouldStop: () -> Boolean = { false },
+        onProgressUpdate: (suspend (reviewed: Int, total: Int, statusText: String) -> Unit)? = null
+    ): QwenPassStats = withContext(Dispatchers.IO) {
+        val sliceStartMs = android.os.SystemClock.elapsedRealtime()
+        val sliceDeadlineMs = if (maxWallClockMs > 0L) sliceStartMs + maxWallClockMs else Long.MAX_VALUE
+        val reviewPrefs = preferencesManager.getCurrentPreferences()
+        if (!reviewPrefs.qwenSceneReasoningEnabled || !qwenRoleReasonerEngine.isReady) {
+            return@withContext QwenPassStats(
+                outcome = QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE,
+                remainingPending = runCatching { smartDao.countPendingVlmReviews() }.getOrDefault(0)
+            )
+        }
+        val requireCharging = !ignoreChargingRequirement && reviewPrefs.qwenChargingOnly
 
         var reviewedPhotos = 0
         var burstPropagatedPhotos = 0
@@ -2025,6 +2075,7 @@ class SmartRecognitionManager(
         }
         beginAiUsage()
         _isQwenReviewRunning.value = true
+        _lastQwenOutcomeMessage.value = null
         _qwenReviewStatus.value = "Preparing Qwen3.5-2B review…"
         try {
             var hasWifi = networkMonitor.refreshNow().isUnmeteredWifi
@@ -2056,7 +2107,7 @@ class SmartRecognitionManager(
 
             var seededZeroThisPass = false
             suspend fun seedChargingLibraryIfEmpty(remainingLimit: Int) {
-                if (!isDeviceCharging() || countReadyQwenReviews() > 0) return
+                if (!allowChargingLibrarySeed || !isDeviceCharging() || countReadyQwenReviews() > 0) return
                 val chunkSize = remainingLimit.coerceAtLeast(1)
                 var attempts = 0
                 while (attempts < 4 && countReadyQwenReviews() == 0 && !isScanStopRequested(shouldStop, bypassScanPause)) {
@@ -2212,13 +2263,26 @@ class SmartRecognitionManager(
                     reviewEstimate.update(0, totalBatch, android.os.SystemClock.elapsedRealtime())
                     var roundDone = 0
 
+                    // Release Pass-1 models FIRST, then check the 1.8 GB boot RAM floor so loaded
+                    // SigLIP/AdaFace/YOLO weights don't falsely trigger PAUSED_LOW_MEMORY!
+                    if (!releasedPass1) {
+                        releaseAllPass1ModelsForVlmPass()
+                        releasedPass1 = true
+                    }
+
                     // Check allowance BEFORE booting llama-server or allocating decode bitmaps
                     val bootMemFloor = if (sessionStarted) {
                         QwenRoleReasonerCore.MIN_AVAILABLE_RAM_IN_SESSION_BYTES
                     } else {
                         QwenRoleReasonerCore.MIN_AVAILABLE_RAM_BYTES
                     }
-                    when (evaluateCurrentVlmRunAllowance(requireCharging, bootMemFloor)) {
+                    var bootAllowance = evaluateCurrentVlmRunAllowance(requireCharging, bootMemFloor)
+                    if (bootAllowance == QwenRoleReasonerCore.VlmRunAllowance.PauseLowMemory && !sessionStarted) {
+                        System.gc()
+                        delay(80L)
+                        bootAllowance = evaluateCurrentVlmRunAllowance(requireCharging, bootMemFloor)
+                    }
+                    when (bootAllowance) {
                         QwenRoleReasonerCore.VlmRunAllowance.IneligibleDevice -> {
                             outcome = QwenPassOutcome.SKIPPED_DISABLED_OR_INELIGIBLE
                             break
@@ -2236,11 +2300,6 @@ class SmartRecognitionManager(
                             break
                         }
                         else -> Unit
-                    }
-
-                    if (!releasedPass1) {
-                        releaseAllPass1ModelsForVlmPass()
-                        releasedPass1 = true
                     }
 
                     // Preload compact personal-gallery priors once per round
@@ -2270,7 +2329,9 @@ class SmartRecognitionManager(
                                     }
                                     val decodeMaxEdge = QwenRoleReasonerCore.adaptiveResolutionForFaces(
                                         faces = request.faces,
-                                        posterCue = request.posterCue
+                                        posterCue = request.posterCue,
+                                        isCpuFallback = !qwenRoleReasonerEngine.isVulkanGpuAvailable() ||
+                                            (sessionStarted && !qwenRoleReasonerEngine.isActiveUsingVulkan)
                                     )
                                     val bmp = decodeScanBitmap(
                                         mediaItem,
@@ -2740,7 +2801,7 @@ class SmartRecognitionManager(
                 runCatching { demoteUncorroboratedSingleShotBystanders() }
             }
 
-            qwenPassStats(
+            val stats = qwenPassStats(
                 outcome = outcome,
                 reviewedPhotos = reviewedPhotos,
                 burstPropagatedPhotos = burstPropagatedPhotos,
@@ -2748,12 +2809,23 @@ class SmartRecognitionManager(
                 vetoedFaces = vetoedFaces,
                 seededZeroThisPass = seededZeroThisPass && reviewedPhotos == 0 && burstPropagatedPhotos == 0
             )
+            _lastQwenOutcomeMessage.value = when {
+                outcome == QwenPassOutcome.PAUSED_THERMAL -> "Paused to keep phone cool · resumes automatically"
+                outcome == QwenPassOutcome.PAUSED_LOW_MEMORY -> "Paused (low free RAM) · resumes automatically"
+                outcome == QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING -> "Waiting for charger or >35% battery"
+                outcome == QwenPassOutcome.SESSION_UNAVAILABLE -> "AI verifier temporarily unavailable · retrying automatically"
+                outcome == QwenPassOutcome.COMPLETED_ALL && reviewedPhotos == 0 && burstPropagatedPhotos == 0 && stats.retryCount > 0 ->
+                    "Some photos timed out · retrying automatically"
+                outcome == QwenPassOutcome.COMPLETED_ALL && (reviewedPhotos > 0 || burstPropagatedPhotos > 0 || stats.remainingPending == 0) ->
+                    null
+                else -> _lastQwenOutcomeMessage.value
+            }
+            stats
         } finally {
             cancelHandle?.dispose()
             _isQwenReviewRunning.value = false
             _qwenReviewStatus.value = null
             endAiUsage()
-            scanMutex.unlock()
         }
     }
 
@@ -6807,6 +6879,8 @@ class SmartRecognitionManager(
             val pendingFacesBatch = ArrayList<DetectedFaceEntity>(BATCH_WRITE_SIZE * 2)
             val pendingBgMemoriesBatch = ArrayList<BackgroundFaceMemoryEntity>(BATCH_WRITE_SIZE * 2)
             val pendingVlmReviewsBatch = ArrayList<PendingVlmRoleReviewEntity>(BATCH_WRITE_SIZE)
+            var hasDrainedRollingQwenInRun = false
+            var rollingQwenCooldownUntilMs = 0L
             val pendingUnmatchedBodies = ArrayDeque<PendingUnmatchedBodyShot>(64)
             run {
                 val eligibleIdsSet = allEligible.mapTo(HashSet(allEligible.size)) { it.id }
@@ -7900,6 +7974,79 @@ class SmartRecognitionManager(
                             if (pendingIndexBatch.size >= BATCH_WRITE_SIZE) {
                                 flushPending()
                                 maybeReleaseTransientModelsUnderMemoryPressure()
+                                if (preferencesManager.latestPreferences.qwenSceneReasoningEnabled &&
+                                    qwenRoleReasonerEngine.isReady &&
+                                    !isScanStopRequested(shouldStop) &&
+                                    !stoppedForThermal
+                                ) {
+                                    val nowRolling = System.currentTimeMillis()
+                                    val readyRolling = runCatching {
+                                        smartDao.countReadyVlmReviews(
+                                            retryBefore = nowRolling - QwenRoleReasonerCore.RETRY_DELAY_MS,
+                                            hasWifi = networkMonitor.networkState.value.isUnmeteredWifi
+                                        )
+                                    }.getOrDefault(0)
+                                    if (QwenRoleReasonerCore.shouldTriggerRollingMicroBatch(
+                                            readyCount = readyRolling,
+                                            newlyIndexedInRun = newlyIndexedCount,
+                                            hasDrainedInRun = hasDrainedRollingQwenInRun,
+                                            isFinalTail = false,
+                                            cooldownActive = nowRolling < rollingQwenCooldownUntilMs
+                                        )
+                                    ) {
+                                        resolvePendingUnmatchedBodies(
+                                            pendingUnmatchedBodies = pendingUnmatchedBodies,
+                                            inMemoryClusters = inMemoryClusters,
+                                            pendingFacesBatch = pendingFacesBatch,
+                                            dirtyClusterIds = dirtyClusterIds,
+                                            nowMs = nowRolling
+                                        )
+                                        flushPending()
+                                        savePendingUnmatchedBodiesToDisk(pendingUnmatchedBodies)
+                                        val qStats = runQwenRoleReviewCoreLocked(
+                                            maxPhotosPerRun = QwenRoleReasonerCore.ROLLING_MAX_PHOTOS_PER_DRAIN,
+                                            maxWallClockMs = QwenRoleReasonerCore.ROLLING_MAX_WALL_CLOCK_MS,
+                                            ignoreChargingRequirement = true,
+                                            bypassScanPause = false,
+                                            allowChargingLibrarySeed = false,
+                                            shouldStop = shouldStop,
+                                            onProgressUpdate = { _, _, qStatus ->
+                                                emitActiveProgressIfAllowed(
+                                                    SmartIndexProgress(
+                                                        isIndexing = true,
+                                                        scannedInRun = processedInQueue,
+                                                        totalInRun = totalRun,
+                                                        totalIndexedPhotos = (alreadyIndexed + newlyIndexedCount).coerceAtMost(totalEligible),
+                                                        totalEligiblePhotos = totalEligible,
+                                                        remainingPhotos = (awaitingScan - newlyIndexedCount).coerceAtLeast(0),
+                                                        isRunningInBackground = runningInBackgroundService,
+                                                        statusText = qStatus
+                                                    ),
+                                                    shouldStop,
+                                                    onProgressUpdate
+                                                )
+                                            }
+                                        )
+                                        hasDrainedRollingQwenInRun = true
+                                        if (qStats.outcome == QwenPassOutcome.PAUSED_THERMAL ||
+                                            qStats.outcome == QwenPassOutcome.PAUSED_BATTERY_OR_CHARGING ||
+                                            qStats.outcome == QwenPassOutcome.PAUSED_LOW_MEMORY ||
+                                            qStats.outcome == QwenPassOutcome.SESSION_UNAVAILABLE
+                                        ) {
+                                            rollingQwenCooldownUntilMs = System.currentTimeMillis() +
+                                                QwenRoleReasonerCore.ROLLING_FAILURE_COOLDOWN_MS
+                                        }
+                                        val preservedMoments = HashMap<String, List<FaceClusteringEngine.RecentPhotoMoment>>(inMemoryClusters.size)
+                                        for ((pid, st) in inMemoryClusters) {
+                                            if (st.recentMoments.isNotEmpty()) preservedMoments[pid] = st.recentMoments.toList()
+                                        }
+                                        observedMutationEpoch = clusterMutationEpoch.get()
+                                        inMemoryClusters.clear()
+                                        inMemoryClusters.putAll(loadInMemoryClustersWithContext(preservedMoments))
+                                        loadedClusterIds = HashSet(inMemoryClusters.keys)
+                                        savedMemoryLookup = loadSavedMemoryLookup()
+                                    }
+                                }
                             }
                             // Periodically consolidate split clusters & re-apply saved memories during large 30k runs
                             val regularPass = shouldRunPeriodicConsolidation(newlyIndexedCount)
@@ -8023,6 +8170,54 @@ class SmartRecognitionManager(
                 runCatching { consolidateSplitClusters() }
                 if (!pausedNow && preferencesManager.latestPreferences.developerAiDiagnostics) {
                     runCatching { exportDeveloperAiAuditSnapshot() }
+                }
+            }
+
+            // Final rolling micro-batch tail drain so even small 1-19 photo scans finish with zero backlog.
+            if (newlyIndexedCount > 0 && !pausedNow && !stoppedForThermal &&
+                preferencesManager.latestPreferences.qwenSceneReasoningEnabled &&
+                qwenRoleReasonerEngine.isReady &&
+                !isScanStopRequested(shouldStop)
+            ) {
+                val nowTail = System.currentTimeMillis()
+                val readyTail = runCatching {
+                    smartDao.countReadyVlmReviews(
+                        retryBefore = nowTail - QwenRoleReasonerCore.RETRY_DELAY_MS,
+                        hasWifi = networkMonitor.networkState.value.isUnmeteredWifi
+                    )
+                }.getOrDefault(0)
+                if (QwenRoleReasonerCore.shouldTriggerRollingMicroBatch(
+                        readyCount = readyTail,
+                        newlyIndexedInRun = newlyIndexedCount,
+                        hasDrainedInRun = hasDrainedRollingQwenInRun,
+                        isFinalTail = true,
+                        cooldownActive = nowTail < rollingQwenCooldownUntilMs
+                    )
+                ) {
+                    runQwenRoleReviewCoreLocked(
+                        maxPhotosPerRun = QwenRoleReasonerCore.ROLLING_MAX_PHOTOS_PER_DRAIN,
+                        maxWallClockMs = QwenRoleReasonerCore.ROLLING_MAX_WALL_CLOCK_MS,
+                        ignoreChargingRequirement = true,
+                        bypassScanPause = false,
+                        allowChargingLibrarySeed = false,
+                        shouldStop = shouldStop,
+                        onProgressUpdate = { _, _, qStatus ->
+                            emitActiveProgressIfAllowed(
+                                SmartIndexProgress(
+                                    isIndexing = true,
+                                    scannedInRun = processedInQueue,
+                                    totalInRun = totalRun,
+                                    totalIndexedPhotos = (alreadyIndexed + newlyIndexedCount).coerceAtMost(totalEligible),
+                                    totalEligiblePhotos = totalEligible,
+                                    remainingPhotos = (awaitingScan - newlyIndexedCount).coerceAtLeast(0),
+                                    isRunningInBackground = runningInBackgroundService,
+                                    statusText = qStatus
+                                ),
+                                shouldStop,
+                                onProgressUpdate
+                            )
+                        }
+                    )
                 }
             }
 
@@ -14026,7 +14221,7 @@ class SmartRecognitionManager(
                 kotlin.math.abs(cand.eulerY) > 38f &&
                 cand.corroborated &&
                 minOf(cand.width, cand.height) >= 72f &&
-                juryRealHumanProb >= 0.85f
+                juryRealHumanProb >= 0.78f
             val salientFloor = when {
                 isTurnedFramedSouvenir -> 17.5f
                 salientGroupBlurTier == SalientSoftGroupBlurRescueTier.FLAT_OR_PRINT_SALIENT_GROUP -> 19.5f
@@ -30385,64 +30580,93 @@ class SmartRecognitionManager(
                     qwenRoleReasonerEngine.isReady &&
                     evaluateCurrentVlmRunAllowance(
                         requireCharging = false,
-                        minAvailMemBytes = QwenRoleReasonerCore.MIN_AVAILABLE_RAM_BYTES
+                        minAvailMemBytes = 0L
                     ) == QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed &&
                     scanMutex.tryLock()
                 ) {
                     try {
                         releaseAllPass1ModelsForVlmPass()
-                        qwenRoleReasonerEngine.clearStopRequest()
-                        val row = rescanVlmReviews.first()
-                        val payload = vlmJson.decodeFromString(
-                            QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
-                            row.payloadJson
+                        var liveMemAllowance = evaluateCurrentVlmRunAllowance(
+                            requireCharging = false,
+                            minAvailMemBytes = QwenRoleReasonerCore.MIN_AVAILABLE_RAM_BYTES
                         )
-                        val personsById = smartDao.getAllPersons().associateBy { it.personId }
-                        val galleryPriors = buildGalleryPriorsForReview(
-                            itemId = item.id,
-                            faces = payload.faces,
-                            personsById = personsById,
-                            distinctDaysCache = HashMap(8)
-                        )
-                        val somProbs = qwenRoleReasonerEngine.evaluatePhoto(bitmap, payload, galleryPriors = galleryPriors)
-                        if (somProbs != null && somProbs.isNotEmpty()) {
-                            val probsByIdx = HashMap<Int, Float>(payload.faces.size)
-                            for (ev in payload.faces) {
-                                somProbs[ev.somNumber]?.takeIf { it in 0f..1f }?.let {
-                                    probsByIdx[ev.faceIndex] = it
+                        if (liveMemAllowance == QwenRoleReasonerCore.VlmRunAllowance.PauseLowMemory) {
+                            System.gc()
+                            kotlinx.coroutines.delay(80L)
+                            liveMemAllowance = evaluateCurrentVlmRunAllowance(
+                                requireCharging = false,
+                                minAvailMemBytes = QwenRoleReasonerCore.MIN_AVAILABLE_RAM_BYTES
+                            )
+                        }
+                        if (liveMemAllowance == QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed) {
+                            qwenRoleReasonerEngine.clearStopRequest()
+                            val row = rescanVlmReviews.first()
+                            val payload = vlmJson.decodeFromString(
+                                QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
+                                row.payloadJson
+                            )
+                            val personsById = smartDao.getAllPersons().associateBy { it.personId }
+                            val galleryPriors = buildGalleryPriorsForReview(
+                                itemId = item.id,
+                                faces = payload.faces,
+                                personsById = personsById,
+                                distinctDaysCache = HashMap(8)
+                            )
+                            val evaluatedSom = qwenRoleReasonerEngine.evaluatePhotoDetailed(
+                                sourceBitmap = bitmap,
+                                payload = payload,
+                                galleryPriors = galleryPriors
+                            )
+                            if (evaluatedSom != null && evaluatedSom.probs.isNotEmpty()) {
+                                val probsByIdx = HashMap<Int, Float>(payload.faces.size)
+                                val realLogprobFaceIndices = HashSet<Int>(payload.faces.size)
+                                for (ev in payload.faces) {
+                                    evaluatedSom.probs[ev.somNumber]?.takeIf { it in 0f..1f }?.let {
+                                        probsByIdx[ev.faceIndex] = it
+                                        if (ev.somNumber in evaluatedSom.realLogprobKeys) {
+                                            realLogprobFaceIndices.add(ev.faceIndex)
+                                        }
+                                    }
                                 }
-                            }
-                            if (probsByIdx.isNotEmpty()) {
-                                val focus = QwenRoleReasonerCore.focusedRequest(payload, probsByIdx)
-                                val confirmed = if (focus != null && !qwenRoleReasonerEngine.stopRequested &&
-                                    evaluateCurrentVlmRunAllowance(
-                                        requireCharging = false,
-                                        minAvailMemBytes = QwenRoleReasonerCore.MIN_AVAILABLE_RAM_IN_SESSION_BYTES
-                                    ) == QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed
-                                ) {
-                                    val reply = runCatching {
-                                        qwenRoleReasonerEngine.evaluatePhoto(bitmap, focus, focused = true, galleryPriors = galleryPriors)
-                                    }.getOrNull()
-                                    QwenRoleReasonerCore.focusedRescues(payload, focus, reply.orEmpty())
-                                } else emptySet()
-                                val applied = HashMap<Int, QwenRoleReasonerCore.VlmRoleDecision>()
-                                val qwenStats = refreshQwenCorrectionStats()
-                                val (rCnt, vCnt) = applyVlmRoleDecisionsForPhoto(
-                                    itemId = item.id,
-                                    payload = payload,
-                                    probsByFaceIndex = probsByIdx,
-                                    sourceBitmap = bitmap,
-                                    allowVetoes = qwenStats.vetoesTrusted,
-                                    outApplied = applied,
-                                    focusedRescues = confirmed,
-                                    mediaItem = item,
-                                    galleryPriors = galleryPriors,
-                                    correctionStats = qwenStats
-                                )
-                                if (QwenRoleReasonerCore.unanswered(payload, probsByIdx).isEmpty()) {
-                                    completeQwenReview(payload, probsByIdx, applied)
+                                if (probsByIdx.isNotEmpty()) {
+                                    val focus = QwenRoleReasonerCore.focusedRequest(payload, probsByIdx)
+                                    val confirmed = if (focus != null && !qwenRoleReasonerEngine.stopRequested &&
+                                        evaluateCurrentVlmRunAllowance(
+                                            requireCharging = false,
+                                            minAvailMemBytes = QwenRoleReasonerCore.MIN_AVAILABLE_RAM_IN_SESSION_BYTES
+                                        ) == QwenRoleReasonerCore.VlmRunAllowance.AllowFullSpeed
+                                    ) {
+                                        val reply = runCatching {
+                                            qwenRoleReasonerEngine.evaluatePhotoDetailed(
+                                                sourceBitmap = bitmap,
+                                                payload = focus,
+                                                focused = true,
+                                                galleryPriors = galleryPriors
+                                            )
+                                        }.getOrNull()
+                                        val realReply = reply?.probs?.filterKeys { it in reply.realLogprobKeys }.orEmpty()
+                                        QwenRoleReasonerCore.focusedRescues(payload, focus, realReply)
+                                    } else emptySet()
+                                    val applied = HashMap<Int, QwenRoleReasonerCore.VlmRoleDecision>()
+                                    val qwenStats = refreshQwenCorrectionStats()
+                                    val (rCnt, vCnt) = applyVlmRoleDecisionsForPhoto(
+                                        itemId = item.id,
+                                        payload = payload,
+                                        probsByFaceIndex = probsByIdx,
+                                        sourceBitmap = bitmap,
+                                        allowVetoes = qwenStats.vetoesTrusted,
+                                        outApplied = applied,
+                                        focusedRescues = confirmed,
+                                        mediaItem = item,
+                                        galleryPriors = galleryPriors,
+                                        correctionStats = qwenStats,
+                                        realLogprobFaceIndices = realLogprobFaceIndices
+                                    )
+                                    if (QwenRoleReasonerCore.unanswered(payload, probsByIdx).isEmpty()) {
+                                        completeQwenReview(payload, probsByIdx, applied)
+                                    }
+                                    if (rCnt > 0 || vCnt > 0) clusterMutationEpoch.incrementAndGet()
                                 }
-                                if (rCnt > 0 || vCnt > 0) clusterMutationEpoch.incrementAndGet()
                             }
                         }
                     } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -35080,11 +35304,11 @@ class SmartRecognitionManager(
                 dualDetectorCorroborated &&
                 scrfdConfidence >= 0.78f &&
                 aiSubjectSaliency >= 0.70f &&
-                juryRealHumanProb >= 0.82f &&
+                juryRealHumanProb >= 0.78f &&
                 juryTopNonHumanProb <= 0.08f &&
                 absEulerY <= 58f &&
                 ((yoloPersonScore >= 0.40f && matchedPersonHeight >= 0.18f) ||
-                    (minSidePx >= 72f && juryRealHumanProb >= 0.85f && juryTopNonHumanProb <= 0.06f && aiSubjectSaliency >= 0.70f))
+                    (minSidePx >= 72f && juryRealHumanProb >= 0.78f && juryTopNonHumanProb <= 0.08f && aiSubjectSaliency >= 0.70f))
             if (framedSouvenirGroupFace) {
                 return SalientSoftGroupBlurRescueTier.FLAT_OR_PRINT_SALIENT_GROUP
             }
@@ -35231,7 +35455,7 @@ class SmartRecognitionManager(
                     isUnclearBlurryOnly &&
                     absEulerY <= 58f &&
                     scrfdConfidence >= 0.78f &&
-                    juryRealHumanProb >= 0.85f &&
+                    juryRealHumanProb >= 0.78f &&
                     aiSubjectSaliency >= 0.70f &&
                     (rawFeatureNorm <= 0f || rawFeatureNorm >= 17.5f)
                 ) {

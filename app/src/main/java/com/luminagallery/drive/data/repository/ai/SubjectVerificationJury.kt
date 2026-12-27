@@ -389,9 +389,9 @@ internal object SubjectVerificationJury {
         val dualCorroboratedGroupClearFace = confirmedHumanGroupScene &&
             dualDetectorCorroborated &&
             scrfdConfidence >= 0.78f &&
-            realHumanProb >= 0.84f &&
+            realHumanProb >= 0.78f &&
             topNonHumanProb <= 0.08f &&
-            tightRealHumanScore >= 0.095f &&
+            tightRealHumanScore >= 0.088f &&
             clearFaceOccProb >= 0.65f &&
             dominantOccProb <= 0.22f &&
             clearFaceOccProb >= dominantOccProb * 3.0f

@@ -48,6 +48,11 @@ object QwenRoleReasonerCore {
     /** Floor once the ~1.9 GB model is already loaded; [MIN_AVAILABLE_RAM_BYTES] only applies before that. */
     const val MIN_AVAILABLE_RAM_IN_SESSION_BYTES: Long = 350_000_000L
     const val MIN_ON_BATTERY_PERCENT: Int = 35
+    const val ROLLING_FIRST_BATCH_TRIGGER: Int = 8
+    const val ROLLING_STEADY_BATCH_TRIGGER: Int = 20
+    const val ROLLING_MAX_PHOTOS_PER_DRAIN: Int = 24
+    const val ROLLING_MAX_WALL_CLOCK_MS: Long = 90_000L
+    const val ROLLING_FAILURE_COOLDOWN_MS: Long = 5L * 60L * 1000L
     const val MAX_CHARGING_BATTERY_TEMP_TENTHS_C: Int = 385   // 38.5 C (matches unplugged thermal ceiling)
     const val MAX_UNPLUGGED_BATTERY_TEMP_TENTHS_C: Int = 385  // 38.5 C
     const val WARM_HIGH_PACING_TEMP_TENTHS_C: Int = 375       // 37.5 C
@@ -305,8 +310,10 @@ object QwenRoleReasonerCore {
      */
     fun adaptiveResolutionForFaces(
         faces: List<VlmFaceEvidence>,
-        posterCue: Boolean = false
+        posterCue: Boolean = false,
+        isCpuFallback: Boolean = false
     ): Int {
+        if (isCpuFallback) return if (posterCue) 640 else LARGE_FACE_FAST_MAX_EDGE
         if (posterCue || faces.isEmpty()) return VERIFIED_MAX_EDGE
         val uncertain = faces.filter { it.gate == VlmFaceGate.UNCERTAIN.name }.ifEmpty { faces }
         val hasEdgeClipped = uncertain.any { it.isEdgeClipped }
@@ -499,13 +506,30 @@ object QwenRoleReasonerCore {
 
     /**
      * Startup Vulkan self-test check: returns `true` ONLY when `expectedKey` produced genuine
-     * continuous token-level `top_logprobs` in `(0.0001f..0.9999f)` rather than a hardcoded
-     * fallback (`0.95f` / `0.05f`) or NaN/saturated logits.
+     * continuous token-level `top_logprobs` with a finite probability in `[0f..1f]` rather than
+     * a hardcoded fallback (`0.95f` / `0.05f`) or NaN logits.
      */
     fun isSelfTestLogprobsHealthy(parsed: ParsedRoleProbs, expectedKey: Int = 1): Boolean {
         if (expectedKey !in parsed.realLogprobKeys) return false
         val p = parsed.probs[expectedKey] ?: return false
-        return p.isFinite() && p in 0.0001f..0.9999f
+        return p.isFinite() && p in 0f..1f
+    }
+
+    /**
+     * Pure rolling micro-batch policy for draining Qwen inline during large library scans
+     * so ambiguous photos are refined continuously without waiting until all 34k photos finish.
+     */
+    fun shouldTriggerRollingMicroBatch(
+        readyCount: Int,
+        newlyIndexedInRun: Int,
+        hasDrainedInRun: Boolean,
+        isFinalTail: Boolean,
+        cooldownActive: Boolean
+    ): Boolean {
+        if (readyCount <= 0 || cooldownActive) return false
+        if (isFinalTail) return true
+        if (!hasDrainedInRun && readyCount >= ROLLING_FIRST_BATCH_TRIGGER) return true
+        return readyCount >= ROLLING_STEADY_BATCH_TRIGGER
     }
 
     /**

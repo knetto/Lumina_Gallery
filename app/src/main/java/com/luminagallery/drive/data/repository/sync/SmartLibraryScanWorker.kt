@@ -181,16 +181,22 @@ class SmartLibraryScanWorker(
                 userInitiatedResume = false
             )
             lastOutcome = outcome
-            if (outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL &&
+            val hasDeferredQwenBacklog = outcome == SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH &&
+                !smartRecognitionManager.isDeviceThermallyWarmForBackground() &&
+                smartRecognitionManager.countPendingQwenReviewsSync() >=
+                QwenRoleReasonerCore.ROLLING_STEADY_BATCH_TRIGGER
+            if ((outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL || hasDeferredQwenBacklog) &&
                 !smartRecognitionManager.isScanPausedByUser &&
                 smartRecognitionManager.hasPendingQwenReviewsForCharging()
             ) {
-                SmartScanScheduler.scheduleQwenRoleReviewPass(
-                    context = applicationContext,
-                    requireCharging = smartRecognitionManager.qwenChargingOnly,
-                    keepExisting = true,
-                    initialDelayMinutes = 0L
-                )
+                if (outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL) {
+                    SmartScanScheduler.scheduleQwenRoleReviewPass(
+                        context = applicationContext,
+                        requireCharging = smartRecognitionManager.qwenChargingOnly,
+                        keepExisting = true,
+                        initialDelayMinutes = 0L
+                    )
+                }
             }
             handleCompletedSlice(
                 outcome = outcome,

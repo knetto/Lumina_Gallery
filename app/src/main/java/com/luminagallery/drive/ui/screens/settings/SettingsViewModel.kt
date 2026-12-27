@@ -85,6 +85,7 @@ data class SettingsUiState(
     val pendingVlmReviewCount: Int = 0,
     val isQwenReviewRunning: Boolean = false,
     val qwenReviewStatus: String? = null,
+    val lastQwenOutcomeMessage: String? = null,
     val lastCrashReport: String? = null,
     val isExportingAiAudit: Boolean = false,
     val aiAuditStatusText: String? = null,
@@ -207,9 +208,10 @@ class SettingsViewModel(
         smartRecognitionManager.pendingVlmReviewCountFlow,
         smartRecognitionManager.isQwenReviewRunningFlow,
         smartRecognitionManager.qwenReviewStatusFlow,
+        smartRecognitionManager.lastQwenOutcomeMessageFlow,
         smartRecognitionManager.qwenCorrectionStatsFlow
-    ) { pendingCount, isRunning, statusText, corrections ->
-        QwenStatusSnapshot(pendingCount, isRunning, statusText, qwenCorrectionSummary(corrections))
+    ) { pendingCount, isRunning, statusText, lastOutcomeMessage, corrections ->
+        QwenStatusSnapshot(pendingCount, isRunning, statusText, lastOutcomeMessage, qwenCorrectionSummary(corrections))
     }
 
     val uiState: StateFlow<SettingsUiState> = combine(
@@ -240,6 +242,7 @@ class SettingsViewModel(
                 pendingVlmReviewCount = qwen.pendingCount,
                 isQwenReviewRunning = qwen.isRunning,
                 qwenReviewStatus = qwen.statusText,
+                lastQwenOutcomeMessage = qwen.lastOutcomeMessage,
                 qwenCorrectionSummary = qwen.correctionSummary,
                 isExportingAiAudit = auditPair.first,
                 aiAuditStatusText = auditPair.second
@@ -270,6 +273,7 @@ class SettingsViewModel(
             pendingVlmReviewCount = bundle.pendingVlmReviewCount,
             isQwenReviewRunning = bundle.isQwenReviewRunning,
             qwenReviewStatus = bundle.qwenReviewStatus,
+            lastQwenOutcomeMessage = bundle.lastQwenOutcomeMessage,
             qwenCorrectionSummary = bundle.qwenCorrectionSummary,
             lastCrashReport = bundle.lastCrashReport,
             isExportingAiAudit = bundle.isExportingAiAudit,
@@ -1003,6 +1007,7 @@ class SettingsViewModel(
         val pendingVlmReviewCount: Int = 0,
         val isQwenReviewRunning: Boolean = false,
         val qwenReviewStatus: String? = null,
+        val lastQwenOutcomeMessage: String? = null,
         val qwenCorrectionSummary: String? = null,
         val isExportingAiAudit: Boolean = false,
         val aiAuditStatusText: String? = null
@@ -1012,6 +1017,7 @@ class SettingsViewModel(
         val pendingCount: Int,
         val isRunning: Boolean,
         val statusText: String?,
+        val lastOutcomeMessage: String?,
         val correctionSummary: String?
     )
 
