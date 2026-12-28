@@ -142,6 +142,7 @@ fun DraggableAlbumGrid(
     staggerStartScale: Float = 0.96f,
     staggerDurationMs: Int = 240,
     staggerFadeFraction: Float = 1f,
+    staggerStartAlpha: Float = 0f,
     staggerEasing: androidx.compose.animation.core.Easing = OneUiMotion.MorphOpenEasing,
     useContainerOpenStagger: Boolean = false,
     staggerOrigin: TransformOrigin = TransformOrigin.Center,
@@ -570,7 +571,8 @@ fun DraggableAlbumGrid(
                         startScale = staggerStartScale,
                         durationMs = staggerDurationMs,
                         easing = staggerEasing,
-                        fadeFraction = staggerFadeFraction
+                        fadeFraction = staggerFadeFraction,
+                        startAlpha = staggerStartAlpha
                     )
                 } else {
                     Modifier

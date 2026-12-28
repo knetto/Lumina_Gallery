@@ -276,7 +276,7 @@ fun FolderScreen(
                         columns = cols,
                         originX = openOrigin.pivotFractionX,
                         originY = openOrigin.pivotFractionY,
-                        maxSlideDp = 16f
+                        maxSlideDp = 11f
                     )
                     put(sub.id, (wavesByIdx[gridIdx] ?: 0) to slide)
                 }
@@ -1442,16 +1442,17 @@ fun FolderScreen(
                                                                             key = "sub_leftover_${folder.id}",
                                                                             index = leftoverWave,
                                                                             state = subfolderStaggerState,
-                                                                            initialDelayMs = if (useContainerOpenSubfolderStagger) 36L else 45L,
-                                                                            stepMs = if (useContainerOpenSubfolderStagger) 26L else 20L,
-                                                                            maxSteps = if (useContainerOpenSubfolderStagger) 7 else 6,
+                                                                            initialDelayMs = if (useContainerOpenSubfolderStagger) 0L else 45L,
+                                                                            stepMs = if (useContainerOpenSubfolderStagger) 18L else 20L,
+                                                                            maxSteps = if (useContainerOpenSubfolderStagger) 5 else 6,
                                                                             maxAnimatedIndex = 13,
                                                                             slideX = slide.xDp.dp,
                                                                             slideY = slide.yDp.dp,
-                                                                            startScale = if (useContainerOpenSubfolderStagger) 0.91f else 0.96f,
-                                                                            durationMs = if (useContainerOpenSubfolderStagger) 285 else 240,
-                                                                            easing = if (useContainerOpenSubfolderStagger) OneUiMotion.WaterfallEasing else OneUiMotion.MorphOpenEasing,
-                                                                            fadeFraction = if (useContainerOpenSubfolderStagger) 0.62f else 1f
+                                                                            startScale = 0.96f,
+                                                                            durationMs = if (useContainerOpenSubfolderStagger) 300 else 240,
+                                                                            easing = OneUiMotion.MorphOpenEasing,
+                                                                            fadeFraction = 1f,
+                                                                            startAlpha = if (useContainerOpenSubfolderStagger) 1f else 0f
                                                                         )
                                                                     } else {
                                                                         Modifier

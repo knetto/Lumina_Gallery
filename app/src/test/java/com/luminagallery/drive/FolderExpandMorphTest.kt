@@ -742,5 +742,22 @@ class FolderExpandMorphTest {
         assertTrue(wavesBL.getValue(6) < wavesBL.getValue(2))
         val slideRightCol = AlbumCoverGridMath.computeContainerOpenSlideDp(2, cols, originX = 0.15f, originY = 0.82f)
         assertTrue("right column glides from left-edge origin (xDp < 0) and upward (yDp > 0)", slideRightCol.xDp < 0f && slideRightCol.yDp > 0f)
+
+        // Zero-flicker container-open invariant: when startAlpha = 1f, child cards never drop to 0f
+        // so HyperOsAlbumMorphMath's combined >= 0.90 opacity crossfade stays completely unbroken!
+        for (step in 0..20) {
+            val p = step / 20f
+            assertEquals(
+                1f,
+                com.luminagallery.drive.ui.components.LuminaStaggerMath.computeRevealAlpha(
+                    progress = p,
+                    fadeFraction = 1f,
+                    startAlpha = 1f
+                ),
+                0.0001f
+            )
+        }
+        assertEquals(0f, com.luminagallery.drive.ui.components.LuminaStaggerMath.computeRevealAlpha(0f, 1f, 0f), 0.0001f)
+        assertEquals(1f, com.luminagallery.drive.ui.components.LuminaStaggerMath.computeRevealAlpha(1f, 1f, 0f), 0.0001f)
     }
 }

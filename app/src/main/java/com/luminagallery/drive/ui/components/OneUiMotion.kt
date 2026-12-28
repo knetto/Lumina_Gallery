@@ -3325,6 +3325,30 @@ internal object LuminaStaggerMath {
         val elapsed = nowUptimeMs - firstRevealUptimeMs
         return elapsed in 0L..windowMs.coerceAtLeast(0L)
     }
+
+    /**
+     * Computes card alpha during a staggered reveal. When [startAlpha] is `1f` (used inside
+     * decoupled container morphs where `HyperOsAlbumMorphMath.contentAlpha` already owns the
+     * master crossfade), cards remain 100% opaque throughout so combined opacity never dips or
+     * flickers on AMOLED backgrounds while still gliding smoothly with staggered motion/scale.
+     */
+    fun computeRevealAlpha(
+        progress: Float,
+        fadeFraction: Float = 1f,
+        startAlpha: Float = 0f
+    ): Float {
+        val safeStart = startAlpha.coerceIn(0f, 1f)
+        if (safeStart >= 0.999f) return 1f
+        val p = progress.coerceIn(0f, 1f)
+        val safeFade = fadeFraction.coerceIn(0.25f, 1f)
+        val fadeProgress = if (safeFade >= 0.999f) {
+            p
+        } else {
+            val t = (p / safeFade).coerceIn(0f, 1f)
+            t * t * (3f - 2f * t)
+        }
+        return (safeStart + (1f - safeStart) * fadeProgress).coerceIn(0f, 1f)
+    }
 }
 
 /**
@@ -3412,7 +3436,8 @@ fun Modifier.luminaStaggeredReveal(
     startScale: Float = 0.97f,
     durationMs: Int = 250,
     easing: Easing = OneUiMotion.MorphOpenEasing,
-    fadeFraction: Float = 1f
+    fadeFraction: Float = 1f,
+    startAlpha: Float = 0f
 ): Modifier = composed {
     val shouldAnimate = remember(state, key) {
         state.claimEntrance(
@@ -3448,13 +3473,11 @@ fun Modifier.luminaStaggeredReveal(
     this.graphicsLayer {
         val p = progress.value.coerceIn(0f, 1f)
         val inv = 1f - p
-        val safeFade = fadeFraction.coerceIn(0.25f, 1f)
-        alpha = if (safeFade >= 0.999f) {
-            p
-        } else {
-            val t = (p / safeFade).coerceIn(0f, 1f)
-            t * t * (3f - 2f * t)
-        }
+        alpha = LuminaStaggerMath.computeRevealAlpha(
+            progress = p,
+            fadeFraction = fadeFraction,
+            startAlpha = startAlpha
+        )
         translationY = slideYPx * inv
         translationX = slideXPx * inv
         val s = startScale + (1f - startScale) * p
