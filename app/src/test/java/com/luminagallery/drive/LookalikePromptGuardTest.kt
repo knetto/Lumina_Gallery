@@ -360,8 +360,8 @@ class LookalikePromptGuardTest {
     }
 
     @Test
-    fun smallGroupSinglePhotoCluster_keepsClearTwoAndThreePersonCompanionsAndBlocksBystanders() {
-        // Clear companion in a 2-person photo (e.g. mild 3/4 turn 44°, quality 0.60, 10% width vs 14% main) -> spawns profile!
+    fun smallGroupSinglePhotoCluster_keepsClearKnownCompanionsAndBlocksParadeBystanders() {
+        // Clear companion in a 2-person photo WITH a known person (mild 3/4 turn 44°, scenePersonCount = 2) -> spawns profile!
         assertTrue(
             SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
                 smallGroupForegroundCount = 2,
@@ -381,7 +381,63 @@ class LookalikePromptGuardTest {
                 quality = 0.60f,
                 rawFeatureNorm = 19.5f,
                 juryRealHumanProb = 0.90f,
-                roleProb = 0.78f
+                roleProb = 0.78f,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = true
+            )
+        )
+        // Sinterklaas boat parade: 1 filming stranger in back (`totalPhotoFaceCount = 1`, YOLO `scenePersonCount = 5`) -> BLOCKED!
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 1,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 8f,
+                relWidth = 0.050f,
+                maxForegroundRelWidth = 0.050f,
+                quality = 0.62f,
+                rawFeatureNorm = 18.5f,
+                juryRealHumanProb = 0.88f,
+                roleProb = 0.55f,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 1,
+                scenePersonCount = 5,
+                hasKnownPersonInPhoto = false
+            )
+        )
+        // Sinterklaas street parade: 3 spectators with 7 YOLO people in scene (`scenePersonCount = 7`), 0 known people -> BLOCKED!
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 3,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 72f,
+                relWidth = 0.085f,
+                maxForegroundRelWidth = 0.095f,
+                quality = 0.68f,
+                rawFeatureNorm = 19.0f,
+                juryRealHumanProb = 0.90f,
+                roleProb = 0.42f,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 3,
+                scenePersonCount = 7,
+                hasKnownPersonInPhoto = false
             )
         )
         // 4+ person group photo -> still blocked so large crowds stay clean
@@ -404,7 +460,8 @@ class LookalikePromptGuardTest {
                 quality = 0.70f,
                 rawFeatureNorm = 20.0f,
                 juryRealHumanProb = 0.92f,
-                roleProb = 0.85f
+                roleProb = 0.85f,
+                scenePersonCount = 4
             )
         )
         // Tiny distant photobomber in a 2-person photo (< 48% of foreground face) -> still blocked!
@@ -427,10 +484,12 @@ class LookalikePromptGuardTest {
                 quality = 0.65f,
                 rawFeatureNorm = 19.0f,
                 juryRealHumanProb = 0.90f,
-                roleProb = 0.70f
+                roleProb = 0.70f,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = true
             )
         )
-        // Steep >58° side profile or distant bystander -> still blocked!
+        // Steep >52° side profile spectator even in a 2-person photo -> blocked!
         assertFalse(
             SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
                 smallGroupForegroundCount = 2,
@@ -450,20 +509,40 @@ class LookalikePromptGuardTest {
                 quality = 0.65f,
                 rawFeatureNorm = 19.0f,
                 juryRealHumanProb = 0.90f,
-                roleProb = 0.80f
+                roleProb = 0.80f,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = true
             )
         )
     }
 
     @Test
-    fun singleShotBystanderDemotion_protectsClearTwoAndThreePersonCompanionsWhileDemotingCrowdsAndPhotobombers() {
+    fun singleShotBystanderDemotion_protectsKnownPersonCompanionsWhileDemotingParadeAndLoneStrangers() {
         val vCompanion2 = basis(512, 30 to 1f)
         val vCompanion3 = basis(512, 31 to 1f)
         val vPhotobomber = basis(512, 32 to 1f)
         val vCrowdOneOff = basis(512, 33 to 1f)
+        val vParadeSpectator = basis(512, 34 to 1f)
+        val vBoatFilmer = basis(512, 35 to 1f)
+
+        val paradeSpectator = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "parade_spec",
+            faceId = "f_ps",
+            itemId = "img_parade",
+            embedding = vParadeSpectator,
+            bboxLeft = 0.22f,
+            bboxTop = 0.22f,
+            bboxRight = 0.315f, // relW = 0.095 (sharp bystander in Sinterklaas parade, 0 known people!)
+            bboxBottom = 0.34f,
+            qualityScore = 0.74f,
+            photoActiveFaceCount = 3,
+            photoMaxFaceRelWidth = 0.095f,
+            roleProb = 0.42f,
+            hasKnownCoOccurringPerson = false
+        )
 
         val candidates = listOf(
-            // Clear 2-person companion with mild no-drift flag & quality 0.60 -> MUST STAY in Single-photo people!
+            // Clear 2-person companion WITH a known person -> MUST STAY in Single-photo people!
             FaceClusteringEngine.SingleShotBystanderCandidate(
                 personId = "comp_2p",
                 faceId = "f_2p",
@@ -477,9 +556,10 @@ class LookalikePromptGuardTest {
                 photoActiveFaceCount = 2,
                 isDegradedNoDrift = true,
                 photoMaxFaceRelWidth = 0.15f,
-                roleProb = 0.72f
+                roleProb = 0.65f,
+                hasKnownCoOccurringPerson = true
             ),
-            // Clear 3-person companion (relW 0.068 vs max 0.11, quality 0.58) -> MUST STAY in Single-photo people!
+            // Clear 3-person companion WITH a known person -> MUST STAY in Single-photo people!
             FaceClusteringEngine.SingleShotBystanderCandidate(
                 personId = "comp_3p",
                 faceId = "f_3p",
@@ -492,7 +572,8 @@ class LookalikePromptGuardTest {
                 qualityScore = 0.58f,
                 photoActiveFaceCount = 3,
                 photoMaxFaceRelWidth = 0.11f,
-                roleProb = 0.62f
+                roleProb = 0.62f,
+                hasKnownCoOccurringPerson = true
             ),
             // Distant small photobomber behind a 3-person shot (relW 0.045 vs max 0.18 = 25% scale) -> MUST demote!
             FaceClusteringEngine.SingleShotBystanderCandidate(
@@ -507,7 +588,8 @@ class LookalikePromptGuardTest {
                 qualityScore = 0.56f,
                 photoActiveFaceCount = 3,
                 photoMaxFaceRelWidth = 0.18f,
-                roleProb = 0.60f
+                roleProb = 0.60f,
+                hasKnownCoOccurringPerson = true
             ),
             // One-off person in a 6-person group shot -> MUST still demote!
             FaceClusteringEngine.SingleShotBystanderCandidate(
@@ -523,6 +605,24 @@ class LookalikePromptGuardTest {
                 photoActiveFaceCount = 6,
                 photoMaxFaceRelWidth = 0.10f,
                 roleProb = 0.60f
+            ),
+            // Sharp Sinterklaas parade spectator with 0 known people & bystander roleProb = 0.42 -> MUST demote!
+            paradeSpectator,
+            // Sinterklaas boat lone background filming guy (relW = 0.050, 1 face, 0 known people) -> MUST demote!
+            FaceClusteringEngine.SingleShotBystanderCandidate(
+                personId = "boat_filmer",
+                faceId = "f_bf",
+                itemId = "img_boat",
+                embedding = vBoatFilmer,
+                bboxLeft = 0.58f,
+                bboxTop = 0.32f,
+                bboxRight = 0.63f, // relW = 0.050
+                bboxBottom = 0.40f,
+                qualityScore = 0.64f,
+                photoActiveFaceCount = 1,
+                photoMaxFaceRelWidth = 0.050f,
+                roleProb = 0.66f,
+                hasKnownCoOccurringPerson = false
             )
         )
 
@@ -532,14 +632,20 @@ class LookalikePromptGuardTest {
             totalIndexedPhotos = 100
         ).mapTo(HashSet()) { it.personId }
 
-        assertFalse("Clear 2-person companion must NOT be demoted", "comp_2p" in demoted)
-        assertFalse("Clear 3-person companion must NOT be demoted", "comp_3p" in demoted)
+        assertFalse("Clear 2-person companion with known person must NOT be demoted", "comp_2p" in demoted)
+        assertFalse("Clear 3-person companion with known person must NOT be demoted", "comp_3p" in demoted)
         assertTrue("Small distant photobomber must still be demoted", "photobomber" in demoted)
         assertTrue("One-off person in 6-person group must still be demoted", "crowd_6p" in demoted)
+        assertTrue("Parade spectator with 0 known people must be demoted", "parade_spec" in demoted)
+        assertTrue("Lone small background filming stranger must be demoted", "boat_filmer" in demoted)
+        assertFalse(
+            "Demoted SRS3 parade spectator (roleProb=0.42) must NOT linger as a viewer box",
+            FaceClusteringEngine.shouldKeepDemotedGroupFaceVisibleInViewer(paradeSpectator)
+        )
     }
 
     @Test
-    fun manualRescanAndSoftTwoPersonPhotos_spawnSinglePhotoProfilesAndViewerLabelsUnlinkedHonestly() {
+    fun manualRescanAndSoftKnownCompanionPhotos_spawnSinglePhotoProfilesAndViewerLabelsUnlinkedHonestly() {
         // 1. Explicit manual Rescan on a 2-person WhatsApp/downloaded photo (`isNonCameraClutterPhoto = true`)
         //    where Viewer draws a box (`wouldShowInViewer = true`) MUST spawn a real Single-photo profile!
         assertTrue(
@@ -591,8 +697,7 @@ class LookalikePromptGuardTest {
                 wouldShowInViewer = true
             )
         )
-        // 2. Softly focused / medium-distance 2-person outdoor shot (relW = 0.038, isUnclearBlurryOnly = true
-        //    but photo-relative in-focus with strong norm) spawns a Single-photo profile cleanly!
+        // 2. Softly focused / medium-distance 2-person outdoor shot WITH a known person -> spawns profile!
         assertTrue(
             SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
                 smallGroupForegroundCount = 2,
@@ -609,16 +714,17 @@ class LookalikePromptGuardTest {
                 absEulerY = 20f,
                 relWidth = 0.038f,
                 maxForegroundRelWidth = 0.044f,
-                quality = 0.38f,
+                quality = 0.42f,
                 rawFeatureNorm = 18.2f,
                 juryRealHumanProb = 0.85f,
                 roleProb = 0.68f,
-                isPhotoRelativeInFocus = true
+                isPhotoRelativeInFocus = true,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = true
             )
         )
-        // 3. Full rebuild (`isManualUserRescan = false`) on a 2-person camera photo where Viewer
-        //    draws a box (`wouldShowInViewer = true`, e.g. angled/soft/viewer-recovery face) MUST
-        //    spawn a real Single-photo profile instead of leaving a ghost box!
+        // 3. Full rebuild (`isManualUserRescan = false`) on a 2-person camera photo WITH a known person
+        //    where Viewer draws a box (`wouldShowInViewer = true`, angle <= 52°) spawns a profile!
         assertTrue(
             SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
                 smallGroupForegroundCount = 2,
@@ -632,19 +738,21 @@ class LookalikePromptGuardTest {
                 isUnclearBlurryOnly = true,
                 confirmedFace = true,
                 hasEmbedding = true,
-                absEulerY = 63f,
-                relWidth = 0.035f,
-                maxForegroundRelWidth = 0.042f,
-                quality = 0.31f,
-                rawFeatureNorm = 14.0f,
-                juryRealHumanProb = 0.68f,
-                roleProb = 0.52f,
+                absEulerY = 46f,
+                relWidth = 0.042f,
+                maxForegroundRelWidth = 0.050f,
+                quality = 0.41f,
+                rawFeatureNorm = 16.5f,
+                juryRealHumanProb = 0.78f,
+                roleProb = 0.58f,
                 isManualUserRescan = false,
                 wouldShowInViewer = true,
-                totalPhotoFaceCount = 2
+                totalPhotoFaceCount = 2,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = true
             )
         )
-        // Same viewer-visible face in a 5-person crowd (`totalPhotoFaceCount = 5`) still stays unlinked!
+        // Same photo WITHOUT any known person and soft/low-roleProb -> stays blocked to prevent strangers!
         assertFalse(
             SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
                 smallGroupForegroundCount = 2,
@@ -658,16 +766,18 @@ class LookalikePromptGuardTest {
                 isUnclearBlurryOnly = true,
                 confirmedFace = true,
                 hasEmbedding = true,
-                absEulerY = 63f,
-                relWidth = 0.035f,
-                maxForegroundRelWidth = 0.042f,
-                quality = 0.31f,
-                rawFeatureNorm = 14.0f,
-                juryRealHumanProb = 0.68f,
-                roleProb = 0.52f,
+                absEulerY = 46f,
+                relWidth = 0.042f,
+                maxForegroundRelWidth = 0.050f,
+                quality = 0.41f,
+                rawFeatureNorm = 16.5f,
+                juryRealHumanProb = 0.78f,
+                roleProb = 0.58f,
                 isManualUserRescan = false,
                 wouldShowInViewer = true,
-                totalPhotoFaceCount = 5
+                totalPhotoFaceCount = 2,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = false
             )
         )
         // 4. Viewer overlay labels unlinked (`personId == null`) faces as "Tap to tag" and real profiles as "Unnamed"

@@ -19728,7 +19728,8 @@ object FaceClusteringEngine {
         val isDegradedNoDrift: Boolean = false,
         val photoMaxFaceRelWidth: Float = 0f,
         val isVlmRescuedSubject: Boolean = false,
-        val roleProb: Float = -1f
+        val roleProb: Float = -1f,
+        val hasKnownCoOccurringPerson: Boolean = false
     )
 
     /**
@@ -19743,6 +19744,8 @@ object FaceClusteringEngine {
             val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
             if (relW >= 0.025f) return true
         }
+        // Never keep viewer boxes for SRS3-identified bystanders (e.g. parade/street spectators)
+        if (c.roleProb in 0f..0.58f) return false
         if (c.photoActiveFaceCount < 3) return false
         val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
         val relH = (c.bboxBottom - c.bboxTop).coerceAtLeast(0f)
@@ -19836,22 +19839,28 @@ object FaceClusteringEngine {
             val isCrispForegroundGroupPeer = !c.isDegradedNoDrift &&
                 !isSmallBorderSliver &&
                 c.qualityScore >= 0.68f &&
+                (c.roleProb < 0f || c.roleProb >= 0.58f) &&
                 c.photoActiveFaceCount in 2..5 &&
                 c.photoMaxFaceRelWidth > 0f &&
                 relW >= c.photoMaxFaceRelWidth * 0.65f &&
                 relW >= (if (c.isCrowdOrStageOrVenueScene) 0.085f else 0.055f)
             if (isCrispForegroundGroupPeer) continue
-            // Clear, same-scale foreground companions in small 2–3 person non-crowd photos stay
-            // in Single-photo people instead of being demoted into unlinked viewer-only boxes.
+            // Clear, same-scale foreground companions in small 2–3 person non-crowd photos WITH an
+            // already-known/recurring person stay in Single-photo people instead of being demoted!
             val isClearSmallGroupCompanion = !c.isCrowdOrStageOrVenueScene &&
                 !isSmallBorderSliver &&
+                c.hasKnownCoOccurringPerson &&
                 c.photoActiveFaceCount in 2..3 &&
                 c.photoMaxFaceRelWidth > 0f &&
                 relW >= c.photoMaxFaceRelWidth * 0.48f &&
-                relW >= 0.025f &&
-                c.qualityScore >= 0.30f &&
-                (c.roleProb < 0f || c.roleProb >= 0.50f)
+                relW >= 0.032f &&
+                c.qualityScore >= 0.42f &&
+                (c.roleProb < 0f || c.roleProb >= 0.52f)
             if (isClearSmallGroupCompanion) continue
+            val unknownPhotoModerateRoleProb = !c.hasKnownCoOccurringPerson &&
+                !c.isVlmRescuedSubject &&
+                !c.ageBand.isYouth &&
+                c.roleProb in 0f..0.70f
             val borderline = when {
                 // Tiny uncorroborated background child specks in 3+ face crowd/playground photos,
                 // plus uncorroborated one-off faces in 8+ person school/crowd group shots
@@ -19865,10 +19874,13 @@ object FaceClusteringEngine {
                 c.isCrowdOrStageOrVenueScene ->
                     loneLowRoleProbLeak ||
                         borderlineSingleShotRoleProb ||
+                        unknownPhotoModerateRoleProb ||
                         (c.photoActiveFaceCount >= 2 && (relW < 0.115f || c.qualityScore < 0.56f || isSmallBorderSliver))
                 else ->
                     loneLowRoleProbLeak ||
                         borderlineSingleShotRoleProb ||
+                        unknownPhotoModerateRoleProb ||
+                        (c.photoActiveFaceCount == 1 && relW < 0.075f) ||
                         (c.photoActiveFaceCount >= 10 && relW < 0.100f) ||
                         (c.photoActiveFaceCount >= 3 && (relW < 0.085f || c.qualityScore < 0.48f || isSmallBorderSliver)) ||
                         (c.photoActiveFaceCount >= 2 && relW < 0.050f && c.qualityScore < 0.50f)

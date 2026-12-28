@@ -18493,6 +18493,15 @@ class SmartRecognitionManager(
         val smallGroupForegroundCount = smallGroupForegroundFaces.size
         val totalPhotoFaceCount = prepared.size + preservedHumanFaces.size
         val maxForegroundRelW = smallGroupForegroundFaces.maxOfOrNull { it.box.width } ?: 0f
+        val hasKnownPersonInPhoto = usedPersonIdsInPhoto.any { pid ->
+            val st = clusters[pid]
+            st != null && !st.entity.isPet && (
+                st.entity.name.isNotBlank() ||
+                    st.entity.isFavorite ||
+                    st.entity.memoryId != null ||
+                    st.entity.sampleCount >= 2
+                )
+        }
         val smallGroupRescuedFaceIndices = HashSet<Int>(4)
         val allowManualClutterRescanClusters = isManualUserRescan && smallGroupForegroundCount in 1..3 && !isPrintedPortraitLayout
         val unmatched = if (isNonCameraClutterPhoto && !allowManualClutterRescanClusters) {
@@ -18563,7 +18572,9 @@ class SmartRecognitionManager(
                         isManualUserRescan = isManualUserRescan,
                         isPhotoRelativeInFocus = pf.isPhotoRelativeInFocus,
                         wouldShowInViewer = wouldShowInViewer,
-                        totalPhotoFaceCount = totalPhotoFaceCount
+                        totalPhotoFaceCount = totalPhotoFaceCount,
+                        scenePersonCount = scenePersonCount,
+                        hasKnownPersonInPhoto = hasKnownPersonInPhoto
                     )
                     if (smallGroupEligible) {
                         smallGroupRescuedFaceIndices.add(pf.faceIndex)
@@ -29650,11 +29661,19 @@ class SmartRecognitionManager(
         }.filter { !it.isExcludedByUser }
         if (singletonFaces.isEmpty()) return 0
 
+        val recurringOrKnownPersonIds = allHumans.asSequence()
+            .filter { it.name.isNotBlank() || it.isFavorite || it.memoryId != null || it.sampleCount >= 2 }
+            .mapTo(HashSet()) { it.personId }
+        val itemsWithKnownPerson = HashSet<String>()
         val lightFaces = smartDao.getAllActiveLightFacesSync()
         val activeHumanCountByItem = HashMap<String, Int>(lightFaces.size)
         for (lf in lightFaces) {
             if (!isPetFaceId(lf.faceId) && !isBodyOnlyFaceId(lf.faceId)) {
                 activeHumanCountByItem[lf.itemId] = (activeHumanCountByItem[lf.itemId] ?: 0) + 1
+                val lPid = lf.personId
+                if (lPid != null && lPid in recurringOrKnownPersonIds) {
+                    itemsWithKnownPerson.add(lf.itemId)
+                }
             }
         }
         val singletonItemIds = singletonFaces.map { it.itemId }.distinct()
@@ -29724,7 +29743,8 @@ class SmartRecognitionManager(
                 isDegradedNoDrift = f.isNoDrift && !isBodyOnlyFaceId(f.faceId) && !f.faceId.contains("_vlmr_"),
                 photoMaxFaceRelWidth = maxFaceRelWidthByItem[f.itemId] ?: 0f,
                 isVlmRescuedSubject = f.faceId.contains("_vlmr_"),
-                roleProb = f.roleProb
+                roleProb = f.roleProb,
+                hasKnownCoOccurringPerson = f.itemId in itemsWithKnownPerson
             )
         }
         if (candidates.isEmpty()) return 0
@@ -38531,7 +38551,9 @@ class SmartRecognitionManager(
             isManualUserRescan: Boolean = false,
             isPhotoRelativeInFocus: Boolean = false,
             wouldShowInViewer: Boolean = false,
-            totalPhotoFaceCount: Int = smallGroupForegroundCount
+            totalPhotoFaceCount: Int = smallGroupForegroundCount,
+            scenePersonCount: Int = 0,
+            hasKnownPersonInPhoto: Boolean = false
         ): Boolean {
             if (isVideo || isPrintedPortraitLayout) return false
             if (isBackgroundPasserby || isDistantBystander) return false
@@ -38543,29 +38565,35 @@ class SmartRecognitionManager(
             if (isManualUserRescan && smallGroupForegroundCount in 1..3 && wouldShowInViewer) {
                 return true
             }
-            // Full rebuild / auto-scan on a small 1–3 person camera photo (no 4+ crowd):
-            // whenever the viewer-box gate (`wouldShowInViewer`) ALREADY verified this face as a
-            // real same-scale subject worth boxing, always give it a real Single-photo profile
-            // (marked no-drift when soft/angled) so full rebuild never draws "ghost" boxes that
-            // don't exist in Single-photo people, Known people, or Reviews!
-            if (wouldShowInViewer &&
-                !isNonCameraClutterPhoto &&
-                smallGroupForegroundCount in 1..3 &&
-                totalPhotoFaceCount in 1..3 &&
-                (maxForegroundRelWidth <= 0f || relWidth >= maxForegroundRelWidth * 0.48f)
-            ) {
+            // Full rebuild / auto-scan: NEVER rescue faces in 4+ person public/parade scenes
+            // (using YOLO full-body `scenePersonCount`, even when only 1–3 faces are unobstructed!)
+            // and NEVER rescue lone 1-face degraded/bystander detections!
+            if (scenePersonCount >= 4) return false
+            if (smallGroupForegroundCount !in 2..3 || totalPhotoFaceCount !in 2..3) return false
+            if (isNonCameraClutterPhoto) return false
+            if (maxForegroundRelWidth > 0f && relWidth < maxForegroundRelWidth * 0.48f) return false
+            // When standing right next to an already-known/recurring person in a genuine 2–3 person
+            // camera photo, allow slightly softer/3-4 turned companions (<= 52°) that the viewer
+            // would box — while still rejecting steep side-profile bystanders (> 52°) and low roleProb!
+            if (hasKnownPersonInPhoto) {
+                if (absEulerY > 52f) return false
+                if (roleProb >= 0f && roleProb < 0.54f) return false
+                if (juryRealHumanProb >= 0f && juryRealHumanProb < 0.72f) return false
+                if (wouldShowInViewer) return true
+                if (isUnclearBlurryOnly && !(isPhotoRelativeInFocus || rawFeatureNorm >= 17.5f)) return false
+                if (relWidth < 0.036f || quality < 0.40f) return false
+                if (rawFeatureNorm > 0f && rawFeatureNorm < 15.5f) return false
                 return true
             }
-            if (smallGroupForegroundCount !in 2..3) return false
-            if (isNonCameraClutterPhoto) return false
-            if (isUnclearBlurryOnly && !(isPhotoRelativeInFocus || rawFeatureNorm >= 17.5f)) return false
-            if (absEulerY > 60f) return false
-            if (relWidth < 0.032f) return false
-            if (maxForegroundRelWidth > 0f && relWidth < maxForegroundRelWidth * 0.48f) return false
-            if (quality < 0.34f) return false
-            if (rawFeatureNorm > 0f && rawFeatureNorm < 15.0f) return false
-            if (juryRealHumanProb >= 0f && juryRealHumanProb < 0.72f) return false
-            if (roleProb >= 0f && roleProb < 0.56f) return false
+            // Zero known people in the photo: require crisp, front-facing, high-subject-confidence
+            // foreground faces so street/parade spectators are NEVER turned into Single-photo profiles!
+            if (isUnclearBlurryOnly) return false
+            if (absEulerY > 34f) return false
+            if (relWidth < 0.055f) return false
+            if (quality < 0.58f) return false
+            if (rawFeatureNorm > 0f && rawFeatureNorm < 17.5f) return false
+            if (juryRealHumanProb >= 0f && juryRealHumanProb < 0.80f) return false
+            if (roleProb >= 0f && roleProb < 0.74f) return false
             return true
         }
 
