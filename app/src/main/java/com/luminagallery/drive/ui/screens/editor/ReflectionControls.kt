@@ -9,7 +9,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
@@ -28,7 +27,6 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -84,10 +82,7 @@ internal fun ReflectionControls(
         }
     }
 
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        EditorAction(Icons.AutoMirrored.Rounded.ArrowBack, "Back to Retouch", onClick = back)
-        Text("Remove reflections", color = Color.White, fontWeight = FontWeight.SemiBold,
-            fontSize = 15.sp, maxLines = 1, modifier = Modifier.weight(1f))
+    ToolHeader("Remove reflections", onBack = back) {
         if (analyzed) {
             EditorAction(Icons.Rounded.Compare, "Toggle split comparison") {
                 onMode(if (mode == GlassMode.COMPARE) GlassMode.VIEW else GlassMode.COMPARE)

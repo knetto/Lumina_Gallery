@@ -351,6 +351,82 @@ class AiModelPackManager(
         return File(modelsDir, reflectionSpec.fileName)
     }
 
+    // Generative remove. Like reflection removal, it is only ever fetched from the editor.
+    // The variant follows physical RAM so a phone never downloads a model it cannot run.
+    internal val eraserUsesLama by lazy {
+        val memory = ActivityManager.MemoryInfo()
+        val manager = context.getSystemService(ActivityManager::class.java)
+        manager?.getMemoryInfo(memory)
+        manager?.isLowRamDevice == false && android.os.Process.is64Bit() && memory.totalMem >= 5_300_000_000L
+    }
+    internal val eraserSpec by lazy {
+        if (eraserUsesLama) AiModelFileSpec(
+            "eraser_lama_fp32_v1.onnx", "Generative remove", 208_044_816L,
+            "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
+            "https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx"
+        ) else AiModelFileSpec(
+            "eraser_migan_v2.onnx", "Generative remove", 28_079_181L,
+            "6f1f3530a1a2324b19752018ce756088b07973cda8d7d890034ace5c8a48c40b",
+            "https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64/migan_pipeline_v2.onnx"
+        )
+    }
+
+    // Measured peaks: 525 MB for LaMa, 300 MB for MI-GAN, both without a CPU arena.
+    internal fun eraserMemoryAvailable(): Boolean {
+        val info = ActivityManager.MemoryInfo()
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return true
+        manager.getMemoryInfo(info)
+        val needed = if (eraserUsesLama) 700_000_000L else 380_000_000L
+        return !info.lowMemory && info.availMem - info.threshold >= needed
+    }
+
+    private val eraserStatus = MutableStateFlow<AiModelPackState>(AiModelPackState.Checking)
+    internal val eraserState = eraserStatus.asStateFlow()
+    private var eraserJob: Job? = null
+    @Volatile private var eraserCall: Call? = null
+
+    @Synchronized
+    internal fun prepareEraserModel(download: Boolean) {
+        if (eraserJob?.isActive == true) return
+        eraserStatus.value = AiModelPackState.Checking
+        eraserJob = scope.launch {
+            val specs = listOf(eraserSpec)
+            val missing = findMissingModels(specs)
+            if (missing.isEmpty()) {
+                eraserStatus.value = AiModelPackState.Ready(1, 1, eraserSpec.sizeBytes)
+            } else if (!download) {
+                eraserStatus.value = AiModelPackState.NeedsDownload(0, 1, 1, eraserSpec.sizeBytes, false)
+            } else {
+                downloadSpecsInternal(
+                    targetState = eraserStatus, assignCall = { eraserCall = it },
+                    currentCall = { eraserCall }, allSpecs = specs, missing = missing,
+                    storageLabel = eraserSpec.displayName, activate = {}
+                )
+            }
+        }
+    }
+
+    @Synchronized
+    internal fun cancelEraserDownload() {
+        if (eraserStatus.value !is AiModelPackState.Downloading) return
+        val job = eraserJob ?: return
+        job.cancel()
+        eraserCall?.cancel()
+        job.invokeOnCompletion {
+            synchronized(this) {
+                if (eraserJob === job) prepareEraserModel(download = false)
+            }
+        }
+    }
+
+    internal fun verifiedEraserModel(): File {
+        if (findMissingModels(listOf(eraserSpec)).isNotEmpty()) {
+            eraserStatus.value = AiModelPackState.NeedsDownload(0, 1, 1, eraserSpec.sizeBytes, false)
+            throw IOException("Download the eraser model again.")
+        }
+        return File(modelsDir, eraserSpec.fileName)
+    }
+
     private val qwenRetry = MutableStateFlow(0)
     private val adaRetry = MutableStateFlow(0)
     private val lvFaceRetry = MutableStateFlow(0)

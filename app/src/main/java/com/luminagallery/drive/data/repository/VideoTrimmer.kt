@@ -12,12 +12,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
-import com.luminagallery.drive.data.remote.DriveApiService
-import com.luminagallery.drive.domain.model.MediaItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 
@@ -27,46 +25,25 @@ import java.nio.ByteBuffer
  * and saves the trimmed copy cleanly into `Movies/LuminaGallery` via MediaStore.
  */
 class VideoTrimmer(
-    private val context: Context,
-    private val driveApi: DriveApiService,
-    private val offlineMediaManager: OfflineMediaManager
+    private val context: Context
 ) {
     suspend fun trimAndSaveCopy(
-        item: MediaItem,
+        source: Uri,
+        displayName: String,
         startMs: Long,
-        endMs: Long
+        endMs: Long,
+        keepAudio: Boolean = true
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             require(endMs > startMs + 300L) { "Trim selection must be at least 0.3 seconds" }
 
-            var tempInputFile: File? = null
             val extractor = MediaExtractor()
             val retriever = MediaMetadataRetriever()
             val tempOutputFile = File(context.cacheDir, "trim_out_${System.currentTimeMillis()}.mp4")
 
             try {
-                // Resolve source (local MediaStore URI, offline-pinned Drive file, or temp Drive download)
-                val offlinePath = offlineMediaManager.getOfflineFilePath(item.id)
-                when {
-                    item.isLocal && !item.localContentUri.isNullOrBlank() -> {
-                        val uri = Uri.parse(item.localContentUri)
-                        extractor.setDataSource(context, uri, null)
-                        retriever.setDataSource(context, uri)
-                    }
-                    !offlinePath.isNullOrBlank() -> {
-                        extractor.setDataSource(offlinePath)
-                        retriever.setDataSource(offlinePath)
-                    }
-                    else -> {
-                        val dl = File(context.cacheDir, "trim_src_${System.currentTimeMillis()}.mp4")
-                        tempInputFile = dl
-                        driveApi.downloadFile(item.id).use { body ->
-                            FileOutputStream(dl).use { out -> body.byteStream().copyTo(out) }
-                        }
-                        extractor.setDataSource(dl.absolutePath)
-                        retriever.setDataSource(dl.absolutePath)
-                    }
-                }
+                extractor.setDataSource(context, source, null)
+                retriever.setDataSource(context, source)
 
                 val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
                     ?.toIntOrNull() ?: 0
@@ -97,10 +74,10 @@ class VideoTrimmer(
                 val selectedVideo = videoTracks.firstOrNull { (_, fmt) ->
                     fmt.getString(MediaFormat.KEY_MIME).orEmpty().lowercase() in allowedVideo
                 }
-                val selectedAudio = audioTracks.firstOrNull { (_, fmt) ->
+                val selectedAudio = audioTracks.takeIf { keepAudio }?.firstOrNull { (_, fmt) ->
                     fmt.getString(MediaFormat.KEY_MIME).orEmpty().lowercase() in allowedAudio
                 }
-                if (selectedVideo == null && selectedAudio == null) {
+                if (selectedVideo == null || (keepAudio && selectedAudio == null && audioTracks.isNotEmpty())) {
                     throw IOException("This video codec cannot be losslessly trimmed on-device")
                 }
 
@@ -114,10 +91,10 @@ class VideoTrimmer(
 
                 val muxer = MediaMuxer(tempOutputFile.absolutePath, muxerFormat)
                 val trackIndexMap = HashMap<Int, Int>()
-                val videoSrcTrack = selectedVideo?.first
+                val videoSrcTrack = selectedVideo.first
 
                 try {
-                    selectedVideo?.let { (idx, fmt) ->
+                    selectedVideo.let { (idx, fmt) ->
                         extractor.selectTrack(idx)
                         trackIndexMap[idx] = muxer.addTrack(fmt)
                     }
@@ -136,9 +113,10 @@ class VideoTrimmer(
                     var buffer = ByteBuffer.allocate(maxBufferSize.coerceIn(1024 * 1024, 16 * 1024 * 1024))
                     val bufferInfo = MediaCodec.BufferInfo()
                     var basePtsUs = -1L
-                    var seenVideoSync = (videoSrcTrack == null)
+                    var seenVideoSync = false
 
                     while (true) {
+                        ensureActive()
                         var sampleSize = try {
                             extractor.readSampleData(buffer, 0)
                         } catch (_: IllegalArgumentException) {
@@ -188,20 +166,20 @@ class VideoTrimmer(
                 }
 
                 // Publish trimmed clip cleanly into Movies/LuminaGallery
-                val stem = item.name.substringBeforeLast('.').take(80).ifBlank { "video" }
+                val stem = displayName.substringBeforeLast('.').take(80).ifBlank { "video" }
                 val outName = "${stem}_trimmed_${System.currentTimeMillis() % 100000}.$outExt"
-                saveVideoToMediaStore(tempOutputFile, outName, outMime)
+                publish(tempOutputFile, outName, outMime)
                 outName
             } finally {
                 runCatching { extractor.release() }
                 runCatching { retriever.release() }
                 runCatching { tempOutputFile.delete() }
-                runCatching { tempInputFile?.delete() }
             }
         }
     }
 
-    private fun saveVideoToMediaStore(sourceFile: File, displayName: String, mimeType: String) {
+    /** Puts a finished video in Movies/LuminaGallery. */
+    internal fun publish(sourceFile: File, displayName: String, mimeType: String) {
         val resolver = context.contentResolver
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {

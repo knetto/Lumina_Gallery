@@ -21,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal fun Bitmap.limitEditorSize(limit: Int): Bitmap {
@@ -117,8 +118,8 @@ internal fun gradedPreview(
     showClipping: Boolean
 ): Pair<Bitmap?, ImageHistogram?> {
     val latest by rememberUpdatedState(GradePreviewRequest(recipe, showClipping))
-    var preview by remember(source) { mutableStateOf<Bitmap?>(null) }
-    var histogram by remember(source) { mutableStateOf<ImageHistogram?>(null) }
+    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var histogram by remember { mutableStateOf<ImageHistogram?>(null) }
 
     LaunchedEffect(source) {
         if (source == null) {
@@ -180,7 +181,10 @@ internal fun gradedPreview(
         }
     }
 
-    val activeBmp = if (recipe.isNeutral && !showClipping) source else (preview ?: source)
+    // While a changed photo is being graded, the previous frame stays up. Showing the ungraded
+    // source instead would flash the original colours after every heal or erase.
+    val held = preview?.takeIf { source != null && abs(it.width * source.height - it.height * source.width) <= maxOf(source.width, source.height) * 2 }
+    val activeBmp = if (recipe.isNeutral && !showClipping) source else (held ?: source)
     return activeBmp to histogram
 }
 

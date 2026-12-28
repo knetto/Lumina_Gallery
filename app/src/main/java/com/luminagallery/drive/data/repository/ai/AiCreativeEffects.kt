@@ -1747,7 +1747,8 @@ internal object AiCreativeBitmapRenderer {
         isHighResMatte: Boolean = false,
         keepSingleComponent: Boolean = true,
         recordFullFrameAlphaSize: Int = 512,
-        skipGuidedRefinement: Boolean = false
+        skipGuidedRefinement: Boolean = false,
+        protectedCore: FloatArray? = null
     ): LiftedSubjectCutout? {
         val w = source.width
         val h = source.height
@@ -1811,6 +1812,8 @@ internal object AiCreativeBitmapRenderer {
 
         val cropAlpha = FloatArray(cw * ch)
         val cropDepth = if (depthMap != null && depthMap.width >= 4 && depthMap.height >= 4) FloatArray(cw * ch) else null
+        // Whole faces, in the same grid as alphaMap. Edge refinement may never thin these out.
+        val cropCore = if (protectedCore != null && protectedCore.size >= maskWidth * maskHeight) FloatArray(cw * ch) else null
         val invW = 1f / (w - 1).coerceAtLeast(1).toFloat()
         val invH = 1f / (h - 1).coerceAtLeast(1).toFloat()
         val invBoxW = 1f / boxW
@@ -1832,6 +1835,9 @@ internal object AiCreativeBitmapRenderer {
                     )
                 } else {
                     0f
+                }
+                if (cropCore != null && protectedCore != null && maskU in 0f..1f && maskV in 0f..1f) {
+                    cropCore[row + dx] = AiCreativeMath.bilinearSample(protectedCore, maskWidth, maskHeight, maskU, maskV)
                 }
                 if (cropDepth != null && depthMap != null) {
                     cropDepth[row + dx] = AiCreativeMath.bilinearSample(
@@ -1864,6 +1870,9 @@ internal object AiCreativeBitmapRenderer {
                 depthGuide = cropDepth,
                 isHighResMatte = isHighResMatte
             )
+            if (cropCore != null) {
+                for (i in guided.indices) if (cropCore[i] > guided[i]) guided[i] = cropCore[i]
+            }
             if (keepSingleComponent) {
                 val localSeedX = if (seedNormX != null) {
                     ((seedNormX * w - cropL).roundToInt()).coerceIn(0, cw - 1)

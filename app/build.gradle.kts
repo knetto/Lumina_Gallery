@@ -12,6 +12,8 @@ plugins {
 }
 
 android {
+    // The editors are drawn for real in unit tests, so layout breaks show up without a phone.
+    testOptions.unitTests.isIncludeAndroidResources = true
     namespace = "com.luminagallery.drive"
     compileSdk {
         version = release(37) {
@@ -243,6 +245,9 @@ dependencies {
     implementation(libs.androidx.media3.datasource.okhttp)
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.common)
+    // Video studio: GPU effects preview + hardware-accelerated export
+    implementation(libs.androidx.media3.effect)
+    implementation(libs.androidx.media3.transformer)
     implementation(libs.nextlib.media3ext)
 
     // MapLibre Native 120Hz Vector Map (API-key-free OpenFreeMap tiles)
@@ -262,4 +267,8 @@ dependencies {
 
     // JVM Unit Tests
     testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.robolectric)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }

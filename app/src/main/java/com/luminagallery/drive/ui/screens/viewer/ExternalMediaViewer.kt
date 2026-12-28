@@ -392,6 +392,9 @@ fun ExternalMediaViewerOverlay(
                     modifier = Modifier.weight(1f)
                 )
                 if (isVideo) {
+                    IconButton(onClick = { onOpenEditor(uriString, displayName) }) {
+                        Icon(Icons.Outlined.Edit, contentDescription = "Edit video", tint = Color.White)
+                    }
                     IconButton(
                         onClick = {
                             FormatUtils.launchShareSheet(context, listOf(parsedUri), mimeType.ifBlank { "video/*" })
