@@ -719,12 +719,20 @@ class SmartRecognitionManager(
         java.util.concurrent.ConcurrentHashMap<String, List<FaceClusteringEngine.PossibleFaceMatch>>()
     private val cachedMergeHintsByPerson =
         java.util.concurrent.ConcurrentHashMap<String, List<CachedMergeHint>>()
+    private val cachedLvFaceMatchScores =
+        java.util.concurrent.ConcurrentHashMap<String, Float>()
 
     fun getCachedUncertainFacesForPerson(personId: String): List<FaceClusteringEngine.UncertainFaceMatch>? =
         cachedUncertainFacesByPerson[personId]
 
+    fun getCachedUncertainFacesSnapshot(): Map<String, List<FaceClusteringEngine.UncertainFaceMatch>> =
+        HashMap(cachedUncertainFacesByPerson)
+
     fun getCachedPossibleMatchesForPerson(personId: String): List<FaceClusteringEngine.PossibleFaceMatch>? =
         cachedPossibleMatchesByPerson[personId]
+
+    fun getCachedPossibleMatchesSnapshot(): Map<String, List<FaceClusteringEngine.PossibleFaceMatch>> =
+        HashMap(cachedPossibleMatchesByPerson)
 
     fun getCachedMergeHintsForPerson(personId: String): List<CachedMergeHint>? =
         cachedMergeHintsByPerson[personId]
@@ -5472,7 +5480,7 @@ class SmartRecognitionManager(
         // Barrier on reviewMutationChannel ensures all prior interactive DB saves commit FIRST,
         // then dispatches the heavy active-learning/cameo sweep off-channel so it NEVER blocks
         // subsequent user review taps from saving immediately!
-        reviewMutationChannel.trySend {
+        val sent = reviewMutationChannel.trySend {
             val targetIds = synchronized(pendingDeferredSweepPersonIds) {
                 if (pendingDeferredSweepPersonIds.isEmpty()) {
                     emptyList()
@@ -5501,7 +5509,20 @@ class SmartRecognitionManager(
                     }
                 }
             }
+        }.isSuccess
+        if (!sent) {
+            onComplete?.invoke()
         }
+    }
+
+    /**
+     * Suspends until all previously enqueued interactive review DB mutations and any queued
+     * active-learning / background-cameo sweeps have completed (with a safety timeout).
+     */
+    suspend fun awaitPendingReviewFlushAndSweeps(timeoutMs: Long = 15_000L) {
+        val done = kotlinx.coroutines.CompletableDeferred<Unit>()
+        flushDeferredReviewSweepsAsync { done.complete(Unit) }
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { done.await() }
     }
 
     /**
@@ -5908,6 +5929,7 @@ class SmartRecognitionManager(
             cachedUncertainFacesByPerson.clear()
             cachedPossibleMatchesByPerson.clear()
             cachedMergeHintsByPerson.clear()
+            cachedLvFaceMatchScores.clear()
             synchronized(_handledMergePairKeys) {
                 _handledMergePairKeys.value = emptySet()
                 _handledPossiblePromptKeys.value = emptySet()
@@ -26473,7 +26495,7 @@ class SmartRecognitionManager(
         summaries: List<PersonSummary>,
         visibleItemIds: Set<String>,
         maxTotal: Int = 24,
-        maxPerPerson: Int = 4
+        maxPerPerson: Int = 8
     ): List<TeachAiReviewItem.PossibleMatch> = withContext(Dispatchers.Default) {
         if (visibleItemIds.isEmpty() || summaries.isEmpty() || maxTotal <= 0) return@withContext emptyList()
         val targets = summaries
@@ -26590,6 +26612,7 @@ class SmartRecognitionManager(
                 .mapValues { (_, list) -> list.mapTo(HashSet()) { it.itemId } }
             val rejected = getAllEffectiveRejectedPairKeys()
             LibraryPromptPool(
+                personById = personById,
                 candidatesByKind = candidatesByKind,
                 humanPool = sourcePool.filter { !isPetFaceId(it.faceId) && it.itemId in visibleItemIds } + bgAndUnlinked,
                 petPool = sourcePool.filter { isPetFaceId(it.faceId) && it.itemId in visibleItemIds },
@@ -26620,20 +26643,27 @@ class SmartRecognitionManager(
                 precomputedCalibrations = calibrationsByKind[targetSummary.entityKind]
             )
             val handledKeys = _handledPossiblePromptKeys.value
-            val matches = rawFound.filterNot { m ->
+            val unhandledFound = rawFound.filterNot { m ->
                 "${targetSummary.personId}_${m.faceId}" in handledKeys ||
                     "face_${m.faceId}" in handledKeys ||
                     "photo_${targetSummary.personId}_${m.itemId}" in handledKeys
             }
-            // Do NOT overwrite an LVFace-verified detail cache with un-LVFace-filtered library prompt
-            // matches (which caused the banner to flash for 600ms and vanish on PersonDetailScreen!).
-            val lvFilterActiveForTarget = !targetSummary.isPet &&
-                !targetCand.ageBand.isYouth &&
-                faceEngine.isAdaFace101Active &&
-                preferencesManager.latestPreferences.lvFaceVerifierEnabled &&
-                lvFace.available() &&
-                lvFace.isDeviceEligible()
-            if (!lvFilterActiveForTarget && cachedPossibleMatchesByPerson[targetSummary.personId] == null) {
+            // Apply the EXACT same LVFace verification (backed by `cachedLvFaceMatchScores`) as
+            // `getPossibleMatchesForPerson` so PeopleScreen notification dots have 100% parity
+            // with PersonDetailScreen (zero phantom dots AND 0ms warm cache on tap!).
+            val anchorEntity = prepared.personById[targetSummary.personId]
+            val matches = if (anchorEntity != null && unhandledFound.isNotEmpty()) {
+                filterPossibleMatchesWithLvFace(
+                    anchor = anchorEntity,
+                    ageBand = targetCand.ageBand,
+                    rawMatches = unhandledFound,
+                    maxLvChecks = 8
+                )
+            } else {
+                unhandledFound
+            }
+            val existingCached = cachedPossibleMatchesByPerson[targetSummary.personId]
+            if (matches.isEmpty() || existingCached == null || existingCached.size <= matches.size) {
                 cachedPossibleMatchesByPerson[targetSummary.personId] = matches
             }
             for (m in matches) {
@@ -26705,12 +26735,73 @@ class SmartRecognitionManager(
     }
 
     private data class LibraryPromptPool(
+        val personById: Map<String, PersonClusterEntity>,
         val candidatesByKind: Map<String, List<FaceClusteringEngine.ClusterCandidate>>,
         val humanPool: List<FaceClusteringEngine.RetroactiveFaceCandidate>,
         val petPool: List<FaceClusteringEngine.RetroactiveFaceCandidate>,
         val excludedPhotoIdsByMemoryId: Map<String, Set<String>>,
         val rejectedPairs: Set<String>
     )
+
+    /**
+     * Shared LVFace second-opinion veto & dual-model ranking filter for borderline possible matches.
+     * Caches per-(person snapshot, faceId) scores in RAM so `PeopleScreen` dot calculation and
+     * `PersonDetailScreen` review sheets share 100% identical results without duplicate ViT runs.
+     */
+    private suspend fun filterPossibleMatchesWithLvFace(
+        anchor: PersonClusterEntity,
+        ageBand: FaceClusteringEngine.FaceAgeBand,
+        rawMatches: List<FaceClusteringEngine.PossibleFaceMatch>,
+        maxLvChecks: Int = 8
+    ): List<FaceClusteringEngine.PossibleFaceMatch> {
+        if (rawMatches.isEmpty()) return emptyList()
+        val useLvFilter = !anchor.isPet &&
+            !ageBand.isYouth &&
+            faceEngine.isAdaFace101Active &&
+            preferencesManager.latestPreferences.lvFaceVerifierEnabled &&
+            lvFace.available() &&
+            lvFace.isDeviceEligible()
+        if (!useLvFilter) return rawMatches
+        val needsCheck = rawMatches.any { it.similarity < 0.48f && !it.cropPath.isNullOrBlank() }
+        if (!needsCheck) return rawMatches
+        val anchorKeyPrefix = "${anchor.personId}_${anchor.sampleCount}_${anchor.updatedAtEpochMs}_"
+        var anchorPaths: List<String>? = null
+        var checkedUncached = 0
+        val scored = ArrayList<Pair<FaceClusteringEngine.PossibleFaceMatch, Float>>(rawMatches.size)
+        for (m in rawMatches) {
+            if (m.similarity < 0.48f && !m.cropPath.isNullOrBlank()) {
+                val cacheKey = "$anchorKeyPrefix${m.faceId}"
+                val cached = cachedLvFaceMatchScores[cacheKey]
+                val lvSim: Float? = if (cached != null) {
+                    cached.takeIf { it >= 0f }
+                } else if (checkedUncached < maxLvChecks) {
+                    val cPath = m.cropPath.takeIf { File(it).isFile }
+                    if (cPath != null) {
+                        val refs = anchorPaths ?: withContext(Dispatchers.IO) {
+                            collectReferenceCropPathsForPerson(anchor, maxPaths = 3)
+                        }.also { anchorPaths = it }
+                        if (refs.isNotEmpty()) {
+                            checkedUncached++
+                            val computed = withContext(Dispatchers.IO) {
+                                lvFace.compareCropFiles(refs, listOf(cPath))
+                            }
+                            if (cachedLvFaceMatchScores.size > 4_096) cachedLvFaceMatchScores.clear()
+                            cachedLvFaceMatchScores[cacheKey] = computed ?: -1f
+                            computed
+                        } else null
+                    } else null
+                } else null
+                if (lvSim != null && lvSim < 0.18f) continue // Veto clear ViT impostor
+                val rankScore = if (lvSim != null) {
+                    FaceSecondOpinion.dualModelConsensusScore(m.similarity, lvSim)
+                } else m.similarity
+                scored.add(m to rankScore)
+            } else {
+                scored.add(m to m.similarity)
+            }
+        }
+        return scored.sortedByDescending { it.second }.map { it.first }
+    }
 
     /**
      * Computes borderline active-learning face/pet match candidates for `PersonDetailScreen`'s
@@ -26780,40 +26871,18 @@ class SmartRecognitionManager(
             excludedPhotoIdsForTarget = excludedItemIds,
             maxResults = maxResults
         )
-        val useLvFilter = !anchor.isPet &&
-            !targetCand.ageBand.isYouth &&
-            faceEngine.isAdaFace101Active &&
-            preferencesManager.latestPreferences.lvFaceVerifierEnabled &&
-            lvFace.available() &&
-            lvFace.isDeviceEligible()
-        val matches = if (useLvFilter && rawMatches.isNotEmpty()) {
-            val anchorPaths = withContext(Dispatchers.IO) { collectReferenceCropPathsForPerson(anchor, maxPaths = 3) }
-            if (anchorPaths.isNotEmpty()) {
-                var checked = 0
-                val scored = ArrayList<Pair<FaceClusteringEngine.PossibleFaceMatch, Float>>(rawMatches.size)
-                for (m in rawMatches) {
-                    val cPath = m.cropPath?.takeIf { it.isNotBlank() && File(it).isFile }
-                    if (cPath != null && checked < 8 && m.similarity < 0.48f) {
-                        checked++
-                        val lvSim = withContext(Dispatchers.IO) { lvFace.compareCropFiles(anchorPaths, listOf(cPath)) }
-                        if (lvSim != null && lvSim < 0.18f) continue // Veto clear ViT impostor
-                        val rankScore = if (lvSim != null) {
-                            FaceSecondOpinion.dualModelConsensusScore(m.similarity, lvSim)
-                        } else m.similarity
-                        scored.add(m to rankScore)
-                    } else {
-                        scored.add(m to m.similarity)
-                    }
-                }
-                scored.sortedByDescending { it.second }.map { it.first }
-            } else rawMatches
-        } else rawMatches
         val handledKeys = _handledPossiblePromptKeys.value
-        val filteredMatches = matches.filterNot { m ->
+        val unhandledRaw = rawMatches.filterNot { m ->
             "${personId}_${m.faceId}" in handledKeys ||
                 "face_${m.faceId}" in handledKeys ||
                 "photo_${personId}_${m.itemId}" in handledKeys
         }
+        val filteredMatches = filterPossibleMatchesWithLvFace(
+            anchor = anchor,
+            ageBand = targetCand.ageBand,
+            rawMatches = unhandledRaw,
+            maxLvChecks = 8
+        )
         cachedPossibleMatchesByPerson[personId] = filteredMatches
         filteredMatches
     }

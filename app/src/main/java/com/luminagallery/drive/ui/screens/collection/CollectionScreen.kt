@@ -77,7 +77,9 @@ import com.luminagallery.drive.ui.components.CollageMorphMath
 import com.luminagallery.drive.ui.components.DraggableAlbumGrid
 import com.luminagallery.drive.ui.components.LocalAlbumTransitionOrigin
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
+import com.luminagallery.drive.ui.components.OneUiMotion
 import com.luminagallery.drive.ui.components.PinchZoomGridContainer
+import com.luminagallery.drive.ui.components.VisualMoveToCollectionSheet
 import com.luminagallery.drive.ui.components.rememberLuminaStaggerState
 import com.luminagallery.drive.ui.components.revealItemForReturnMorph
 
@@ -101,21 +103,25 @@ fun CollectionScreen(
     val openOrigin = remember(uiState.collectionId) {
         originTracker.originFor(uiState.collectionId)
     }
-    val usePerTileCollageOpen = remember(openOrigin) {
-        CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
-    }
-    val expandingHeroIds = remember(uiState.collectionId, usePerTileCollageOpen) {
-        if (!usePerTileCollageOpen) {
-            emptySet()
+    val collageHeroIds = remember(uiState.collectionId) {
+        val previews = (originTracker.albumCoverFor(uiState.collectionId) as? AlbumCoverMorphInfo.Collage)
+            ?.previews
+            .orEmpty()
+        val ids = previews.mapNotNull { it.sourceAlbumId }.take(4)
+        if (previews.size in 2..4 && ids.size == previews.size && ids.toSet().size == ids.size) {
+            ids.toSet()
         } else {
-            (originTracker.albumCoverFor(uiState.collectionId) as? AlbumCoverMorphInfo.Collage)
-                ?.previews
-                ?.mapNotNull { it.sourceAlbumId }
-                ?.toSet()
-                .orEmpty()
+            emptySet()
         }
     }
-    val leftoverStaggerState = rememberLuminaStaggerState(uiState.collectionId, windowMs = 520L)
+    val usePerTileCollageOpen = remember(openOrigin, collageHeroIds) {
+        collageHeroIds.isNotEmpty() &&
+            CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
+    }
+    val expandingHeroIds = remember(usePerTileCollageOpen, collageHeroIds) {
+        if (usePerTileCollageOpen) collageHeroIds else emptySet()
+    }
+    val leftoverStaggerState = rememberLuminaStaggerState(uiState.collectionId, windowMs = 560L)
 
     LaunchedEffect(lastViewedAlbumId, uiState.items) {
         val targetAlbumId = lastViewedAlbumId ?: return@LaunchedEffect
@@ -361,9 +367,17 @@ fun CollectionScreen(
                         selectedIds = uiState.selectedIds,
                         columns = uiState.albumGridColumns,
                         showCloudBadges = uiState.showCloudBadges,
-                        staggerState = if (usePerTileCollageOpen) leftoverStaggerState else null,
+                        staggerState = leftoverStaggerState,
                         staggerSkipIds = expandingHeroIds,
-                        staggerInitialDelayMs = 45L,
+                        staggerInitialDelayMs = if (usePerTileCollageOpen) 45L else 36L,
+                        staggerStepMs = if (usePerTileCollageOpen) 20L else 26L,
+                        staggerMaxSteps = if (usePerTileCollageOpen) 6 else 7,
+                        staggerMaxSlideDp = if (usePerTileCollageOpen) 6f else 16f,
+                        staggerStartScale = if (usePerTileCollageOpen) 0.96f else 0.91f,
+                        staggerDurationMs = if (usePerTileCollageOpen) 240 else 285,
+                        staggerFadeFraction = if (usePerTileCollageOpen) 1f else 0.62f,
+                        staggerEasing = if (usePerTileCollageOpen) OneUiMotion.MorphOpenEasing else OneUiMotion.WaterfallEasing,
+                        useContainerOpenStagger = !usePerTileCollageOpen,
                         staggerOrigin = openOrigin,
                         gridState = gridState,
                         topDropZones = parentDropZones,
@@ -402,31 +416,15 @@ fun CollectionScreen(
                 uiState.items.filter { it.itemId in uiState.selectedIds }
             }
             val singleSelectedCol = selectedItems.singleOrNull() as? AlbumGridItem.CollectionEntry
-            val moveTargets = remember(uiState.allCollections, uiState.selectedIds, uiState.collectionId) {
-                val blocked = buildSet {
-                    add(uiState.collectionId)
-                    addAll(uiState.selectedIds)
-                    val childrenByParent = uiState.allCollections.groupBy { it.parentCollectionId }
-                    val queue = ArrayDeque(uiState.selectedIds)
-                    while (queue.isNotEmpty()) {
-                        val curr = queue.removeFirst()
-                        for (child in childrenByParent[curr].orEmpty()) {
-                            if (add(child.id)) queue.addLast(child.id)
-                        }
-                    }
-                }
-                uiState.allCollections.filter { it.id !in blocked }
-            }
             val albumCapabilities = remember(
                 selectedItems,
-                moveTargets,
                 hiddenAlbumIds,
                 lockedAlbumIds
             ) {
                 AlbumSelectionCapabilities.from(
                     selectedItems = selectedItems,
                     inCollection = true,
-                    hasMoveToCollectionTargets = moveTargets.isNotEmpty(),
+                    hasMoveToCollectionTargets = true,
                     hiddenAlbumIds = hiddenAlbumIds,
                     lockedAlbumIds = lockedAlbumIds
                 )
@@ -654,58 +652,27 @@ fun CollectionScreen(
     }
 
     if (showMoveSelectedSheet) {
-        val destinations = remember(uiState.allCollections, uiState.selectedIds, uiState.collectionId) {
-            val blocked = buildSet {
-                add(uiState.collectionId)
-                addAll(uiState.selectedIds)
-                val childrenByParent = uiState.allCollections.groupBy { it.parentCollectionId }
-                val queue = ArrayDeque(uiState.selectedIds)
-                while (queue.isNotEmpty()) {
-                    val curr = queue.removeFirst()
-                    for (child in childrenByParent[curr].orEmpty()) {
-                        if (add(child.id)) queue.addLast(child.id)
-                    }
-                }
-            }
-            uiState.allCollections.filter { it.id !in blocked }
+        val count = uiState.selectedIds.size
+        val moveTitle = if (count == 1) {
+            val single = uiState.items.firstOrNull { it.itemId in uiState.selectedIds }
+            if (single != null) "Move \"${single.displayName}\"" else "Move 1 album"
+        } else {
+            "Move $count albums"
         }
-        ModalBottomSheet(
-            onDismissRequest = { showMoveSelectedSheet = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 20.dp)
-            ) {
-                Text(
-                    text = "Move to collection",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
-                )
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                ) {
-                    items(destinations, key = { it.id }) { dest ->
-                        ListItem(
-                            headlineContent = { Text(dest.name) },
-                            leadingContent = {
-                                Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null)
-                            },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            modifier = Modifier.clickable {
-                                viewModel.moveSelectedIntoCollection(dest.id)
-                                showMoveSelectedSheet = false
-                            }
-                        )
-                    }
-                }
+        VisualMoveToCollectionSheet(
+            title = moveTitle,
+            movingItemIds = uiState.selectedIds,
+            currentParentCollectionId = uiState.collectionId,
+            initialCollectionId = uiState.parentCollectionId,
+            allowMoveToRoot = true,
+            isUnmeteredWifi = uiState.isUnmeteredWifi,
+            showCloudBadges = uiState.showCloudBadges,
+            onDismiss = { showMoveSelectedSheet = false },
+            onConfirmMove = { destId, destName ->
+                viewModel.moveSelectedIntoCollection(destId, destName)
+                showMoveSelectedSheet = false
             }
-        }
+        )
     }
 
     AlbumOperationsHost(

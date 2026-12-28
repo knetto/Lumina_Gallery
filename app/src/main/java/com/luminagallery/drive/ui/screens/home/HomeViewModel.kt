@@ -654,7 +654,7 @@ class HomeViewModel(
         }
     }
 
-    fun moveSelectedAlbumsIntoCollection(targetCollectionId: String) {
+    fun moveSelectedAlbumsIntoCollection(targetCollectionId: String?, targetName: String? = null) {
         val selected = uiState.value.unifiedAlbumGridItems.filter { it.itemId in selectedAlbumIdsFlow.value }
         if (selected.isEmpty()) return
         viewModelScope.launch {
@@ -664,7 +664,10 @@ class HomeViewModel(
             }
             selectedAlbumIdsFlow.value = emptySet()
             forceAlbumSelectionFlow.value = false
-            if (moved > 0) snackbarFlow.value = "Moved $moved item(s) to collection"
+            if (moved > 0) {
+                val dest = targetName?.takeIf { it.isNotBlank() } ?: "collection"
+                snackbarFlow.value = "Moved $moved item(s) to $dest"
+            }
         }
     }
 

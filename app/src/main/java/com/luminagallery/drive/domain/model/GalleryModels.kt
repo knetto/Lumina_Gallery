@@ -567,6 +567,84 @@ internal object AlbumCoverGridMath {
             yDp = ((oy - ny) * safeMax).coerceIn(-safeMax, safeMax)
         )
     }
+
+    /**
+     * Computes origin-anchored radial wave indices for ALL visible child albums when a Collection
+     * or multi-subfolder Drive album opens via the cohesive growing container morph (e.g. from the
+     * bottom of the screen where per-tile 2x2 flight is intentionally disabled).
+     *
+     * Uses realistic viewport row positions (`0.18 + row * 0.22`) instead of normalizing row
+     * index against `rows - 1`, so short 1–2 row collections opened from the bottom ripple cleanly
+     * from the cards closest to the expanding folder outward instead of inverting row distances.
+     */
+    fun computeContainerOpenWaves(
+        itemGridIndices: List<Int>,
+        columns: Int,
+        originX: Float,
+        originY: Float,
+        groupEps: Float = 0.085f
+    ): Map<Int, Int> {
+        if (itemGridIndices.isEmpty()) return emptyMap()
+        val cols = columns.coerceIn(2, 5)
+        val ox = originX.coerceIn(0f, 1f)
+        val oy = originY.coerceIn(0f, 1f)
+        val safeEps = groupEps.coerceAtLeast(0f)
+
+        val entries = itemGridIndices.map { gridIdx ->
+            val row = (gridIdx / cols).coerceAtLeast(0)
+            val col = (gridIdx % cols).coerceAtLeast(0)
+            val nx = if (cols > 1) col.toFloat() / (cols - 1).toFloat() else 0.5f
+            val screenY = (0.18f + row * 0.22f).coerceAtMost(0.92f)
+            val dx = (nx - ox) * 0.58f
+            val dy = screenY - oy
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            gridIdx to dist
+        }.sortedWith(compareBy<Pair<Int, Float>> { it.second }.thenBy { it.first })
+
+        val out = LinkedHashMap<Int, Int>(entries.size)
+        var wave = 0
+        var anchorDist = entries.first().second
+        for ((gridIdx, dist) in entries) {
+            if (dist - anchorDist > safeEps) {
+                wave++
+                anchorDist = dist
+            }
+            out[gridIdx] = wave
+        }
+        return out
+    }
+
+    /**
+     * Directional slide vector (in dp) matched to the expanding container morph's momentum.
+     * For bottom-of-screen opens (`originY >= 0.55f`), every visible row glides cleanly UPWARD
+     * (`yDp > 0f`) with progressive vertical parallax fan so child cards unfold smoothly with the
+     * rising folder container rather than sliding backwards or popping in flat.
+     */
+    fun computeContainerOpenSlideDp(
+        gridIndex: Int,
+        columns: Int,
+        originX: Float,
+        originY: Float,
+        maxSlideDp: Float = 16f
+    ): OriginSlideDp {
+        val cols = columns.coerceIn(2, 5)
+        val ox = originX.coerceIn(0f, 1f)
+        val oy = originY.coerceIn(0f, 1f)
+        val row = (gridIndex / cols).coerceAtLeast(0)
+        val col = (gridIndex % cols).coerceAtLeast(0)
+        val nx = if (cols > 1) col.toFloat() / (cols - 1).toFloat() else 0.5f
+        val screenY = (0.18f + row * 0.22f).coerceAtMost(0.92f)
+        val safeMax = maxSlideDp.coerceAtLeast(0f)
+        val xLimit = safeMax * 0.55f
+        val xDp = ((ox - nx) * xLimit).coerceIn(-xLimit, xLimit)
+        val yDp = if (oy >= 0.55f) {
+            val upwardBias = ((oy - screenY).coerceAtLeast(0f) + 0.35f).coerceIn(0.35f, 1f)
+            safeMax * upwardBias
+        } else {
+            ((oy - screenY) * safeMax).coerceIn(-safeMax, safeMax)
+        }
+        return OriginSlideDp(xDp = xDp, yDp = yDp)
+    }
 }
 
 @Immutable

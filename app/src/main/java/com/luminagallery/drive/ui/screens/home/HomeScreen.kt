@@ -153,6 +153,7 @@ import com.luminagallery.drive.ui.components.HyperOsTrashConfirmSheet
 import com.luminagallery.drive.ui.components.LuminaSnackbarHost
 import com.luminagallery.drive.ui.components.MediaGridItem
 import com.luminagallery.drive.ui.components.MoveCopyToAlbumSheet
+import com.luminagallery.drive.ui.components.VisualMoveToCollectionSheet
 import com.luminagallery.drive.ui.components.MultiSelectActionBar
 import com.luminagallery.drive.ui.components.OneUiBottomNavBar
 import com.luminagallery.drive.ui.components.OneUiMotion
@@ -1540,59 +1541,31 @@ fun HomeScreen(
         )
     }
 
-    // Move selected albums into an existing collection
+    // Visual Samsung Gallery–style folder picker for moving selected albums into a collection
     if (showMoveSelectedSheet) {
-        val destinations = remember(uiState.allCollections, uiState.selectedAlbumIds) {
-            val blocked = buildSet {
-                addAll(uiState.selectedAlbumIds)
-                val childrenByParent = uiState.allCollections.groupBy { it.parentCollectionId }
-                val queue = ArrayDeque(uiState.selectedAlbumIds)
-                while (queue.isNotEmpty()) {
-                    val curr = queue.removeFirst()
-                    for (child in childrenByParent[curr].orEmpty()) {
-                        if (add(child.id)) queue.addLast(child.id)
-                    }
-                }
-            }
-            uiState.allCollections.filter { it.id !in blocked }
+        val count = uiState.selectedAlbumIds.size
+        val moveTitle = if (count == 1) {
+            val single = uiState.unifiedAlbumGridItems.firstOrNull { it.itemId in uiState.selectedAlbumIds }
+            if (single != null) "Move \"${single.displayName}\"" else "Move 1 album"
+        } else {
+            "Move $count albums"
         }
-        ModalBottomSheet(
-            onDismissRequest = { showMoveSelectedSheet = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 20.dp)
-            ) {
-                Text(
-                    text = "Move to collection",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
-                )
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                ) {
-                    items(destinations, key = { it.id }) { dest ->
-                        ListItem(
-                            headlineContent = { Text(dest.name) },
-                            leadingContent = {
-                                Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null)
-                            },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            modifier = Modifier.clickable {
-                                viewModel.moveSelectedAlbumsIntoCollection(dest.id)
-                                showMoveSelectedSheet = false
-                            }
-                        )
-                    }
+        VisualMoveToCollectionSheet(
+            title = moveTitle,
+            movingItemIds = uiState.selectedAlbumIds,
+            currentParentCollectionId = null,
+            initialCollectionId = null,
+            allowMoveToRoot = false,
+            isUnmeteredWifi = uiState.highResThumbnailsAllowed,
+            showCloudBadges = uiState.showCloudBadges,
+            onDismiss = { showMoveSelectedSheet = false },
+            onConfirmMove = { destId, destName ->
+                if (destId != null) {
+                    viewModel.moveSelectedAlbumsIntoCollection(destId, destName)
                 }
+                showMoveSelectedSheet = false
             }
-        }
+        )
     }
 
     AlbumOperationsHost(

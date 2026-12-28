@@ -704,4 +704,43 @@ class FolderExpandMorphTest {
         assertEquals(4, SidebarNavigationMath.initialScrollIndexForActiveAlbum(level, "f5"))
         assertEquals(0, SidebarNavigationMath.initialScrollIndexForActiveAlbum(level, "missing"))
     }
+
+    @Test
+    fun albumCoverGridMath_containerOpenStaggerRipplesUpwardFromBottomOrigins() {
+        val cols = 3
+        val indices9 = (0 until 9).toList()
+
+        // Bottom-right (0.85, 0.85): bottom-right card (idx 8) leads wave 0, top-left (idx 0) arrives last,
+        // and EVERY row carries smooth upward momentum (yDp > 0) with progressive parallax fan.
+        val wavesBR = AlbumCoverGridMath.computeContainerOpenWaves(indices9, cols, originX = 0.85f, originY = 0.85f)
+        assertEquals(0, wavesBR.getValue(8))
+        assertTrue("row 2 should arrive before row 0 on bottom open", wavesBR.getValue(8) < wavesBR.getValue(0))
+        assertTrue("bottom-right card should arrive before bottom-left", wavesBR.getValue(8) < wavesBR.getValue(6))
+        assertTrue("multi-wave cascade should have >= 4 distinct waves", wavesBR.values.distinct().size >= 4)
+
+        val slideRow0 = AlbumCoverGridMath.computeContainerOpenSlideDp(0, cols, originX = 0.85f, originY = 0.85f)
+        val slideRow1 = AlbumCoverGridMath.computeContainerOpenSlideDp(3, cols, originX = 0.85f, originY = 0.85f)
+        val slideRow2 = AlbumCoverGridMath.computeContainerOpenSlideDp(6, cols, originX = 0.85f, originY = 0.85f)
+        assertTrue("all rows must glide upward (yDp > 0) on bottom open", slideRow0.yDp > 0f && slideRow1.yDp > 0f && slideRow2.yDp > 0f)
+        assertTrue("upper rows fan progressively further than lower rows", slideRow0.yDp > slideRow1.yDp && slideRow1.yDp > slideRow2.yDp)
+        assertTrue("left column glides rightward from right-edge origin", slideRow0.xDp > 0f)
+
+        // Short 2-row collection (5 items) opened from bottom-center (0.5, 0.84):
+        // Row 1 MUST still glide upward (yDp > 0), NOT inverted downward!
+        val indices5 = (0 until 5).toList()
+        val wavesShort = AlbumCoverGridMath.computeContainerOpenWaves(indices5, cols, originX = 0.50f, originY = 0.84f)
+        assertEquals(0, wavesShort.getValue(4)) // row 1 col 1 is closest to bottom-center
+        assertTrue(wavesShort.getValue(4) < wavesShort.getValue(0))
+        for (idx in indices5) {
+            val s = AlbumCoverGridMath.computeContainerOpenSlideDp(idx, cols, originX = 0.50f, originY = 0.84f)
+            assertTrue("short collection idx=$idx must glide upward on bottom open (got ${s.yDp})", s.yDp > 0f)
+        }
+
+        // Bottom-left (0.15, 0.82): bottom-left card (idx 6) leads wave 0, right column fans leftward (xDp < 0)
+        val wavesBL = AlbumCoverGridMath.computeContainerOpenWaves(indices9, cols, originX = 0.15f, originY = 0.82f)
+        assertEquals(0, wavesBL.getValue(6))
+        assertTrue(wavesBL.getValue(6) < wavesBL.getValue(2))
+        val slideRightCol = AlbumCoverGridMath.computeContainerOpenSlideDp(2, cols, originX = 0.15f, originY = 0.82f)
+        assertTrue("right column glides from left-edge origin (xDp < 0) and upward (yDp > 0)", slideRightCol.xDp < 0f && slideRightCol.yDp > 0f)
+    }
 }

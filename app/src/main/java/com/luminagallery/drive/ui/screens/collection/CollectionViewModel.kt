@@ -250,7 +250,7 @@ class CollectionViewModel(
         }
     }
 
-    fun moveSelectedIntoCollection(targetCollectionId: String) {
+    fun moveSelectedIntoCollection(targetCollectionId: String?, targetName: String? = null) {
         val selected = uiState.value.items.filter { it.itemId in selectedIdsFlow.value }
         if (selected.isEmpty()) return
         viewModelScope.launch {
@@ -259,7 +259,10 @@ class CollectionViewModel(
                 if (organizationRepository.moveItemIntoCollection(it, targetCollectionId)) count++
             }
             selectedIdsFlow.value = emptySet()
-            if (count > 0) snackbarFlow.value = "Moved $count item(s)"
+            if (count > 0) {
+                val dest = targetName?.takeIf { it.isNotBlank() } ?: if (targetCollectionId == null) "Albums" else null
+                snackbarFlow.value = if (dest != null) "Moved $count item(s) to $dest" else "Moved $count item(s)"
+            }
         }
     }
 

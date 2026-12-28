@@ -136,6 +136,14 @@ fun DraggableAlbumGrid(
     staggerState: LuminaStaggerState? = null,
     staggerSkipIds: Set<String> = emptySet(),
     staggerInitialDelayMs: Long = 45L,
+    staggerStepMs: Long = 20L,
+    staggerMaxSteps: Int = 6,
+    staggerMaxSlideDp: Float = 6f,
+    staggerStartScale: Float = 0.96f,
+    staggerDurationMs: Int = 240,
+    staggerFadeFraction: Float = 1f,
+    staggerEasing: androidx.compose.animation.core.Easing = OneUiMotion.MorphOpenEasing,
+    useContainerOpenStagger: Boolean = false,
     staggerOrigin: TransformOrigin = TransformOrigin.Center,
     modifier: Modifier = Modifier,
     gridState: LazyGridState = rememberLazyGridState()
@@ -376,29 +384,56 @@ fun DraggableAlbumGrid(
         }
     }
 
-    val leftoverWaveById = remember(workingItems, staggerSkipIds, staggerState, safeColumns, staggerOrigin) {
+    val leftoverWaveById = remember(
+        workingItems,
+        staggerSkipIds,
+        staggerState,
+        safeColumns,
+        staggerOrigin,
+        useContainerOpenStagger,
+        staggerMaxSlideDp
+    ) {
         if (staggerState == null) {
             emptyMap()
         } else {
             val leftoverIndices = workingItems.indices.filter { workingItems[it].itemId !in staggerSkipIds }
-            val wavesByIdx = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareLeftoverWaves(
-                leftoverGridIndices = leftoverIndices,
-                columns = safeColumns,
-                totalItems = workingItems.size,
-                originX = staggerOrigin.pivotFractionX,
-                originY = staggerOrigin.pivotFractionY
-            )
+            val wavesByIdx = if (useContainerOpenStagger) {
+                com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeContainerOpenWaves(
+                    itemGridIndices = leftoverIndices,
+                    columns = safeColumns,
+                    originX = staggerOrigin.pivotFractionX,
+                    originY = staggerOrigin.pivotFractionY
+                )
+            } else {
+                com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareLeftoverWaves(
+                    leftoverGridIndices = leftoverIndices,
+                    columns = safeColumns,
+                    totalItems = workingItems.size,
+                    originX = staggerOrigin.pivotFractionX,
+                    originY = staggerOrigin.pivotFractionY
+                )
+            }
             buildMap(leftoverIndices.size) {
                 for (gridIdx in leftoverIndices) {
                     val item = workingItems[gridIdx]
-                    val slide = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareSlideDp(
-                        gridIndex = gridIdx,
-                        columns = safeColumns,
-                        totalItems = workingItems.size,
-                        originX = staggerOrigin.pivotFractionX,
-                        originY = staggerOrigin.pivotFractionY,
-                        maxSlideDp = 6f
-                    )
+                    val slide = if (useContainerOpenStagger) {
+                        com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeContainerOpenSlideDp(
+                            gridIndex = gridIdx,
+                            columns = safeColumns,
+                            originX = staggerOrigin.pivotFractionX,
+                            originY = staggerOrigin.pivotFractionY,
+                            maxSlideDp = staggerMaxSlideDp
+                        )
+                    } else {
+                        com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareSlideDp(
+                            gridIndex = gridIdx,
+                            columns = safeColumns,
+                            totalItems = workingItems.size,
+                            originX = staggerOrigin.pivotFractionX,
+                            originY = staggerOrigin.pivotFractionY,
+                            maxSlideDp = staggerMaxSlideDp
+                        )
+                    }
                     put(item.itemId, (wavesByIdx[gridIdx] ?: 0) to slide)
                 }
             }
@@ -527,13 +562,15 @@ fun DraggableAlbumGrid(
                         index = leftoverWave,
                         state = staggerState,
                         initialDelayMs = staggerInitialDelayMs,
-                        stepMs = 20L,
-                        maxSteps = 6,
-                        maxAnimatedIndex = 12,
+                        stepMs = staggerStepMs,
+                        maxSteps = staggerMaxSteps,
+                        maxAnimatedIndex = (staggerMaxSteps + 6).coerceAtLeast(12),
                         slideX = slide.xDp.dp,
                         slideY = slide.yDp.dp,
-                        startScale = 0.96f,
-                        durationMs = 240
+                        startScale = staggerStartScale,
+                        durationMs = staggerDurationMs,
+                        easing = staggerEasing,
+                        fadeFraction = staggerFadeFraction
                     )
                 } else {
                     Modifier

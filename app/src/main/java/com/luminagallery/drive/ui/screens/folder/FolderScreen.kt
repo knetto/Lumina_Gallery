@@ -177,6 +177,7 @@ import com.luminagallery.drive.ui.components.MediaGridShimmer
 import com.luminagallery.drive.ui.components.SYSTEM_EDGE_BACK_GUARD_DP
 import com.luminagallery.drive.ui.components.isInSystemEdgeBackZone
 import com.luminagallery.drive.ui.components.MoveCopyToAlbumSheet
+import com.luminagallery.drive.ui.components.VisualMoveToCollectionSheet
 import com.luminagallery.drive.ui.components.MultiSelectActionBar
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
@@ -229,23 +230,58 @@ fun FolderScreen(
     val openOrigin = remember(uiState.folderId) {
         originTracker.originFor(uiState.folderId)
     }
-    val usePerTileCollageOpen = remember(openOrigin) {
-        CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
-    }
-    val expandingHeroSubfolderIds = remember(uiState.folderId, usePerTileCollageOpen) {
-        if (!usePerTileCollageOpen) {
-            emptySet()
+    val collageHeroSubfolderIds = remember(uiState.folderId) {
+        val previews = (originTracker.albumCoverFor(uiState.folderId) as? AlbumCoverMorphInfo.Collage)
+            ?.previews
+            .orEmpty()
+        val ids = previews.mapNotNull { it.sourceAlbumId }.take(4)
+        if (previews.size in 2..4 && ids.size == previews.size && ids.toSet().size == ids.size) {
+            ids.toSet()
         } else {
-            (originTracker.albumCoverFor(uiState.folderId) as? AlbumCoverMorphInfo.Collage)
-                ?.previews
-                ?.mapNotNull { it.sourceAlbumId }
-                ?.toSet()
-                .orEmpty()
+            emptySet()
         }
     }
-    val subfolderStaggerState = rememberLuminaStaggerState(uiState.folderId, windowMs = 520L)
-    val leftoverSubfolderWaveById = remember(uiState.subfolders, expandingHeroSubfolderIds, uiState.albumGridColumns, openOrigin) {
-        if (expandingHeroSubfolderIds.isEmpty()) {
+    val usePerTileCollageOpen = remember(openOrigin, collageHeroSubfolderIds) {
+        collageHeroSubfolderIds.isNotEmpty() &&
+            CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
+    }
+    val expandingHeroSubfolderIds = remember(usePerTileCollageOpen, collageHeroSubfolderIds) {
+        if (usePerTileCollageOpen) collageHeroSubfolderIds else emptySet()
+    }
+    val useContainerOpenSubfolderStagger = !usePerTileCollageOpen && uiState.subfolders.isNotEmpty()
+    val subfolderStaggerState = rememberLuminaStaggerState(uiState.folderId, windowMs = 560L)
+    val leftoverSubfolderWaveById = remember(
+        uiState.subfolders,
+        expandingHeroSubfolderIds,
+        useContainerOpenSubfolderStagger,
+        uiState.albumGridColumns,
+        openOrigin
+    ) {
+        if (uiState.subfolders.isEmpty()) {
+            emptyMap()
+        } else if (useContainerOpenSubfolderStagger) {
+            val cols = uiState.albumGridColumns.coerceIn(2, 5)
+            val allIndices = uiState.subfolders.indices.toList()
+            val wavesByIdx = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeContainerOpenWaves(
+                itemGridIndices = allIndices,
+                columns = cols,
+                originX = openOrigin.pivotFractionX,
+                originY = openOrigin.pivotFractionY
+            )
+            buildMap(allIndices.size) {
+                for (gridIdx in allIndices) {
+                    val sub = uiState.subfolders[gridIdx]
+                    val slide = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeContainerOpenSlideDp(
+                        gridIndex = gridIdx,
+                        columns = cols,
+                        originX = openOrigin.pivotFractionX,
+                        originY = openOrigin.pivotFractionY,
+                        maxSlideDp = 16f
+                    )
+                    put(sub.id, (wavesByIdx[gridIdx] ?: 0) to slide)
+                }
+            }
+        } else if (expandingHeroSubfolderIds.isEmpty()) {
             emptyMap()
         } else {
             val cols = uiState.albumGridColumns.coerceIn(2, 5)
@@ -1400,20 +1436,22 @@ fun FolderScreen(
                                                                 val folder = entry.folders.getOrNull(col)
                                                                 if (folder != null) {
                                                                     val leftoverInfo = leftoverSubfolderWaveById[folder.id]
-                                                                    val subStaggerMod = if (expandingHeroSubfolderIds.isNotEmpty() && leftoverInfo != null) {
+                                                                    val subStaggerMod = if ((expandingHeroSubfolderIds.isNotEmpty() || useContainerOpenSubfolderStagger) && leftoverInfo != null) {
                                                                         val (leftoverWave, slide) = leftoverInfo
                                                                         Modifier.luminaStaggeredReveal(
                                                                             key = "sub_leftover_${folder.id}",
                                                                             index = leftoverWave,
                                                                             state = subfolderStaggerState,
-                                                                            initialDelayMs = 45L,
-                                                                            stepMs = 20L,
-                                                                            maxSteps = 6,
-                                                                            maxAnimatedIndex = 12,
+                                                                            initialDelayMs = if (useContainerOpenSubfolderStagger) 36L else 45L,
+                                                                            stepMs = if (useContainerOpenSubfolderStagger) 26L else 20L,
+                                                                            maxSteps = if (useContainerOpenSubfolderStagger) 7 else 6,
+                                                                            maxAnimatedIndex = 13,
                                                                             slideX = slide.xDp.dp,
                                                                             slideY = slide.yDp.dp,
-                                                                            startScale = 0.96f,
-                                                                            durationMs = 240
+                                                                            startScale = if (useContainerOpenSubfolderStagger) 0.91f else 0.96f,
+                                                                            durationMs = if (useContainerOpenSubfolderStagger) 285 else 240,
+                                                                            easing = if (useContainerOpenSubfolderStagger) OneUiMotion.WaterfallEasing else OneUiMotion.MorphOpenEasing,
+                                                                            fadeFraction = if (useContainerOpenSubfolderStagger) 0.62f else 1f
                                                                         )
                                                                     } else {
                                                                         Modifier
@@ -1997,69 +2035,34 @@ fun FolderScreen(
     }
 
     pendingMoveToCollectionItem?.let { item ->
-        val destinations = remember(allCollections, item) {
-            when (item) {
-                is AlbumGridItem.AlbumEntry -> allCollections
-                is AlbumGridItem.CollectionEntry -> {
-                    val blocked = buildSet {
-                        add(item.id)
-                        val childrenByParent = allCollections.groupBy { it.parentCollectionId }
-                        val queue = ArrayDeque(listOf(item.id))
-                        while (queue.isNotEmpty()) {
-                            val curr = queue.removeFirst()
-                            for (child in childrenByParent[curr].orEmpty()) {
-                                if (add(child.id)) queue.addLast(child.id)
-                            }
-                        }
-                    }
-                    allCollections.filter { it.id !in blocked }
-                }
-            }
-        }
-        ModalBottomSheet(
-            onDismissRequest = { pendingMoveToCollectionItem = null },
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 20.dp)
-            ) {
-                Text(
-                    text = "Move to collection",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 12.dp)
+        val itemParentId = remember(item) {
+            (item as? AlbumGridItem.CollectionEntry)?.parentCollectionId
+                ?: com.luminagallery.drive.ui.components.VisualAlbumPickerMath.findParentCollectionId(
+                    appContainer.albumOrganizationRepository.currentSidebarTree(),
+                    item.itemId
                 )
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                ) {
-                    items(destinations, key = { it.id }) { dest ->
-                        ListItem(
-                            headlineContent = { Text(dest.name) },
-                            leadingContent = {
-                                Icon(Icons.AutoMirrored.Rounded.DriveFileMove, contentDescription = null)
-                            },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                            modifier = Modifier.clickable {
-                                scope.launch {
-                                    val moved = appContainer.albumOrganizationRepository
-                                        .moveItemIntoCollection(item, dest.id)
-                                    viewModel.showMessage(
-                                        if (moved) "Moved \"${item.displayName}\" to ${dest.name}"
-                                        else "Cannot move a collection inside itself"
-                                    )
-                                }
-                                pendingMoveToCollectionItem = null
-                            }
-                        )
-                    }
-                }
-            }
         }
+        VisualMoveToCollectionSheet(
+            title = "Move \"${item.displayName}\"",
+            movingItemIds = setOf(item.itemId),
+            currentParentCollectionId = itemParentId,
+            initialCollectionId = itemParentId,
+            allowMoveToRoot = itemParentId != null,
+            isUnmeteredWifi = uiState.isUnmeteredWifi,
+            showCloudBadges = uiState.showCloudBadges,
+            onDismiss = { pendingMoveToCollectionItem = null },
+            onConfirmMove = { destId, destName ->
+                scope.launch {
+                    val moved = appContainer.albumOrganizationRepository
+                        .moveItemIntoCollection(item, destId)
+                    viewModel.showMessage(
+                        if (moved) "Moved \"${item.displayName}\" to $destName"
+                        else "Cannot move a collection inside itself"
+                    )
+                }
+                pendingMoveToCollectionItem = null
+            }
+        )
     }
 
     pendingRenameCollection?.let { (colId, currentName) ->
