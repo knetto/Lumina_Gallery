@@ -4442,41 +4442,17 @@ object FaceClusteringEngine {
         val wideRow = RecognitionRecovery.wideRowMembers(faces)
         val connectedGroupMemberIds = computeConnectedGroupMemberIds(faces, anyHasNoForegroundSubject, maxPhotoSaliency)
         val fFormationMemberIds = computeFFormationCohesionIds(faces)
-        val isCoherentGroupScene = isPosedMultiRowGroupPhoto ||
-            isUniformSoleSubjectProfileRow ||
-            isSalientCompactSoleSubjectGroup ||
-            isPrivateHomeGathering ||
-            selfieCompanionIds.isNotEmpty() ||
-            (!crowdBlocksWeakGroup &&
-                connectedGroupMemberIds.size >= 3 &&
-                connectedGroupMemberIds.size.toFloat() / faces.size.toFloat() >= 0.50f) ||
-            (!crowdBlocksWeakGroup &&
-                faces.size >= 4 && coherentForegroundMembers >= 4 &&
-                coherentForegroundMembers.toFloat() / faces.size.toFloat() >= 0.50f) ||
-            run {
-                // Close 2..6-face foreground group selfie resilience (e.g. border-clipped friend + sunglasses):
-                // compare vertical face heights so clipped width doesn't break the COHERENT_GROUP check!
-                if (crowdBlocksWeakGroup || faces.size !in 2..6) return@run false
-                val fgFaces = faces.filter { f ->
-                    f.inForegroundDepthPlane &&
-                        (f.aiDepthScore < 0f || f.aiDepthScore >= 0.45f || f.aiSubjectSaliency >= 0.48f) &&
-                        f.box.height >= 0.08f
-                }
-                if (fgFaces.size < 3) return@run false
-                val minH = fgFaces.minOf { it.box.height }
-                val maxH = fgFaces.maxOf { it.box.height }.coerceAtLeast(1e-4f)
-                (minH / maxH) >= 0.45f && fgFaces.maxOf { it.box.height } >= 0.14f
-            }
         val maxScenePersonCount = faces.maxOf { it.scenePersonCount }
         val anyFrontSelfie = faces.any { it.isFrontCameraSelfie }
         val faceToBodyRatio = if (maxScenePersonCount > 0) faces.size.toFloat() / maxScenePersonCount.toFloat() else 1f
-        val coherentGroupProtectsFromWideCrowdPhoto = !anyHasNoForegroundSubject &&
-            !crowdBlocksWeakGroup &&
-            clusteredFaceCount >= 4 &&
-            (wideCameraFacingMediumCount.toFloat() / faces.size.toFloat() >= 0.50f ||
-                (bodyBackedClearGroupCount >= 4 &&
-                    semiFrontalSubstantialCount >= 4 &&
-                    bodyBackedClearGroupCount.toFloat() / faces.size.toFloat() >= 0.50f))
+        // Count crisp frontal faces for sparse-crowd detection so a blurry foreground passerby
+        // (e.g. a motion-blurred parade figure whose yaw wobbles from 23° to 21.8° at sharp=6.1)
+        // never falsely turns an unposed crowd into a posed group, while sharp low-saliency
+        // subjects in dark bars/indoor scenes still count as frontal subjects!
+        val crispFrontalCrowdCount = faces.count {
+            it.absEulerY <= 22f &&
+                (it.sharpnessScore <= 0f || it.sharpnessScore >= 9.0f)
+        }
         // Standing full-body subjects in landscape photos occupy ~50-90% of vertical frame height
         // while their head spans only ~2.5-5.0% of frame width (~7.5 heads tall).
         val prominentFullBodySubjectCount = faces.count { f ->
@@ -4505,6 +4481,55 @@ object FaceClusteringEngine {
                     it.yoloPersonScore >= 0.85f &&
                     it.box.width >= 0.060f)
         }
+        // Telephoto street/parade crowd split across a large 3D depth chasm: foreground figures
+        // right at the camera (`aiDepthScore >= 0.75`) crossing in front of background spectators
+        // (`aiDepthScore <= 0.44`) with 7+ YOLO people and fewer than half crisp frontal faces.
+        // Prevents wide RMBG saliency bleed from misclassifying a street parade as a COHERENT_GROUP!
+        val isDepthSplitStreetCrowd = maxScenePersonCount >= 7 &&
+            faces.size in 4..8 &&
+            faceToBodyRatio <= 0.75f &&
+            maxRelWidth < 0.105f &&
+            !anyFrontSelfie &&
+            !isPosedMultiRowGroupPhoto &&
+            !isUniformSoleSubjectProfileRow &&
+            !isPrivateHomeGathering &&
+            crispFrontalCrowdCount * 2 < faces.size &&
+            !hasIntentionalHeroSubjectInCrowd &&
+            faces.any { it.aiDepthScore >= 0.75f } &&
+            faces.count { it.aiDepthScore in 0f..0.44f } * 2 >= faces.size
+        val effectiveCrowdBlocksWeakGroup = crowdBlocksWeakGroup || isDepthSplitStreetCrowd
+        val isCoherentGroupScene = isPosedMultiRowGroupPhoto ||
+            isUniformSoleSubjectProfileRow ||
+            isSalientCompactSoleSubjectGroup ||
+            isPrivateHomeGathering ||
+            selfieCompanionIds.isNotEmpty() ||
+            (!effectiveCrowdBlocksWeakGroup &&
+                connectedGroupMemberIds.size >= 3 &&
+                connectedGroupMemberIds.size.toFloat() / faces.size.toFloat() >= 0.50f) ||
+            (!effectiveCrowdBlocksWeakGroup &&
+                faces.size >= 4 && coherentForegroundMembers >= 4 &&
+                coherentForegroundMembers.toFloat() / faces.size.toFloat() >= 0.50f) ||
+            run {
+                // Close 2..6-face foreground group selfie resilience (e.g. border-clipped friend + sunglasses):
+                // compare vertical face heights so clipped width doesn't break the COHERENT_GROUP check!
+                if (effectiveCrowdBlocksWeakGroup || faces.size !in 2..6) return@run false
+                val fgFaces = faces.filter { f ->
+                    f.inForegroundDepthPlane &&
+                        (f.aiDepthScore < 0f || f.aiDepthScore >= 0.45f || f.aiSubjectSaliency >= 0.48f) &&
+                        f.box.height >= 0.08f
+                }
+                if (fgFaces.size < 3) return@run false
+                val minH = fgFaces.minOf { it.box.height }
+                val maxH = fgFaces.maxOf { it.box.height }.coerceAtLeast(1e-4f)
+                (minH / maxH) >= 0.45f && fgFaces.maxOf { it.box.height } >= 0.14f
+            }
+        val coherentGroupProtectsFromWideCrowdPhoto = !anyHasNoForegroundSubject &&
+            !effectiveCrowdBlocksWeakGroup &&
+            clusteredFaceCount >= 4 &&
+            (wideCameraFacingMediumCount.toFloat() / faces.size.toFloat() >= 0.50f ||
+                (bodyBackedClearGroupCount >= 4 &&
+                    semiFrontalSubstantialCount >= 4 &&
+                    bodyBackedClearGroupCount.toFloat() / faces.size.toFloat() >= 0.50f))
         val sparseCrowdOfBacks = !anyHasNoForegroundSubject &&
             maxScenePersonCount >= 6 &&
             (faces.size <= 2 ||
@@ -4513,7 +4538,7 @@ object FaceClusteringEngine {
                 (maxScenePersonCount >= 7 &&
                     faceToBodyRatio <= 0.75f &&
                     maxRelWidth < 0.105f &&
-                    faces.count { it.absEulerY <= 22f } * 2 < faces.size &&
+                    crispFrontalCrowdCount * 2 < faces.size &&
                     !hasIntentionalHeroSubjectInCrowd))
         val unposedDenseCrowd = !coherentGroupProtectsFromWideCrowdPhoto &&
             prominentFullBodySubjectCount < 2 &&
@@ -19810,9 +19835,14 @@ object FaceClusteringEngine {
             if (c.isNamedOrFavorited || c.isUserConfirmed) continue
             if (c.ageBand == FaceAgeBand.INFANT_OR_TODDLER) continue
             if (!isArcFace512(c.embedding.size)) continue
-            // Protect explicit Qwen Pass-2 rescues (unless in a crowd/stage venue) and high-confidence Pass-1 subjects.
+            val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
+            val relH = (c.bboxBottom - c.bboxTop).coerceAtLeast(0f)
+            // Protect explicit Qwen Pass-2 rescues (unless in a crowd/stage venue) and high-confidence Pass-1 subjects
+            // (never shield uncorroborated crowd/parade strangers who have zero known companions in the photo).
             if (c.isVlmRescuedSubject && !c.isCrowdOrStageOrVenueScene) continue
-            if (c.roleProb >= 0.72f && !c.isDegradedNoDrift) continue
+            if (c.roleProb >= 0.72f && !c.isDegradedNoDrift &&
+                !(c.isCrowdOrStageOrVenueScene && !c.hasKnownCoOccurringPerson && relW < 0.115f)
+            ) continue
             val loneLowRoleProbLeak = c.photoActiveFaceCount == 1 &&
                 c.roleProb in 0f..0.42f &&
                 !c.isVlmRescuedSubject &&
@@ -19820,8 +19850,6 @@ object FaceClusteringEngine {
             val borderlineSingleShotRoleProb = c.roleProb in 0f..0.64f &&
                 !c.isVlmRescuedSubject &&
                 !c.ageBand.isYouth
-            val relW = (c.bboxRight - c.bboxLeft).coerceAtLeast(0f)
-            val relH = (c.bboxBottom - c.bboxTop).coerceAtLeast(0f)
             val borderClipped = c.bboxLeft <= 0.025f || c.bboxRight >= 0.975f
             val isTallBorderCompanion = borderClipped && relH >= 0.10f && c.qualityScore >= 0.48f
             val isSmallBorderSliver = borderClipped && !isTallBorderCompanion &&

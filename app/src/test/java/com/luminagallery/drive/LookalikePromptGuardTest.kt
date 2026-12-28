@@ -413,7 +413,35 @@ class LookalikePromptGuardTest {
                 hasKnownPersonInPhoto = false
             )
         )
-        // Sinterklaas street parade: 3 spectators with 7 YOLO people in scene (`scenePersonCount = 7`), 0 known people -> BLOCKED!
+        // Sinterklaas street parade: 3 spectators with 7 YOLO people in scene (`scenePersonCount = 7`), 0 known people -> BLOCKED
+        // on BOTH auto-scan AND explicit manual Rescan!
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 3,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 60f,
+                relWidth = 0.062f,
+                maxForegroundRelWidth = 0.075f,
+                quality = 0.43f,
+                rawFeatureNorm = 21.2f,
+                juryRealHumanProb = 0.94f,
+                roleProb = 0.93f,
+                isManualUserRescan = true,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 3,
+                scenePersonCount = 7,
+                hasKnownPersonInPhoto = false
+            )
+        )
         assertFalse(
             SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
                 smallGroupForegroundCount = 3,

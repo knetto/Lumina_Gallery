@@ -12452,6 +12452,7 @@ class SmartRecognitionManager(
         val effectiveHasGroupEvidence: Boolean = false,
         val sceneForegroundDepth: Float = -1f,
         val hasDominantPetOrNonFace: Boolean = false,
+        val isAnonymousCrowdSceneCue: Boolean = false,
         val salienceInputs: List<FaceClusteringEngine.FaceSalienceInput> = emptyList()
     )
 
@@ -13235,6 +13236,7 @@ class SmartRecognitionManager(
             isManualUserRescan = isManualUserRescan,
             sceneForegroundDepth = salienceResult.sceneForegroundDepth,
             hasDominantPetOrNonFaceScene = salienceResult.hasDominantPetOrNonFace,
+            isAnonymousCrowdSceneCue = salienceResult.isAnonymousCrowdSceneCue,
             photoDHash64 = photoDHash64,
             isFrontCameraSelfie = exifSignals.isFrontCameraSelfie,
             videoFrameIndex = videoFrameIndex,
@@ -16023,6 +16025,9 @@ class SmartRecognitionManager(
             dedupedPrepared.any { pf ->
                 val effW = maxOf(pf.box.width, pf.unclippedRelWidth)
                 !pf.isDepictedIdentityOnly &&
+                    !pf.isSideProfileOnly &&
+                    pf.absEulerY <= 44f &&
+                    !(pf.box.centerY >= 0.82f && pf.matchedPersonHeight < 0.25f) &&
                     pf.aiSubjectSaliency in 0f..0.35f &&
                     pf.yoloPersonScore >= 0.45f &&
                     (effW >= 0.09f ||
@@ -16919,16 +16924,22 @@ class SmartRecognitionManager(
                 val crowdM = crowdSceneMargin ?: 0f
                 val preparedByIdx = dedupedPrepared.associateBy { it.faceIndex }
                 val isDenseCrowdSceneFlag = isAnonymousCrowdSceneCue || crowdM >= 0.015f || preSrsInputs.size >= 16
+                val hasWholeCrowdMlCue = wholePhotoMlLabels.any { (lbl, sc) -> sc >= 0.70f && lbl.equals("Crowd", true) }
                 // Unanimous scene-wide SRS5/SRS4 consensus on non-crowd group photos (e.g. wide indoor
                 // family living-room gatherings misflagged by pre-SRS unposedDenseCrowd heuristic).
                 val srsSceneConsensusGroup = effectiveHasGroupEvidence &&
+                    !hasWholeCrowdMlCue &&
                     !isAnonymousCrowdSceneCue &&
                     !isStagePerformerSceneCue &&
                     !isLandmarkOrScenicNonPortraitScene &&
+                    crowdM < 0.005f &&
                     preSrsInputs.size >= 4 &&
+                    preSrsInputs.count {
+                        it.absEulerY <= 30f && (it.sharpnessScore <= 0f || it.sharpnessScore >= 9.0f)
+                    } * 2 >= preSrsInputs.size &&
                     preSrsInputs.indices.count { srs2Probs[it] >= 0.78f } * 4 >= preSrsInputs.size * 3
                 val maxSceneFaceSal = preSrsInputs.maxOfOrNull { it.aiSubjectSaliency } ?: -1f
-                val hasWholeCrowdMlCue = wholePhotoMlLabels.any { (lbl, sc) -> sc >= 0.70f && lbl.equals("Crowd", true) }
+                val maxSceneFaceDepth = preSrsInputs.mapNotNull { it.aiDepthScore.takeIf { d -> d >= 0f } }.maxOrNull() ?: -1f
                 // Zero-cost post-MAP SigLIP 2 behavioral micro-prompts + semantic subject centrality
                 val wholePhotoVecForCent = imagePatchGrid?.pooled
                 val behavByIdx = HashMap<Int, Pair<Float, Float>>(preSrsInputs.size)
@@ -17245,10 +17256,38 @@ class SmartRecognitionManager(
                         inp.box.width >= 0.095f &&
                         inp.rawFeatureNorm >= 21.0f &&
                         inp.sharpnessScore >= 16.0f
+                    val isForegroundCrowdSubjectForSrs = !hasWholeCrowdMlCue &&
+                        !isAnonymousCrowdSceneCue &&
+                        !isStagePerformerSceneCue &&
+                        crowdM < 0.008f &&
+                        inp.absEulerY <= 30f &&
+                        inp.box.width >= 0.055f &&
+                        inp.matchedPersonHeight >= 0.30f &&
+                        hasCrowdSubjectSaliency &&
+                        (inp.aiDepthScore < 0f || (inp.aiDepthScore >= 0.50f &&
+                            (maxSceneFaceDepth < 0f || (maxSceneFaceDepth - inp.aiDepthScore) <= 0.28f)))
                     val canOverrideCrowd = !curDec.isAnonymousCrowd ||
-                        (roleProb >= 0.82f && inp.box.width >= 0.055f && inp.matchedPersonHeight >= 0.30f && hasCrowdSubjectSaliency) ||
+                        (inp.knownCompanionPrior >= 0.75f && roleProb >= 0.72f && inp.box.width >= 0.045f) ||
+                        (roleProb >= 0.82f && isForegroundCrowdSubjectForSrs) ||
                         (isGiantForegroundBody && roleProb >= 0.72f) ||
                         (srsSceneConsensusGroup && roleProb >= 0.72f)
+                    val dwarfedBehindLargerFgBodies = (curDec.isDistantBystander &&
+                        curDec.sceneType == FaceClusteringEngine.PhotoSceneType.NON_FACE_MAIN_SUBJECT &&
+                        inp.hasLargerNonFaceForegroundPerson &&
+                        inp.knownCompanionPrior < 0.75f &&
+                        inp.box.width < 0.056f &&
+                        inp.matchedPersonHeight < 0.36f &&
+                        (inp.aiDepthScore < 0f || inp.aiDepthScore <= 0.45f) &&
+                        (preSrsInputs.size <= 2 || crowdM >= 0.005f)) ||
+                        (preSrsInputs.size <= 2 &&
+                            inp.scenePersonCount >= 5 &&
+                            inp.knownCompanionPrior < 0.75f &&
+                            inp.box.width < 0.050f &&
+                            inp.matchedPersonHeight < 0.35f &&
+                            (inp.aiDepthScore < 0f || inp.aiDepthScore <= 0.44f) &&
+                            (crowdM >= 0.010f ||
+                                (inp.sceneForegroundDepth >= 0.55f &&
+                                    inp.aiDepthScore in 0f..(inp.sceneForegroundDepth - 0.22f))))
                     val zeroSaliencyExhibitCrowd = maxSceneFaceSal in 0f..0.12f &&
                         !curDec.isPosedGroupMember &&
                         inp.box.width < 0.075f &&
@@ -17282,6 +17321,7 @@ class SmartRecognitionManager(
                         (!pf.isMaskedOrHeavilyOccluded || clearFalseMask) &&
                         !pf.isDepictedIdentityOnly &&
                         !behindDomObj &&
+                        !dwarfedBehindLargerFgBodies &&
                         !zeroSaliencyExhibitCrowd &&
                         !distantStagePerformerBlocked &&
                         canOverrideCrowd &&
@@ -17645,6 +17685,7 @@ class SmartRecognitionManager(
             effectiveHasGroupEvidence = effectiveHasGroupEvidence,
             sceneForegroundDepth = sceneForegroundDepth,
             hasDominantPetOrNonFace = hasDominantPetOrNonFace,
+            isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
             salienceInputs = salienceInputs
         )
     }
@@ -17681,6 +17722,7 @@ class SmartRecognitionManager(
         isManualUserRescan: Boolean = false,
         sceneForegroundDepth: Float = -1f,
         hasDominantPetOrNonFaceScene: Boolean = false,
+        isAnonymousCrowdSceneCue: Boolean = false,
         photoDHash64: Long = 0L,
         isFrontCameraSelfie: Boolean = false,
         videoFrameIndex: Int = 0,
@@ -18574,7 +18616,8 @@ class SmartRecognitionManager(
                         wouldShowInViewer = wouldShowInViewer,
                         totalPhotoFaceCount = totalPhotoFaceCount,
                         scenePersonCount = scenePersonCount,
-                        hasKnownPersonInPhoto = hasKnownPersonInPhoto
+                        hasKnownPersonInPhoto = hasKnownPersonInPhoto,
+                        isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue
                     )
                     if (smallGroupEligible) {
                         smallGroupRescuedFaceIndices.add(pf.faceIndex)
@@ -29699,17 +29742,22 @@ class SmartRecognitionManager(
             val toks = csv.split(',').map { it.trim().lowercase(java.util.Locale.ROOT) }
             toks.any { it == "crowd" } && toks.none { it in strictVenueTokens }
         }
-        val posedGroupOverridesCrowdItemIds = if (crowdLabelOnlyLargeGroupIds.isNotEmpty() && semanticSearchEngine.isAvailable) {
-            val overrides = HashSet<String>()
-            for (chunk in crowdLabelOnlyLargeGroupIds.chunked(400)) {
+        val posedGroupOverridesCrowdItemIds = HashSet<String>()
+        val sigLipCrowdItemIds = HashSet<String>()
+        if (singletonItemIds.isNotEmpty() && semanticSearchEngine.isAvailable) {
+            val crowdLabelOnlySet = crowdLabelOnlyLargeGroupIds.toHashSet()
+            for (chunk in singletonItemIds.chunked(400)) {
                 for (row in smartDao.getSemanticEmbeddingsForItems(chunk)) {
                     val margin = semanticSearchEngine.evaluateAnonymousCrowdSceneMarginFromBlob(row.semanticEmbeddingBlob)
-                    if (margin != null && margin <= -0.015f) overrides.add(row.itemId)
+                    if (margin != null) {
+                        if (row.itemId in crowdLabelOnlySet && margin <= -0.015f) {
+                            posedGroupOverridesCrowdItemIds.add(row.itemId)
+                        } else if (margin >= 0.015f) {
+                            sigLipCrowdItemIds.add(row.itemId)
+                        }
+                    }
                 }
             }
-            overrides
-        } else {
-            emptySet()
         }
         val personById = singletonPersons.associateBy { it.personId }
         val faceById = singletonFaces.associateBy { it.faceId }
@@ -29722,7 +29770,8 @@ class SmartRecognitionManager(
             val rawCrowdVenue = csv.isNotBlank() && csv.split(',').any {
                 it.trim().lowercase(java.util.Locale.ROOT) in crowdVenueTokens
             }
-            val isCrowdVenue = rawCrowdVenue && f.itemId !in posedGroupOverridesCrowdItemIds
+            val isCrowdVenue = (rawCrowdVenue && f.itemId !in posedGroupOverridesCrowdItemIds) ||
+                f.itemId in sigLipCrowdItemIds
             FaceClusteringEngine.SingleShotBystanderCandidate(
                 personId = pid,
                 faceId = f.faceId,
@@ -38553,16 +38602,25 @@ class SmartRecognitionManager(
             wouldShowInViewer: Boolean = false,
             totalPhotoFaceCount: Int = smallGroupForegroundCount,
             scenePersonCount: Int = 0,
-            hasKnownPersonInPhoto: Boolean = false
+            hasKnownPersonInPhoto: Boolean = false,
+            isAnonymousCrowdSceneCue: Boolean = false
         ): Boolean {
             if (isVideo || isPrintedPortraitLayout) return false
             if (isBackgroundPasserby || isDistantBystander) return false
             if (isMaskedOrHeavilyOccluded || isDepictedIdentityOnly) return false
             if (!confirmedFace || !hasEmbedding) return false
-            // Explicit manual Rescan on a 1–3 person photo: if the viewer is going to draw a box
-            // around this confirmed face (including WhatsApp/downloaded/softly-focused photos),
-            // give it a real Single-photo profile so it never vanishes from People & Reviews!
-            if (isManualUserRescan && smallGroupForegroundCount in 1..3 && wouldShowInViewer) {
+            // Explicit manual Rescan on a genuinely small 1–3 person photo (never a 4+ person
+            // stranger crowd/parade!): if the viewer is going to draw a box around this confirmed
+            // face (including WhatsApp/downloaded/softly-focused photos), give it a real
+            // Single-photo profile so it never vanishes from People & Reviews!
+            val manualRescanSmallSceneOk = scenePersonCount <= 3 ||
+                (hasKnownPersonInPhoto && scenePersonCount <= 5 && absEulerY <= 38f)
+            if (isManualUserRescan &&
+                manualRescanSmallSceneOk &&
+                !isAnonymousCrowdSceneCue &&
+                smallGroupForegroundCount in 1..3 &&
+                wouldShowInViewer
+            ) {
                 return true
             }
             // Full rebuild / auto-scan: NEVER rescue faces in 4+ person public/parade scenes

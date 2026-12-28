@@ -554,6 +554,42 @@ class CrowdAndForegroundIsolationTest {
             assertEquals("parade spectator ${f.index}", FaceSalienceTier.BACKGROUND_PASSERBY, d.tier)
             assertFalse(FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(f, d, maxPhotoRelWidth = 0.084f))
         }
+
+        // 3. Hi-res parade regression: even if blurry foreground masked figure's yaw wobbles to 21.8°
+        //    AND RMBG paints all 5 faces with >=0.91 saliency, depth-split street crowd still stays BACKGROUND_PASSERBY!
+        val hiResRmbgBleedParade = listOf(
+            FaceSalienceInput(
+                0, FaceBox(0.25f, 0.15f, 0.314f, 0.223f), sharpnessScore = 16.6f, edgeAcuityScore = 40.2f,
+                matchedPersonHeight = 0.47f, absEulerY = 7.7f, aiSubjectSaliency = 0.98f,
+                aiDepthScore = 0.22f, scenePersonCount = 8, yoloPersonScore = 0.77f, rawFeatureNorm = 25.3f
+            ),
+            FaceSalienceInput(
+                1, FaceBox(0.76f, 0.19f, 0.838f, 0.266f), sharpnessScore = 23.4f, edgeAcuityScore = 56.2f,
+                matchedPersonHeight = 0.58f, absEulerY = 18.1f, aiSubjectSaliency = 0.99f,
+                aiDepthScore = 0.37f, scenePersonCount = 8, yoloPersonScore = 0.88f, rawFeatureNorm = 23.8f
+            ),
+            FaceSalienceInput(
+                2, FaceBox(0.37f, 0.70f, 0.452f, 0.778f), sharpnessScore = 6.1f, edgeAcuityScore = 23.1f,
+                matchedPersonHeight = 0.35f, absEulerY = 21.8f, aiSubjectSaliency = 0.93f,
+                aiDepthScore = 0.85f, scenePersonCount = 8, yoloPersonScore = 0.84f, rawFeatureNorm = 22.0f
+            ),
+            FaceSalienceInput(
+                3, FaceBox(0.90f, 0.85f, 0.970f, 0.930f), sharpnessScore = 14.8f, edgeAcuityScore = 30.7f,
+                matchedPersonHeight = 0.19f, absEulerY = 49.7f, aiSubjectSaliency = 0.94f,
+                aiDepthScore = 0.97f, scenePersonCount = 8, yoloPersonScore = 0.77f, rawFeatureNorm = 20.1f
+            ),
+            FaceSalienceInput(
+                4, FaceBox(0.57f, 0.04f, 0.632f, 0.123f), sharpnessScore = 24.1f, edgeAcuityScore = 48.1f,
+                matchedPersonHeight = 0.70f, absEulerY = 61.1f, aiSubjectSaliency = 0.91f,
+                aiDepthScore = 0.26f, scenePersonCount = 8, yoloPersonScore = 0.92f, rawFeatureNorm = 21.2f
+            )
+        )
+        val hiResDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(hiResRmbgBleedParade)
+        hiResRmbgBleedParade.forEach { f ->
+            val d = hiResDecisions.getValue(f.index)
+            assertEquals("hi-res RMBG parade spectator ${f.index}", FaceSalienceTier.BACKGROUND_PASSERBY, d.tier)
+            assertTrue("hi-res RMBG parade spectator ${f.index} isAnonymousCrowd", d.isAnonymousCrowd)
+        }
     }
 
     @Test
