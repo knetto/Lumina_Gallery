@@ -6,6 +6,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.ClusterCa
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.RetroactiveFaceCandidate
 import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.ui.screens.people.rankReassignCandidatesShared
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -354,5 +355,184 @@ class LookalikePromptGuardTest {
         )
         assertEquals(listOf("cat_b", "dog_c"), fallbackOrder.map { it.person.personId })
         assertFalse(fallbackOrder.first().isLikelyMatch)
+    }
+
+    @Test
+    fun smallGroupSinglePhotoCluster_keepsClearTwoAndThreePersonCompanionsAndBlocksBystanders() {
+        // Clear companion in a 2-person photo (e.g. mild 3/4 turn 44°, quality 0.60, 10% width vs 14% main) -> spawns profile!
+        assertTrue(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 44f,
+                relWidth = 0.10f,
+                maxForegroundRelWidth = 0.14f,
+                quality = 0.60f,
+                rawFeatureNorm = 19.5f,
+                juryRealHumanProb = 0.90f,
+                roleProb = 0.78f
+            )
+        )
+        // 4+ person group photo -> still blocked so large crowds stay clean
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 4,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 12f,
+                relWidth = 0.10f,
+                maxForegroundRelWidth = 0.14f,
+                quality = 0.70f,
+                rawFeatureNorm = 20.0f,
+                juryRealHumanProb = 0.92f,
+                roleProb = 0.85f
+            )
+        )
+        // Tiny distant photobomber in a 2-person photo (< 48% of foreground face) -> still blocked!
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 10f,
+                relWidth = 0.055f,
+                maxForegroundRelWidth = 0.22f,
+                quality = 0.65f,
+                rawFeatureNorm = 19.0f,
+                juryRealHumanProb = 0.90f,
+                roleProb = 0.70f
+            )
+        )
+        // Steep >58° side profile or distant bystander -> still blocked!
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 66f,
+                relWidth = 0.12f,
+                maxForegroundRelWidth = 0.14f,
+                quality = 0.65f,
+                rawFeatureNorm = 19.0f,
+                juryRealHumanProb = 0.90f,
+                roleProb = 0.80f
+            )
+        )
+    }
+
+    @Test
+    fun singleShotBystanderDemotion_protectsClearTwoAndThreePersonCompanionsWhileDemotingCrowdsAndPhotobombers() {
+        val vCompanion2 = basis(512, 30 to 1f)
+        val vCompanion3 = basis(512, 31 to 1f)
+        val vPhotobomber = basis(512, 32 to 1f)
+        val vCrowdOneOff = basis(512, 33 to 1f)
+
+        val candidates = listOf(
+            // Clear 2-person companion with mild no-drift flag & quality 0.60 -> MUST STAY in Single-photo people!
+            FaceClusteringEngine.SingleShotBystanderCandidate(
+                personId = "comp_2p",
+                faceId = "f_2p",
+                itemId = "img_2p",
+                embedding = vCompanion2,
+                bboxLeft = 0.45f,
+                bboxTop = 0.22f,
+                bboxRight = 0.56f, // relW = 0.11
+                bboxBottom = 0.36f,
+                qualityScore = 0.60f,
+                photoActiveFaceCount = 2,
+                isDegradedNoDrift = true,
+                photoMaxFaceRelWidth = 0.15f,
+                roleProb = 0.72f
+            ),
+            // Clear 3-person companion (relW 0.068 vs max 0.11, quality 0.58) -> MUST STAY in Single-photo people!
+            FaceClusteringEngine.SingleShotBystanderCandidate(
+                personId = "comp_3p",
+                faceId = "f_3p",
+                itemId = "img_3p",
+                embedding = vCompanion3,
+                bboxLeft = 0.20f,
+                bboxTop = 0.28f,
+                bboxRight = 0.268f, // relW = 0.068
+                bboxBottom = 0.38f,
+                qualityScore = 0.58f,
+                photoActiveFaceCount = 3,
+                photoMaxFaceRelWidth = 0.11f,
+                roleProb = 0.62f
+            ),
+            // Distant small photobomber behind a 3-person shot (relW 0.045 vs max 0.18 = 25% scale) -> MUST demote!
+            FaceClusteringEngine.SingleShotBystanderCandidate(
+                personId = "photobomber",
+                faceId = "f_pb",
+                itemId = "img_pb",
+                embedding = vPhotobomber,
+                bboxLeft = 0.78f,
+                bboxTop = 0.30f,
+                bboxRight = 0.825f, // relW = 0.045
+                bboxBottom = 0.36f,
+                qualityScore = 0.56f,
+                photoActiveFaceCount = 3,
+                photoMaxFaceRelWidth = 0.18f,
+                roleProb = 0.60f
+            ),
+            // One-off person in a 6-person group shot -> MUST still demote!
+            FaceClusteringEngine.SingleShotBystanderCandidate(
+                personId = "crowd_6p",
+                faceId = "f_6p",
+                itemId = "img_6p",
+                embedding = vCrowdOneOff,
+                bboxLeft = 0.15f,
+                bboxTop = 0.25f,
+                bboxRight = 0.22f,
+                bboxBottom = 0.35f,
+                qualityScore = 0.58f,
+                photoActiveFaceCount = 6,
+                photoMaxFaceRelWidth = 0.10f,
+                roleProb = 0.60f
+            )
+        )
+
+        val demoted = FaceClusteringEngine.findUncorroboratedSingleShotBystanderClusters(
+            candidates = candidates,
+            referenceEmbeddings = candidates.map { it.embedding },
+            totalIndexedPhotos = 100
+        ).mapTo(HashSet()) { it.personId }
+
+        assertFalse("Clear 2-person companion must NOT be demoted", "comp_2p" in demoted)
+        assertFalse("Clear 3-person companion must NOT be demoted", "comp_3p" in demoted)
+        assertTrue("Small distant photobomber must still be demoted", "photobomber" in demoted)
+        assertTrue("One-off person in 6-person group must still be demoted", "crowd_6p" in demoted)
     }
 }

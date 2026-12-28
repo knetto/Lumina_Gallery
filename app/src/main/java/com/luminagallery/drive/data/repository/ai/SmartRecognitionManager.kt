@@ -18475,8 +18475,23 @@ class SmartRecognitionManager(
         }
 
         // Phase B3: Create clean new clusters for any remaining unmatched primary frontal faces (sharpest first).
-        // Screenshots, memes, stickers (`NON_CAMERA_CLUTTER`), side profiles, blurry/unclear faces,
-        // and background passersby NEVER spawn noisy unnamed stranger clusters!
+        // Screenshots, memes, stickers (`NON_CAMERA_CLUTTER`), distant bystanders, blurry/unclear faces,
+        // and 4+ person crowd/group one-offs never spawn noisy unnamed stranger clusters, while clear
+        // same-scale companions in small 2–3 person photos get a real Single-photo profile instead of
+        // becoming an unlinked viewer-only ghost!
+        val smallGroupForegroundFaces = if (isNonCameraClutterPhoto || isPrintedPortraitLayout || item.isVideo) {
+            emptyList()
+        } else {
+            prepared.filter { pf ->
+                !pf.isBackgroundPasserby &&
+                    !pf.isDepictedIdentityOnly &&
+                    !pf.isMaskedOrHeavilyOccluded &&
+                    salienceByFaceIdx[pf.faceIndex]?.isDistantBystander != true
+            }
+        }
+        val smallGroupForegroundCount = smallGroupForegroundFaces.size
+        val maxForegroundRelW = smallGroupForegroundFaces.maxOfOrNull { it.box.width } ?: 0f
+        val smallGroupRescuedFaceIndices = HashSet<Int>(4)
         val unmatched = if (isNonCameraClutterPhoto) {
             emptyList()
         } else {
@@ -18488,10 +18503,39 @@ class SmartRecognitionManager(
                         pf.box.height >= 0.10f &&
                         pf.rawFeatureNorm >= 16.0f &&
                         pf.juryRealHumanProb >= 0.75f
-                    !pf.isSideProfileOnly && !pf.isBackgroundPasserby && !pf.isViewerOnlyRecovery &&
+                    val standardPrimaryEligible = !pf.isSideProfileOnly && !pf.isBackgroundPasserby && !pf.isViewerOnlyRecovery &&
                         !pf.isUnclearBlurryOnly && !pf.isMaskedOrHeavilyOccluded &&
                         !pf.isDepictedIdentityOnly && !isPrintedPortraitLayout &&
                         (tallForegroundBorderLinkable || !(pf.isDegradedNoDrift && (pf.quality < 0.72f || pf.box.width < 0.24f)))
+                    if (standardPrimaryEligible) return@filter true
+                    val faceDecision = salienceByFaceIdx[pf.faceIndex]
+                    val smallGroupEligible = shouldSpawnSmallGroupSinglePhotoCluster(
+                        smallGroupForegroundCount = smallGroupForegroundCount,
+                        isVideo = item.isVideo,
+                        isNonCameraClutterPhoto = isNonCameraClutterPhoto,
+                        isPrintedPortraitLayout = isPrintedPortraitLayout,
+                        isBackgroundPasserby = pf.isBackgroundPasserby,
+                        isDistantBystander = !pf.isForegroundProfileRecovery &&
+                            (faceDecision?.isDistantBystander == true),
+                        isMaskedOrHeavilyOccluded = pf.isMaskedOrHeavilyOccluded,
+                        isDepictedIdentityOnly = pf.isDepictedIdentityOnly,
+                        isUnclearBlurryOnly = pf.isUnclearBlurryOnly,
+                        confirmedFace = pf.confirmedFace,
+                        hasEmbedding = pf.embedding.isNotEmpty(),
+                        absEulerY = pf.absEulerY,
+                        relWidth = pf.box.width,
+                        maxForegroundRelWidth = maxForegroundRelW,
+                        quality = pf.quality,
+                        rawFeatureNorm = if (pf.isFlagshipR50OrR100) pf.rawFeatureNorm else 0f,
+                        juryRealHumanProb = pf.juryRealHumanProb,
+                        roleProb = faceDecision?.roleProb ?: -1f
+                    )
+                    if (smallGroupEligible) {
+                        smallGroupRescuedFaceIndices.add(pf.faceIndex)
+                        true
+                    } else {
+                        false
+                    }
                 }
                 .sortedByDescending { it.quality }
         }
@@ -18513,7 +18557,12 @@ class SmartRecognitionManager(
             )
             assignedPersonByFaceIdx[pf.faceIndex] = pid
             usedPersonIdsInPhoto.add(pid)
-            confidentHumanPersonIds.add(pid)
+            if (pf.faceIndex in smallGroupRescuedFaceIndices) {
+                noDriftHumanPersonIds.add(pid)
+                noDriftFaceIndices.add(pf.faceIndex)
+            } else {
+                confidentHumanPersonIds.add(pid)
+            }
             collageAssignedBoxesByPerson?.getOrPut(pid) { mutableListOf() }?.add(pf.box)
             assignedMirrorRefs.add(AssignedMirrorRef(pid, pf.box, pf.embedding, pf.ageBand, pf.torsoDescriptor))
             dirtyClusterIds.add(pid)
@@ -38410,6 +38459,48 @@ class SmartRecognitionManager(
          * or a non-face main subject (e.g., car/pet + passerby), unmatched bystanders are suppressed
          * from the viewer while readable faces still stay in `background_face_memory` for Named cameos.
          */
+        /**
+         * Allows clear, same-scale foreground companions in small 2–3 person camera photos to
+         * spawn a real 1-photo `PersonClusterEntity` (visible in Single-photo people) instead of
+         * falling into the unlinked viewer-only state (`_bg_unlinked`). Still strictly blocks
+         * distant bystanders, 4+ person crowds, clutter/posters, blurry/masked faces, steep >58°
+         * profiles, and low-roleProb spectators.
+         */
+        internal fun shouldSpawnSmallGroupSinglePhotoCluster(
+            smallGroupForegroundCount: Int,
+            isVideo: Boolean,
+            isNonCameraClutterPhoto: Boolean,
+            isPrintedPortraitLayout: Boolean,
+            isBackgroundPasserby: Boolean,
+            isDistantBystander: Boolean,
+            isMaskedOrHeavilyOccluded: Boolean,
+            isDepictedIdentityOnly: Boolean,
+            isUnclearBlurryOnly: Boolean,
+            confirmedFace: Boolean,
+            hasEmbedding: Boolean,
+            absEulerY: Float,
+            relWidth: Float,
+            maxForegroundRelWidth: Float,
+            quality: Float,
+            rawFeatureNorm: Float,
+            juryRealHumanProb: Float,
+            roleProb: Float
+        ): Boolean {
+            if (smallGroupForegroundCount !in 2..3) return false
+            if (isVideo || isNonCameraClutterPhoto || isPrintedPortraitLayout) return false
+            if (isBackgroundPasserby || isDistantBystander) return false
+            if (isMaskedOrHeavilyOccluded || isDepictedIdentityOnly || isUnclearBlurryOnly) return false
+            if (!confirmedFace || !hasEmbedding) return false
+            if (absEulerY > 58f) return false
+            if (relWidth < 0.050f) return false
+            if (maxForegroundRelWidth > 0f && relWidth < maxForegroundRelWidth * 0.48f) return false
+            if (quality < 0.48f) return false
+            if (rawFeatureNorm > 0f && rawFeatureNorm < 15.5f) return false
+            if (juryRealHumanProb >= 0f && juryRealHumanProb < 0.72f) return false
+            if (roleProb >= 0f && roleProb < 0.56f) return false
+            return true
+        }
+
         internal fun shouldShowUnlinkedBackgroundFace(
             hasAssignedPerson: Boolean,
             isVideo: Boolean,

@@ -19841,6 +19841,17 @@ object FaceClusteringEngine {
                 relW >= c.photoMaxFaceRelWidth * 0.65f &&
                 relW >= (if (c.isCrowdOrStageOrVenueScene) 0.085f else 0.055f)
             if (isCrispForegroundGroupPeer) continue
+            // Clear, same-scale foreground companions in small 2–3 person non-crowd photos stay
+            // in Single-photo people instead of being demoted into unlinked viewer-only boxes.
+            val isClearSmallGroupCompanion = !c.isCrowdOrStageOrVenueScene &&
+                !isSmallBorderSliver &&
+                c.photoActiveFaceCount in 2..3 &&
+                c.photoMaxFaceRelWidth > 0f &&
+                relW >= c.photoMaxFaceRelWidth * 0.50f &&
+                relW >= 0.050f &&
+                c.qualityScore >= 0.54f &&
+                (c.roleProb < 0f || c.roleProb >= 0.56f)
+            if (isClearSmallGroupCompanion) continue
             val borderline = when {
                 // Tiny uncorroborated background child specks in 3+ face crowd/playground photos,
                 // plus uncorroborated one-off faces in 8+ person school/crowd group shots
