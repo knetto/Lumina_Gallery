@@ -19847,10 +19847,10 @@ object FaceClusteringEngine {
                 !isSmallBorderSliver &&
                 c.photoActiveFaceCount in 2..3 &&
                 c.photoMaxFaceRelWidth > 0f &&
-                relW >= c.photoMaxFaceRelWidth * 0.50f &&
-                relW >= 0.050f &&
-                c.qualityScore >= 0.54f &&
-                (c.roleProb < 0f || c.roleProb >= 0.56f)
+                relW >= c.photoMaxFaceRelWidth * 0.48f &&
+                relW >= 0.025f &&
+                c.qualityScore >= 0.30f &&
+                (c.roleProb < 0f || c.roleProb >= 0.50f)
             if (isClearSmallGroupCompanion) continue
             val borderline = when {
                 // Tiny uncorroborated background child specks in 3+ face crowd/playground photos,

@@ -1366,7 +1366,11 @@ internal fun buildOverlayFaceItems(
         val isPet = kind != PersonClusterEntity.KIND_HUMAN
         val rawName = person?.name?.trim().orEmpty()
         val displayName = rawName.ifBlank {
-            if (isPet) PetRecognitionEngine.PetSpecies.labelForEntityKind(kind) else "Unnamed"
+            when {
+                isPet -> PetRecognitionEngine.PetSpecies.labelForEntityKind(kind)
+                face.personId == null -> "Tap to tag"
+                else -> "Unnamed"
+            }
         }
         OverlayFaceItem(
             faceId = face.faceId,

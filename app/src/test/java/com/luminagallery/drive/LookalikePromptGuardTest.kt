@@ -1,5 +1,6 @@
 package com.luminagallery.drive
 
+import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.ClusterCandidate
@@ -8,6 +9,7 @@ import com.luminagallery.drive.data.repository.ai.PersonSummary
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.ui.screens.people.rankReassignCandidatesShared
+import com.luminagallery.drive.ui.screens.viewer.buildOverlayFaceItems
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -534,5 +536,152 @@ class LookalikePromptGuardTest {
         assertFalse("Clear 3-person companion must NOT be demoted", "comp_3p" in demoted)
         assertTrue("Small distant photobomber must still be demoted", "photobomber" in demoted)
         assertTrue("One-off person in 6-person group must still be demoted", "crowd_6p" in demoted)
+    }
+
+    @Test
+    fun manualRescanAndSoftTwoPersonPhotos_spawnSinglePhotoProfilesAndViewerLabelsUnlinkedHonestly() {
+        // 1. Explicit manual Rescan on a 2-person WhatsApp/downloaded photo (`isNonCameraClutterPhoto = true`)
+        //    where Viewer draws a box (`wouldShowInViewer = true`) MUST spawn a real Single-photo profile!
+        assertTrue(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = true,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 18f,
+                relWidth = 0.08f,
+                maxForegroundRelWidth = 0.10f,
+                quality = 0.55f,
+                rawFeatureNorm = 19.0f,
+                juryRealHumanProb = 0.88f,
+                roleProb = 0.72f,
+                isManualUserRescan = true,
+                wouldShowInViewer = true
+            )
+        )
+        // Auto-scan of clutter/screenshot without manual Rescan must STILL stay blocked!
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = true,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 18f,
+                relWidth = 0.08f,
+                maxForegroundRelWidth = 0.10f,
+                quality = 0.55f,
+                rawFeatureNorm = 19.0f,
+                juryRealHumanProb = 0.88f,
+                roleProb = 0.72f,
+                isManualUserRescan = false,
+                wouldShowInViewer = true
+            )
+        )
+        // 2. Softly focused / medium-distance 2-person outdoor shot (relW = 0.038, isUnclearBlurryOnly = true
+        //    but photo-relative in-focus with strong norm) spawns a Single-photo profile cleanly!
+        assertTrue(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = true,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 20f,
+                relWidth = 0.038f,
+                maxForegroundRelWidth = 0.044f,
+                quality = 0.38f,
+                rawFeatureNorm = 18.2f,
+                juryRealHumanProb = 0.85f,
+                roleProb = 0.68f,
+                isPhotoRelativeInFocus = true
+            )
+        )
+        // 3. Full rebuild (`isManualUserRescan = false`) on a 2-person camera photo where Viewer
+        //    draws a box (`wouldShowInViewer = true`, e.g. angled/soft/viewer-recovery face) MUST
+        //    spawn a real Single-photo profile instead of leaving a ghost box!
+        assertTrue(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = true,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 63f,
+                relWidth = 0.035f,
+                maxForegroundRelWidth = 0.042f,
+                quality = 0.31f,
+                rawFeatureNorm = 14.0f,
+                juryRealHumanProb = 0.68f,
+                roleProb = 0.52f,
+                isManualUserRescan = false,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 2
+            )
+        )
+        // Same viewer-visible face in a 5-person crowd (`totalPhotoFaceCount = 5`) still stays unlinked!
+        assertFalse(
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = true,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 63f,
+                relWidth = 0.035f,
+                maxForegroundRelWidth = 0.042f,
+                quality = 0.31f,
+                rawFeatureNorm = 14.0f,
+                juryRealHumanProb = 0.68f,
+                roleProb = 0.52f,
+                isManualUserRescan = false,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 5
+            )
+        )
+        // 4. Viewer overlay labels unlinked (`personId == null`) faces as "Tap to tag" and real profiles as "Unnamed"
+        val realUnnamed = PersonClusterEntity(
+            personId = "p_unnamed",
+            name = "",
+            centroidBlob = ByteArray(0),
+            sampleCount = 1,
+            updatedAtEpochMs = 1L
+        )
+        val fLinked = DetectedFaceEntity("f_linked", "img1", "p_unnamed", ByteArray(0), 0.1f, 0.1f, 0.3f, 0.3f, 0.8f, null, false, 1L)
+        val fUnlinked = DetectedFaceEntity("f_unlinked_bg_unlinked", "img1", null, ByteArray(0), 0.5f, 0.1f, 0.7f, 0.3f, 0.8f, null, false, 1L)
+        val items = buildOverlayFaceItems(listOf(fLinked, fUnlinked), mapOf("p_unnamed" to realUnnamed))
+        assertEquals("Unnamed", items[0].displayName)
+        assertEquals("Tap to tag", items[1].displayName)
     }
 }
