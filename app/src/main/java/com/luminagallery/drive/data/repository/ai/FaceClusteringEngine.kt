@@ -7786,17 +7786,24 @@ object FaceClusteringEngine {
     }
 
     /**
-     * Compact binary serialization for hard-negative look-alike repulsion prototypes (`LNG1` header).
+     * Compact binary serialization for hard-negative look-alike repulsion prototypes (`LNG1` legacy
+     * or `LNG2` with `embeddingModelVersion` tag so 512-d model upgrades never poison new clusters).
      */
-    fun encodeNegativePrototypes(negatives: List<FloatArray>): ByteArray {
+    fun encodeNegativePrototypes(negatives: List<FloatArray>, modelVersion: Int = 0): ByteArray {
         val valid = negatives.filter { it.isNotEmpty() }.take(MAX_NEGATIVE_PROTOTYPES_PER_PERSON)
         if (valid.isEmpty()) return ByteArray(0)
-        var totalBytes = 8 // magic + count
+        val useV2 = modelVersion > 0
+        var totalBytes = if (useV2) 12 else 8 // magic + [modelVersion] + count
         for (v in valid) {
             totalBytes += 4 + v.size * 4
         }
         val buf = ByteBuffer.allocate(totalBytes).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putInt(NEGATIVE_PROTOTYPE_BLOB_MAGIC)
+        if (useV2) {
+            buf.putInt(0x4C4E4732) // "LNG2"
+            buf.putInt(modelVersion)
+        } else {
+            buf.putInt(NEGATIVE_PROTOTYPE_BLOB_MAGIC)
+        }
         buf.putInt(valid.size)
         for (v in valid) {
             buf.putInt(v.size)
@@ -7805,11 +7812,20 @@ object FaceClusteringEngine {
         return buf.array()
     }
 
-    fun decodeNegativePrototypes(blob: ByteArray): List<FloatArray> {
+    fun decodeNegativePrototypes(blob: ByteArray, expectedModelVersion: Int = 0): List<FloatArray> {
         if (blob.size < 8) return emptyList()
         return runCatching {
             val buf = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
-            if (buf.getInt() != NEGATIVE_PROTOTYPE_BLOB_MAGIC) return emptyList()
+            val magic = buf.getInt()
+            if (magic == 0x4C4E4732) { // "LNG2"
+                if (buf.remaining() < 8) return emptyList()
+                val storedVersion = buf.getInt()
+                if (expectedModelVersion > 0 && storedVersion > 0 && storedVersion != expectedModelVersion) {
+                    return emptyList()
+                }
+            } else if (magic != NEGATIVE_PROTOTYPE_BLOB_MAGIC) {
+                return emptyList()
+            }
             val count = buf.getInt().coerceIn(0, MAX_NEGATIVE_PROTOTYPES_PER_PERSON * 2)
             val result = ArrayList<FloatArray>(count)
             repeat(count) {
@@ -8039,6 +8055,39 @@ object FaceClusteringEngine {
             return NegativeRepulsionResult(false, max(base.penalty, subspacePenalty), maxNegSim)
         }
         return base
+    }
+
+    internal fun evaluateNegativeRepulsionWithSubspace(
+        query: FloatArray,
+        candidateCentroid: FloatArray,
+        negativePrototypes: List<FloatArray>,
+        positiveRawSim: Float,
+        isPet: Boolean = false
+    ): NegativeRepulsionResult {
+        if (negativePrototypes.isEmpty() || query.isEmpty()) {
+            return NegativeRepulsionResult(false, 0f, -1f)
+        }
+        var worstNegSim = -1f
+        var worstNegProto: FloatArray? = null
+        for (neg in negativePrototypes) {
+            if (neg.size != query.size) continue
+            val s = cosineSimilarity(query, neg)
+            if (s > worstNegSim) {
+                worstNegSim = s
+                worstNegProto = neg
+            }
+        }
+        val negProto = worstNegProto ?: return NegativeRepulsionResult(false, 0f, -1f)
+        val posNegCos = if (candidateCentroid.size == negProto.size) {
+            cosineSimilarity(candidateCentroid, negProto)
+        } else 0f
+        return evaluateNegativeRepulsionWithSubspace(
+            maxNegSim = worstNegSim,
+            positiveRawSim = positiveRawSim,
+            posNegCosine = posNegCos,
+            embeddingDim = query.size,
+            isPet = isPet
+        )
     }
 
     /**
@@ -14461,7 +14510,11 @@ object FaceClusteringEngine {
             ) {
                 return if (precomputedCentroidSim > minThreshold) precomputedCentroidSim else -1f
             }
-            val s = fastCosineSimilarity(x.embedding, x.invNorm, y.embedding, y.invNorm)
+            val s = if (a.entityKind != PersonClusterEntity.KIND_HUMAN) {
+                PetRecognitionEngine.petAwareCosineSimilarity(x.embedding, y.embedding)
+            } else {
+                fastCosineSimilarity(x.embedding, x.invNorm, y.embedding, y.invNorm)
+            }
             return if (s > minThreshold) s else -1f
         }
         val useChordPrune = a.centroid.isNotEmpty() && a.centroid.size == b.centroid.size
@@ -15246,7 +15299,8 @@ object FaceClusteringEngine {
                         targetSampleCount = anchor.sampleCount.coerceAtLeast(proto.sampleCount),
                         targetMinEpochMs = proto.minEpochMs,
                         targetMaxEpochMs = proto.maxEpochMs,
-                        embeddingDim = anchorDim
+                        embeddingDim = anchorDim,
+                        embeddingModelVersion = anchor.embeddingModelVersion
                     )
                 }
                 .minOrNull()
@@ -16742,7 +16796,9 @@ object FaceClusteringEngine {
             for (j in (i + 1) until n) {
                 val b = kindClusters[j]
                 val rawCentSim = if (aSize == b.centroid.size && aSize > 0) {
-                    if (aZeroPref && hasZeroPrefix[j] && aSize > petVisualOffset) {
+                    if (!isHuman) {
+                        PetRecognitionEngine.petAwareCosineSimilarity(aCent, b.centroid)
+                    } else if (aZeroPref && hasZeroPrefix[j] && aSize > petVisualOffset) {
                         fastCosineSimilarityFrom(aCent, aInv, b.centroid, b.centroidInvNorm, petVisualOffset)
                     } else {
                         fastCosineSimilarity(aCent, aInv, b.centroid, b.centroidInvNorm)
@@ -19075,10 +19131,14 @@ object FaceClusteringEngine {
                 if (isHumanFace && anchor.ageBand.isYouth) continue
                 if (anchor.centroid.size != face.embedding.size) continue
 
-                val qeSim = fastCosineSimilarity(face.embedding, qInv, qeCentroids[i], qeInvNorms[i])
-                val centSim = fastCosineSimilarity(face.embedding, qInv, anchor.centroid, anchor.centroidInvNorm)
+                val qeSim = if (isHumanFace) fastCosineSimilarity(face.embedding, qInv, qeCentroids[i], qeInvNorms[i])
+                    else PetRecognitionEngine.petAwareCosineSimilarity(face.embedding, qeCentroids[i])
+                val centSim = if (isHumanFace) fastCosineSimilarity(face.embedding, qInv, anchor.centroid, anchor.centroidInvNorm)
+                    else PetRecognitionEngine.petAwareCosineSimilarity(face.embedding, anchor.centroid)
                 val needProtoScan = if (anchor.prototypes.isEmpty()) {
                     false
+                } else if (!isHumanFace) {
+                    true
                 } else {
                     val dCent = sqrt(max(0f, 2f - 2f * centSim))
                     (dCent - anchor.maxProtoChordFromCentroid) < maxChordForThreshold(maxOf(chordPruneCos, qeSim))
@@ -19088,7 +19148,8 @@ object FaceClusteringEngine {
                 if (needProtoScan) {
                     for (p in anchor.prototypes) {
                         if (p.embedding.size == face.embedding.size && (!isHumanFace || !p.ageBand.isYouth)) {
-                            val s = fastCosineSimilarity(face.embedding, qInv, p.embedding, p.invNorm)
+                            val s = if (isHumanFace) fastCosineSimilarity(face.embedding, qInv, p.embedding, p.invNorm)
+                                else PetRecognitionEngine.petAwareCosineSimilarity(face.embedding, p.embedding)
                             if (s > protoMax) {
                                 protoMax = s
                                 bestProtoVec = p.embedding
@@ -19148,6 +19209,12 @@ object FaceClusteringEngine {
                     ) {
                         val pairTarget = if (protoMax > qeSim && bestProtoVec != null) bestProtoVec else qeCentroids[i]
                         eff = (eff + dogCache.pairAdjustment(face.embedding, pairTarget, eff)).coerceIn(-1f, 1f)
+                    } else if (species == PetRecognitionEngine.PetSpecies.DOG &&
+                        face.embedding.size == PetRecognitionEngine.PET_V2_DOG_EMBEDDING_DIM &&
+                        DogProfileMetric.isV2Available
+                    ) {
+                        val pairTarget = if (protoMax > qeSim && bestProtoVec != null) bestProtoVec else qeCentroids[i]
+                        eff = (eff + DogProfileMetric.v2PairAdjustment(face.embedding, pairTarget, eff)).coerceIn(-1f, 1f)
                     }
                 }
                 if (evaluateNegativeRepulsionFast(face.embedding, qInv, eff, anchor.negativePrototypes, anchor.negativeInvNorms, isPet = !isHumanFace).isHardVeto) {
@@ -20469,6 +20536,8 @@ object FaceClusteringEngine {
                 it !in adult.multiFrameVideoItemIds && it !in child.multiFrameVideoItemIds && it in adult.photoIds
             }
             if (sharesPhoto) continue
+            if (adult.excludedPhotoIds.isNotEmpty() && child.photoIds.any { it in adult.excludedPhotoIds }) continue
+            if (child.excludedPhotoIds.isNotEmpty() && adult.photoIds.any { it in child.excludedPhotoIds }) continue
             if (isGraphNegativeVetoed(adult, child, bestSim, isHuman = true)) continue
             val sameOutingBody = bestSameOutingDeepBodySimilarity(adult, child) >= 0.78f
             val sharedComp = countSharedCompanions(adult, child)
@@ -21041,16 +21110,21 @@ object FaceClusteringEngine {
         juryTopNonHumanProb: Float = 0f
     ): MotionPhotoDynamicsResult {
         val camDrift = hypot(cameraDriftX.toDouble(), cameraDriftY.toDouble()).toFloat()
-        fun findMatch(frame: List<Pair<PersonMemoryEngine.FaceBox, Float>>): Pair<PersonMemoryEngine.FaceBox, Float>? {
+        fun findMatch(
+            frame: List<Pair<PersonMemoryEngine.FaceBox, Float>>,
+            expectedDriftSign: Float
+        ): Pair<PersonMemoryEngine.FaceBox, Float>? {
             var best: Pair<PersonMemoryEngine.FaceBox, Float>? = null
             var bestDist = 0.18f
+            val expX = stillBox.centerX + expectedDriftSign * cameraDriftX
+            val expY = stillBox.centerY + expectedDriftSign * cameraDriftY
             for (cand in frame) {
                 val b = cand.first
                 val ratio = b.width / stillBox.width.coerceAtLeast(1e-4f)
                 if (ratio !in 0.65f..1.55f) continue
                 val d = hypot(
-                    (b.centerX - stillBox.centerX - cameraDriftX).toDouble(),
-                    (b.centerY - stillBox.centerY - cameraDriftY).toDouble()
+                    (b.centerX - expX).toDouble(),
+                    (b.centerY - expY).toDouble()
                 ).toFloat()
                 if (d < bestDist) {
                     bestDist = d
@@ -21059,8 +21133,8 @@ object FaceClusteringEngine {
             }
             return best
         }
-        val prev = findMatch(prevFrameBoxes)
-        val next = findMatch(nextFrameBoxes)
+        val prev = findMatch(prevFrameBoxes, expectedDriftSign = -1f)
+        val next = findMatch(nextFrameBoxes, expectedDriftSign = +1f)
         if (prev == null || next == null) {
             return MotionPhotoDynamicsResult(MotionPhotoDynamicsKind.NEUTRAL, 0f, 0f, camDrift)
         }

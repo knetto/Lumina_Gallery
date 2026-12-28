@@ -444,9 +444,12 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
     private fun ensureInterpreter(): Interpreter? {
         if (interpreter != null) return interpreter
         if (initAttempted) return null
-        initAttempted = true
-        runCatching {
-            val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME) ?: return@runCatching
+        try {
+            val modelBuffer = loadModelBuffer(MODEL_ASSET_NAME)
+            if (modelBuffer == null) {
+                initAttempted = true
+                return null
+            }
             val opts = Interpreter.Options().apply {
                 setNumThreads(OnnxRuntimeSupport.optimalInferenceThreads())
                 setUseXNNPACK(true)
@@ -458,6 +461,11 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
                 else if (lastDim == 1) scoreOutIdx = i
             }
             interpreter = created
+            initAttempted = true
+        } catch (_: OutOfMemoryError) {
+            // Allow retry after GC/memory pressure subsides instead of permanently disabling BlazeFace.
+        } catch (_: Throwable) {
+            initAttempted = true
         }
         return interpreter
     }
@@ -541,8 +549,8 @@ class BlazeFaceFullRangeDetector(private val context: Context) {
             val botPad = bh * 0.08f
             val l = (d.left + offsetX).coerceAtLeast(offsetX)
             val t = (d.top - topPad + offsetY).coerceAtLeast(offsetY)
-            val r = (d.right + offsetX)
-            val b = (d.bottom + botPad + offsetY)
+            val r = (d.right + offsetX).coerceAtMost(offsetX + bitmap.width)
+            val b = (d.bottom + botPad + offsetY).coerceAtMost(offsetY + bitmap.height)
             FaceEmbeddingEngine.DetectedFaceCandidate(
                 left = l,
                 top = t,

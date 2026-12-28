@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.luminagallery.drive.AppContainer
 import com.luminagallery.drive.data.local.CrashLogRecorder
+import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.data.local.PreferencesManager
 import com.luminagallery.drive.data.local.entity.IgnoredFaceSignatureEntity
 import com.luminagallery.drive.data.remote.NetworkMonitor
@@ -102,6 +103,7 @@ class SettingsViewModel(
     private val preferencesManager: PreferencesManager,
     private val coilCacheManager: CoilCacheManager,
     private val repository: GalleryRepository,
+    private val localMediaRepository: LocalMediaRepository,
     private val extrasRepository: GalleryExtrasRepository,
     private val offlineMediaManager: OfflineMediaManager,
     private val appUpdateManager: AppUpdateManager,
@@ -170,16 +172,34 @@ class SettingsViewModel(
         )
     }
 
+    private val visibleUnlockedItemIdsFlow = combine(
+        localMediaRepository.observeAllLocalMedia(),
+        repository.searchMedia("", null, null, null),
+        extrasRepository.excludedAlbumIdsFlow
+    ) { local, drive, excluded ->
+        val blocked = repository.expandBlockedFolderIds(excluded)
+        val ids = HashSet<String>(local.size + drive.size)
+        for (item in local) {
+            if (!item.isRaw && item.parentId !in blocked) ids.add(item.id)
+        }
+        for (item in drive) {
+            if (!item.isRaw && item.parentId !in blocked) ids.add(item.id)
+        }
+        ids as Set<String>
+    }.flowOn(Dispatchers.Default)
+
     private val personAndPetCountsFlow = combine(
         smartRecognitionManager.allPersonsFlow,
         smartRecognitionManager.allActiveLightFacesFlow,
+        visibleUnlockedItemIdsFlow,
         preferencesManager.preferencesFlow
             .map { it.skipYoungChildrenInPeople to it.enabledPetSpecies }
             .distinctUntilChanged()
-    ) { persons, faces, (skipYoungChildren, enabledPetSpecies) ->
+    ) { persons, faces, visibleItemIds, (skipYoungChildren, enabledPetSpecies) ->
         val photoCountByPerson = HashMap<String, MutableSet<String>>(persons.size)
         for (f in faces) {
             val pid = f.personId ?: continue
+            if (visibleItemIds.isNotEmpty() && f.itemId !in visibleItemIds) continue
             photoCountByPerson.getOrPut(pid) { HashSet() }.add(f.itemId)
         }
         var peopleCount = 0
@@ -1063,6 +1083,7 @@ class SettingsViewModel(
             preferencesManager = container.preferencesManager,
             coilCacheManager = container.coilCacheManager,
             repository = container.galleryRepository,
+            localMediaRepository = container.localMediaRepository,
             extrasRepository = container.galleryExtrasRepository,
             offlineMediaManager = container.offlineMediaManager,
             appUpdateManager = container.appUpdateManager,

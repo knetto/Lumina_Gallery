@@ -762,6 +762,7 @@ class FolderViewModel(
 
     fun onTrashCompleted(approved: Boolean) {
         pendingTrashFlow.value = null
+        localMediaRepository.notifySystemRemovalCompleted(approved)
         if (approved) {
             selectedIdsFlow.value = emptySet()
             forceSelectionFlow.value = false

@@ -494,7 +494,7 @@ internal class SubjectSaliencyEngine(private val context: Context) {
             return if (cnt > 0) (sum / cnt).toFloat() else 0f
         }
 
-        private val anchorMask80: BooleanArray? by lazy {
+        private val binGrid80: Pair<BooleanArray, Int>? by lazy {
             if (hasNoForegroundSubject || width < 8 || height < 8) return@lazy null
             val g = 80
             val bin = BooleanArray(g * g)
@@ -527,12 +527,21 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 }
             }
             if (peakIdx < 0) return@lazy null
+            bin to peakIdx
+        }
+
+        private fun floodFillMask80(bin: BooleanArray, seedIndices: IntArray): BooleanArray {
+            val g = 80
             val out = BooleanArray(g * g)
             val q = IntArray(g * g)
             var head = 0
             var tail = 0
-            out[peakIdx] = true
-            q[tail++] = peakIdx
+            for (s in seedIndices) {
+                if (s in bin.indices && bin[s] && !out[s]) {
+                    out[s] = true
+                    q[tail++] = s
+                }
+            }
             while (head < tail) {
                 val cur = q[head++]
                 val cx = cur % g
@@ -542,23 +551,48 @@ internal class SubjectSaliencyEngine(private val context: Context) {
                 if (cy > 0) { val n = cur - g; if (bin[n] && !out[n]) { out[n] = true; q[tail++] = n } }
                 if (cy + 1 < g) { val n = cur + g; if (bin[n] && !out[n]) { out[n] = true; q[tail++] = n } }
             }
-            out
+            return out
         }
 
-        fun isConnectedToAnchor(box: PersonMemoryEngine.FaceBox): Boolean {
-            val mask = anchorMask80 ?: return false
-            if (!box.isValidBox) return false
+        private val anchorMask80: BooleanArray? by lazy {
+            val (bin, peakIdx) = binGrid80 ?: return@lazy null
+            floodFillMask80(bin, intArrayOf(peakIdx))
+        }
+
+        fun buildFaceAnchorMask80(anchorFaceBox: PersonMemoryEngine.FaceBox?): BooleanArray? {
+            if (anchorFaceBox == null || !anchorFaceBox.isValidBox) return anchorMask80
+            val (bin, _) = binGrid80 ?: return null
             val g = 80
+            val bodyBottom = (anchorFaceBox.bottom + anchorFaceBox.height * 1.4f).coerceAtMost(1f)
+            val x0 = (anchorFaceBox.left * g).toInt().coerceIn(0, g - 1)
+            val y0 = (anchorFaceBox.top * g).toInt().coerceIn(0, g - 1)
+            val x1 = (anchorFaceBox.right * g).toInt().coerceIn(x0 + 1, g)
+            val y1 = (bodyBottom * g).toInt().coerceIn(y0 + 1, g)
+            val seeds = ArrayList<Int>(32)
+            for (y in y0 until y1) {
+                val off = y * g
+                for (x in x0 until x1) if (bin[off + x]) seeds.add(off + x)
+            }
+            return if (seeds.isNotEmpty()) floodFillMask80(bin, seeds.toIntArray()) else anchorMask80
+        }
+
+        fun isConnectedToMask(box: PersonMemoryEngine.FaceBox, mask: BooleanArray?, includeUpperTorso: Boolean = true): Boolean {
+            if (mask == null || !box.isValidBox) return false
+            val g = 80
+            val bottom = if (includeUpperTorso) (box.bottom + box.height * 1.4f).coerceAtMost(1f) else box.bottom
             val x0 = (box.left * g).toInt().coerceIn(0, g - 1)
             val y0 = (box.top * g).toInt().coerceIn(0, g - 1)
             val x1 = (box.right * g).toInt().coerceIn(x0 + 1, g)
-            val y1 = (box.bottom * g).toInt().coerceIn(y0 + 1, g)
+            val y1 = (bottom * g).toInt().coerceIn(y0 + 1, g)
             for (y in y0 until y1) {
                 val off = y * g
                 for (x in x0 until x1) if (mask[off + x]) return true
             }
             return false
         }
+
+        fun isConnectedToAnchor(box: PersonMemoryEngine.FaceBox): Boolean =
+            isConnectedToMask(box, anchorMask80, includeUpperTorso = true)
 
         fun scoreFace(box: PersonMemoryEngine.FaceBox): Float =
             if (hasNoForegroundSubject) 0f

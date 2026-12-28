@@ -1791,7 +1791,7 @@ class PeopleViewModel(
                 state = state,
                 actedKey = "merge_$pairKey",
                 keyOf = { it.deckKey },
-                transformRemaining = { PeopleReviewDeckEngine.pruneAfterMergeAccepted(it, suggestion) }
+                transformRemaining = { PeopleReviewDeckEngine.pruneAfterMergeAccepted(it, suggestion, latestVerifiedCollageIds) }
             )
         }
         if (nextDeck.activeItems.isEmpty() && nextDeck.batchCompleted) {
@@ -2030,6 +2030,12 @@ class PeopleViewModel(
         }
         val all = uiState.value.visiblePersons + uiState.value.singlePhotoPersons + uiState.value.hiddenPersons
         val target = all.firstOrNull { it.personId == targetPersonId }
+        val sourceSummaries = sources.mapNotNull { id -> all.firstOrNull { it.personId == id } }
+        if (target != null && sourceSummaries.any { it.isPet != target.isPet }) {
+            clearSelection()
+            snackbarFlow.value = "People and pets can't be combined together"
+            return
+        }
         val sourceSet = sources.toSet()
         val cleanName = combinedName.trim()
         val label = cleanName
@@ -2040,17 +2046,21 @@ class PeopleViewModel(
         pendingMergedAwayIdsFlow.update { it + sourceSet }
         viewModelScope.launch {
             try {
-                smartRecognitionManager.mergePersons(
+                val res = smartRecognitionManager.mergePersonsWithResult(
                     targetPersonId = targetPersonId,
                     sourcePersonIds = sources,
                     overrideName = cleanName.takeIf { it.isNotEmpty() },
                     isUserInitiated = true
                 )
-                awaitMergedAwayRemovedFromLivePersons(sourceSet)
-                resetReviewDeckSession()
-                possiblePromptsRefreshTick.update { it + 1 }
-                val groupWord = if (sources.size == 1) "group" else "groups"
-                snackbarFlow.value = "Combined ${sources.size} $groupWord into $label"
+                if (res.mergedSourceCount > 0) {
+                    awaitMergedAwayRemovedFromLivePersons(sourceSet)
+                    resetReviewDeckSession()
+                    possiblePromptsRefreshTick.update { it + 1 }
+                    val groupWord = if (res.mergedSourceCount == 1) "group" else "groups"
+                    snackbarFlow.value = "Combined ${res.mergedSourceCount} $groupWord into $label"
+                } else {
+                    snackbarFlow.value = "People and pets can't be combined together"
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -2078,6 +2088,11 @@ class PeopleViewModel(
             clearSelection()
             return
         }
+        if (dragged.isPet != target.isPet) {
+            clearSelection()
+            snackbarFlow.value = "People and pets can't be combined together"
+            return
+        }
         val (primary, secondary) = resolveCombineOrder(dragged = dragged, target = target)
         val cleanName = combinedName.trim()
         val label = cleanName.ifBlank { primary.name }.ifBlank { if (primary.isPet) "1 pet" else "1 person" }
@@ -2087,16 +2102,20 @@ class PeopleViewModel(
         pendingMergedAwayIdsFlow.update { it + mergedOut }
         viewModelScope.launch {
             try {
-                smartRecognitionManager.mergePersons(
+                val res = smartRecognitionManager.mergePersonsWithResult(
                     targetPersonId = primary.personId,
                     sourcePersonIds = listOf(secondary.personId),
                     overrideName = cleanName.takeIf { it.isNotEmpty() },
                     isUserInitiated = true
                 )
-                awaitMergedAwayRemovedFromLivePersons(mergedOut)
-                resetReviewDeckSession()
-                possiblePromptsRefreshTick.update { it + 1 }
-                snackbarFlow.value = "Combined into $label"
+                if (res.mergedSourceCount > 0) {
+                    awaitMergedAwayRemovedFromLivePersons(mergedOut)
+                    resetReviewDeckSession()
+                    possiblePromptsRefreshTick.update { it + 1 }
+                    snackbarFlow.value = "Combined into $label"
+                } else {
+                    snackbarFlow.value = "People and pets can't be combined together"
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -2484,6 +2503,7 @@ data class PersonDetailUiState(
     val personFaces: List<LightFaceRow> = emptyList(),
     val faceCropByItemId: Map<String, String> = emptyMap(),
     val otherPersons: List<PersonSummary> = emptyList(),
+    val hasAnyCombineCandidate: Boolean = false,
     val linkableEarlierCandidates: List<LinkableAgeCandidateUi> = emptyList(),
     val combineCandidates: List<CombineCandidateUi> = emptyList(),
     val folderMergeSuggestions: List<PersonMergeSuggestionUi> = emptyList(),
@@ -2840,6 +2860,7 @@ class PersonDetailViewModel(
             peopleNamesByItem = peopleNamesByItem,
             availableYears = availableYears,
             otherPersons = others,
+            hasAnyCombineCandidate = current != null && nonHiddenOthers.any { it.isPet == current.isPet },
             linkableEarlier = emptyList(),
             combineCandidates = emptyList(),
             folderMergeSuggestions = folderMergeRaw,
@@ -3291,9 +3312,9 @@ class PersonDetailViewModel(
                 personContentFlow
                     .map {
                         Triple(
+                            it.person != null,
                             it.person?.photoCount ?: 0,
-                            it.person?.isNamed ?: false,
-                            it.person?.isFavorite ?: false
+                            (it.person?.isNamed ?: false) || (it.person?.isFavorite ?: false)
                         )
                     }
                     .distinctUntilChanged(),
@@ -3314,9 +3335,16 @@ class PersonDetailViewModel(
                     if (isPossibleMatchesSheetOpenFlow.value) {
                         return@collectLatest
                     }
-                    val (photoCount, isNamed, isFavorite) = meta
+                    val (hasLoadedPerson, photoCount, isNamedOrFav) = meta
                     val (isIndexing, tick) = scanAndTick
-                    if ((photoCount < 2 && !isNamed && !isFavorite) || mediaById.isEmpty()) {
+                    if (!hasLoadedPerson || mediaById.isEmpty()) {
+                        // Do not wipe a warm possible-matches list during transient cold stream loading!
+                        if (initialPossibleLoaded && mediaById.isEmpty()) {
+                            possibleMatchesFlow.value = emptyList()
+                        }
+                        return@collectLatest
+                    }
+                    if (photoCount < 2 && !isNamedOrFav) {
                         possibleMatchesFlow.value = emptyList()
                         initialPossibleLoaded = true
                         return@collectLatest
@@ -3331,6 +3359,11 @@ class PersonDetailViewModel(
                             maxResults = 20
                         )
                     }.getOrDefault(emptyList())
+                    // Re-check AFTER the async DB/LVFace query completes so an in-flight refresh NEVER
+                    // wipes or replaces cards right after the user tapped the Possible Matches banner!
+                    if (isPossibleMatchesSheetOpenFlow.value) {
+                        return@collectLatest
+                    }
                     val freshUi = raw.mapNotNull { m ->
                         val item = mediaById[m.itemId] ?: return@mapNotNull null
                         PossibleFaceMatchUi(
@@ -3522,11 +3555,17 @@ class PersonDetailViewModel(
     ) { resolved, prefs, net, inter, combineCandidates ->
         val content = resolved.content
         val params = resolved.params
-        val activeFolderSourceIds = inter.folderMergeSuggestions.mapTo(HashSet()) { it.source.personId }
+        // Never let async folderMergeSuggestions strip items out from under an open review sheet
+        // (which previously caused tapping "Review" to immediately slam the sheet closed!).
+        val activeFolderSourceIds = if (isPossibleMatchesSheetOpenFlow.value) {
+            emptySet()
+        } else {
+            inter.folderMergeSuggestions.mapTo(HashSet()) { it.source.personId }
+        }
         val dedupedPossibleMatches = if (activeFolderSourceIds.isEmpty()) {
             inter.possibleMatches
         } else {
-            inter.possibleMatches.filterNot { it.sourcePersonId in activeFolderSourceIds }
+            inter.possibleMatches.filterNot { it.sourcePersonId.isNotBlank() && it.sourcePersonId in activeFolderSourceIds }
         }
         PersonDetailUiState(
             person = content.person,
@@ -3535,6 +3574,7 @@ class PersonDetailViewModel(
             personFaces = content.faces,
             faceCropByItemId = content.faceCropByItemId,
             otherPersons = content.otherPersons,
+            hasAnyCombineCandidate = content.hasAnyCombineCandidate,
             linkableEarlierCandidates = content.linkableEarlier,
             combineCandidates = combineCandidates,
             folderMergeSuggestions = inter.folderMergeSuggestions,
@@ -4374,7 +4414,10 @@ class PersonDetailViewModel(
     fun combineWithPersons(otherPersonIds: List<String>) {
         if (otherPersonIds.isEmpty()) return
         val current = uiState.value.person
-        val selectedSummaries = uiState.value.otherPersons.filter { it.personId in otherPersonIds }
+        val knownOthersById = LinkedHashMap<String, PersonSummary>()
+        for (c in uiState.value.combineCandidates) knownOthersById[c.person.personId] = c.person
+        for (o in uiState.value.otherPersons) knownOthersById.putIfAbsent(o.personId, o)
+        val selectedSummaries = otherPersonIds.mapNotNull { knownOthersById[it] }
         val isCrossAgeMerge = current != null && selectedSummaries.any { it.ageBand != current.ageBand }
         viewModelScope.launch {
             // If viewing an unnamed baby/child (or unnamed misclassified pet) and combining with a
@@ -4757,6 +4800,7 @@ class PersonDetailViewModel(
         val peopleNamesByItem: Map<String, List<String>>,
         val availableYears: List<Int>,
         val otherPersons: List<PersonSummary>,
+        val hasAnyCombineCandidate: Boolean = false,
         val linkableEarlier: List<LinkableAgeCandidateUi>,
         val combineCandidates: List<CombineCandidateUi>,
         val folderMergeSuggestions: List<PersonMergeSuggestionUi> = emptyList(),

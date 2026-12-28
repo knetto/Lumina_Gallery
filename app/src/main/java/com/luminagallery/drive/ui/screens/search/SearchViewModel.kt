@@ -494,11 +494,14 @@ class SearchViewModel(
                 parsed.negatedSceneTerms.isNotEmpty()
 
             val scopedCandidates = if (hasParsedScope) {
-                val parsedPersonPhotoIds: Set<String>? = if (parsed.matchedPersonIds.isNotEmpty()) {
+                val parsedPersonPhotoIds: Set<String>? = if (parsed.matchedPersonIdGroups.isNotEmpty()) {
                     var acc: Set<String>? = null
-                    for (pid in parsed.matchedPersonIds) {
-                        val pIds = visiblePeople.firstOrNull { it.personId == pid }?.photoIds.orEmpty()
-                        acc = if (acc == null) pIds else acc.intersect(pIds)
+                    for (group in parsed.matchedPersonIdGroups) {
+                        val groupPhotos = HashSet<String>()
+                        for (pid in group) {
+                            visiblePeople.firstOrNull { it.personId == pid }?.photoIds?.let(groupPhotos::addAll)
+                        }
+                        acc = if (acc == null) groupPhotos else acc.intersect(groupPhotos)
                     }
                     acc.orEmpty()
                 } else null
@@ -714,10 +717,14 @@ class SearchViewModel(
         SearchInteraction(selected, exporting, progress, info, share, snack)
     }
 
+    // Emit only on indexing start/stop transitions rather than every single scanned photo tick so
+    // background library scans never force full-screen Search recompositions on every photo.
     private val liveProgressFlow = combine(
-        ocrIndexerManager.progress,
-        smartRecognitionManager.progress
-    ) { ocrProg, smartProg -> ocrProg to smartProg }
+        ocrIndexerManager.progress.map { it.isIndexing }.distinctUntilChanged(),
+        smartRecognitionManager.progress.map { it.isIndexing }.distinctUntilChanged()
+    ) { ocrIndexing, smartIndexing ->
+        OcrIndexProgress(isIndexing = ocrIndexing) to SmartIndexProgress(isIndexing = smartIndexing)
+    }
 
     val uiState: StateFlow<SearchUiState> = combine(
         queryControlsFlow,

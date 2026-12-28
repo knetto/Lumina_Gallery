@@ -152,6 +152,7 @@ internal class YuNetFaceDetector(private val context: Context) {
                 val cy = ((row + boxes[4*i+1]) * stride - dst.top) * sy
                 val halfW = exp(boxes[4*i+2]) * stride * sx / 2
                 val halfH = exp(boxes[4*i+3]) * stride * sy / 2
+                if (!cx.isFinite() || !cy.isFinite() || !halfW.isFinite() || !halfH.isFinite() || halfW <= 0f || halfH <= 0f) continue
                 val l = (cx-halfW).coerceIn(0f, width.toFloat())
                 val t = (cy-halfH).coerceIn(0f, height.toFloat())
                 val r = (cx+halfW).coerceIn(0f, width.toFloat())

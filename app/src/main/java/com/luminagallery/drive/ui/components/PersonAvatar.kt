@@ -48,6 +48,7 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import com.luminagallery.drive.LocalGalleryImageLoader
+import com.luminagallery.drive.data.repository.ai.FaceEmbeddingEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import java.io.File
 
@@ -70,12 +71,17 @@ fun PersonAvatar(
     val context = LocalContext.current
     val imageLoader = LocalGalleryImageLoader.current
     var loadFailed by remember(cropPath) { mutableStateOf(false) }
-    val request = remember(cropPath) {
+    val cacheRev = cropPath?.takeIf { it.isNotBlank() }?.let { path ->
+        val sep = path.lastIndexOf(File.separatorChar)
+        val fileName = if (sep >= 0 && sep + 1 < path.length) path.substring(sep + 1) else path
+        FaceEmbeddingEngine.avatarCacheKeySuffix(fileName)
+    }
+    val request = remember(cropPath, cacheRev) {
         cropPath?.takeIf { it.isNotBlank() }?.let { path ->
             val file = File(path)
             ImageRequest.Builder(context)
                 .data(file)
-                .memoryCacheKey("person_avatar_${file.name}")
+                .memoryCacheKey("person_avatar_${file.name}_${cacheRev ?: "0"}")
                 .size(256)
                 .crossfade(false)
                 .build()

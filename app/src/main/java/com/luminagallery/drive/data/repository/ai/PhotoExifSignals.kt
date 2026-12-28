@@ -216,29 +216,32 @@ internal object PhotoExifSignalExtractor {
             var signals = baseResult.first
             val rot = baseResult.second
             val flipped = baseResult.third
-            // Strictly bounded <= 512 KB tail scan on local URIs via AssetFileDescriptor FileChannel
-            // so Samsung SEFT (Front_Cam_Selfie_Info, PhotoEditor_Re_Edit_Data, DepthMap_Data) and
-            // Android DDF depth trailers are actually read on local phone photos!
-            if (extractGDepth && (signals.hardwareDepthMap == null || !signals.isFrontCameraSelfie || !signals.isEditedCameraPhoto)) {
+            // Strictly bounded <= 512 KB pooled tail scan on local camera URIs via AssetFileDescriptor
+            // FileChannel so Samsung SEFT and Android DDF depth trailers are read with zero GC churn.
+            if (extractGDepth &&
+                signals.hasCameraExif &&
+                (signals.hardwareDepthMap == null || !signals.isFrontCameraSelfie || !signals.isEditedCameraPhoto)
+            ) {
                 runCatching {
                     context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
                         val len = afd.length
                         if (len > 64L && len > FAST_EXIF_HEADER_BYTES.toLong()) {
                             val readSize = minOf(len, MAX_TAIL_SCAN_BYTES.toLong()).toInt()
-                            val tail = ByteArray(readSize)
-                            java.io.FileInputStream(afd.fileDescriptor).use { fis ->
-                                val ch = fis.channel
-                                val baseOff = afd.startOffset.coerceAtLeast(0L)
-                                ch.position(baseOff + len - readSize)
-                                val bb = java.nio.ByteBuffer.wrap(tail)
-                                var got = 0
-                                while (got < readSize) {
-                                    val n = ch.read(bb)
-                                    if (n <= 0) break
-                                    got += n
-                                }
-                                if (got >= 32) {
-                                    signals = parseTailMetadata(tail, got, signals, rot, flipped)
+                            withPooledBuffer(xmpHeaderPool, MAX_TAIL_SCAN_BYTES) { tail ->
+                                java.io.FileInputStream(afd.fileDescriptor).use { fis ->
+                                    val ch = fis.channel
+                                    val baseOff = afd.startOffset.coerceAtLeast(0L)
+                                    ch.position(baseOff + len - readSize)
+                                    val bb = java.nio.ByteBuffer.wrap(tail, 0, readSize)
+                                    var got = 0
+                                    while (got < readSize) {
+                                        val n = ch.read(bb)
+                                        if (n <= 0) break
+                                        got += n
+                                    }
+                                    if (got >= 32) {
+                                        signals = parseTailMetadata(tail, got, signals, rot, flipped)
+                                    }
                                 }
                             }
                         }
@@ -277,13 +280,14 @@ internal object PhotoExifSignalExtractor {
         val len = file.length()
         if (len < 32L) return base
         val readSize = minOf(len, MAX_TAIL_SCAN_BYTES.toLong()).toInt()
-        val buf = ByteArray(readSize)
         return runCatching {
-            java.io.RandomAccessFile(file, "r").use { raf ->
-                raf.seek(len - readSize)
-                raf.readFully(buf)
+            withPooledBuffer(xmpHeaderPool, MAX_TAIL_SCAN_BYTES) { buf ->
+                java.io.RandomAccessFile(file, "r").use { raf ->
+                    raf.seek(len - readSize)
+                    raf.readFully(buf, 0, readSize)
+                }
+                parseTailMetadata(buf, readSize, base, rotationDegrees, isFlipped)
             }
-            parseTailMetadata(buf, readSize, base, rotationDegrees, isFlipped)
         }.getOrDefault(base)
     }
 
@@ -373,7 +377,16 @@ internal object PhotoExifSignalExtractor {
                     }
                     j++
                 }
-                if (foundEnd > 0 && foundEnd - i >= 64) return i until foundEnd
+                if (foundEnd > 0 && foundEnd - i >= 64) {
+                    // Guard against misreading an Ultra HDR GainMap JPEG as a hardware depth map
+                    // when both GainMap and depth markers coexist in the trailer.
+                    val isGainMapJpeg = containsAsciiBytes(tail, minOf(foundEnd, i + 2048), ULTRA_HDR_HDRGM_MARKER) &&
+                        !containsAsciiBytes(tail, minOf(foundEnd, i + 2048), DDF_DEPTH_SEMANTIC_MARKER) &&
+                        !containsAsciiBytes(tail, minOf(foundEnd, i + 2048), SAMSUNG_DEPTHMAP_DATA_MARKER)
+                    if (!isGainMapJpeg) return i until foundEnd
+                    i = foundEnd
+                    continue
+                }
             }
             // Embedded PNG signature .. IEND (49 45 4E 44 AE 42 60 82)
             if ((tail[i].toInt() and 0xFF) == 0x89 &&

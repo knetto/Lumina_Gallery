@@ -275,7 +275,9 @@ fun SpecialCollectionScreen(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         pendingSender = null
-        if (result.resultCode == Activity.RESULT_OK) {
+        val approved = result.resultCode == Activity.RESULT_OK
+        container.localMediaRepository.notifySystemRemovalCompleted(approved)
+        if (approved) {
             selectedTrashIds = emptySet()
             container.localMediaRepository.refreshTrashAsync()
             container.localMediaRepository.notifyPermissionChanged()

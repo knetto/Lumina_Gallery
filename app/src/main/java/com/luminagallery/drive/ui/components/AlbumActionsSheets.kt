@@ -202,7 +202,9 @@ fun AlbumOperationsHost(
     ) { result ->
         val req = pendingTrashRequest
         pendingTrashRequest = null
-        if (result.resultCode == Activity.RESULT_OK && req != null) {
+        val approved = result.resultCode == Activity.RESULT_OK && req != null
+        appContainer.localMediaRepository.notifySystemRemovalCompleted(approved)
+        if (approved && req != null) {
             appContainer.localMediaRepository.notifyPermissionChanged()
             val msg = if (req.albums.size == 1) {
                 "Moved \"${req.albums.first().name}\" to trash"

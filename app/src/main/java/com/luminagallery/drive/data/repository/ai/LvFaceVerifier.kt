@@ -57,6 +57,7 @@ internal class LvFaceVerifier(
         references.clear()
         runCatching { session?.close() }
         session = null
+        OnnxRuntimeSupport.clearActiveModelKey(MODEL)
         reusablePixels = null
         reusableInputArr = null
         reusableInputBuf = null
@@ -339,9 +340,14 @@ internal class LvFaceVerifier(
                 val a = rows.getOrNull(0) as? FloatArray ?: return null
                 val b = rows.getOrNull(1) as? FloatArray ?: return null
                 if (a.size != EMBED_DIM || b.size != EMBED_DIM) return null
+                if (!a.all { it.isFinite() } || !b.all { it.isFinite() }) return null
                 val x = FaceClusteringEngine.l2Normalize(a)
                 val y = FaceClusteringEngine.l2Normalize(b)
-                return FaceClusteringEngine.l2Normalize(FloatArray(EMBED_DIM) { x[it] + y[it] })
+                val fused = FaceClusteringEngine.l2Normalize(FloatArray(EMBED_DIM) { x[it] + y[it] })
+                var sumSq = 0f
+                for (v in fused) sumSq += v * v
+                if (!sumSq.isFinite() || sumSq < 0.5f) return null
+                return fused
             }
         }
     }

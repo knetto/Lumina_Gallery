@@ -276,20 +276,32 @@ internal object SparseKnnClusterIndex {
             for (sPos in 0 until sFilled) {
                 val j = shortIdx[sPos]
                 val cj = nodes[j]
-                var s = FaceClusteringEngine.fastCosineSimilarity(
-                    ci.centroid, invNorms[i], cj.centroid, invNorms[j]
-                )
+                val isPetPair = ci.entityKind != PersonClusterEntity.KIND_HUMAN
+                fun pairSim(a: FloatArray, invA: Float, b: FloatArray, invB: Float): Float =
+                    if (isPetPair) PetRecognitionEngine.petAwareCosineSimilarity(a, b)
+                    else FaceClusteringEngine.fastCosineSimilarity(a, invA, b, invB)
+                var s = pairSim(ci.centroid, invNorms[i], cj.centroid, invNorms[j])
                 if (ci.prototypes.isNotEmpty() || cj.prototypes.isNotEmpty()) {
                     for (p in ci.prototypes) {
                         if (p.embedding.size == cj.centroid.size) {
-                            val ps = FaceClusteringEngine.fastCosineSimilarity(p.embedding, p.invNorm, cj.centroid, invNorms[j])
+                            val ps = pairSim(p.embedding, p.invNorm, cj.centroid, invNorms[j])
                             if (ps > s) s = ps
                         }
                     }
                     for (p in cj.prototypes) {
                         if (p.embedding.size == ci.centroid.size) {
-                            val ps = FaceClusteringEngine.fastCosineSimilarity(ci.centroid, invNorms[i], p.embedding, p.invNorm)
+                            val ps = pairSim(ci.centroid, invNorms[i], p.embedding, p.invNorm)
                             if (ps > s) s = ps
+                        }
+                    }
+                    if (ci.prototypes.isNotEmpty() && cj.prototypes.isNotEmpty()) {
+                        for (pA in ci.prototypes) {
+                            for (pB in cj.prototypes) {
+                                if (pA.embedding.size == pB.embedding.size) {
+                                    val ps = pairSim(pA.embedding, pA.invNorm, pB.embedding, pB.invNorm)
+                                    if (ps > s) s = ps
+                                }
+                            }
                         }
                     }
                 }
@@ -297,7 +309,7 @@ internal object SparseKnnClusterIndex {
                     if (ex.size == cj.centroid.size) {
                         val exInv = FaceClusteringEngine.computeInvNorm(ex)
                         if (exInv > 0f) {
-                            val ps = FaceClusteringEngine.fastCosineSimilarity(ex, exInv, cj.centroid, invNorms[j])
+                            val ps = pairSim(ex, exInv, cj.centroid, invNorms[j])
                             if (ps > s) s = ps
                         }
                     }
@@ -306,7 +318,7 @@ internal object SparseKnnClusterIndex {
                     if (ex.size == ci.centroid.size) {
                         val exInv = FaceClusteringEngine.computeInvNorm(ex)
                         if (exInv > 0f) {
-                            val ps = FaceClusteringEngine.fastCosineSimilarity(ci.centroid, invNorms[i], ex, exInv)
+                            val ps = pairSim(ci.centroid, invNorms[i], ex, exInv)
                             if (ps > s) s = ps
                         }
                     }
@@ -479,7 +491,10 @@ internal object SparseKnnClusterIndex {
                 val temporalOnlySeparation = !partnerRivalHardConflict &&
                     partnerRivalSim >= min(edgeSim - 0.12f, hardFloor)
                 if (temporalOnlySeparation) continue
-                if (nb.sims[k] >= edgeSim - margin) return true
+                // Compare rivals in the same score space (including pet boosts when !isHuman)
+                val rivalScore = if (isHuman) nb.sims[k]
+                else FaceClusteringEngine.combinedAutoConsolidationSim(cNode, cr, isHuman = false, dogCache = dogCache).second
+                if (rivalScore >= edgeSim - margin) return true
             }
             return false
         }
@@ -492,6 +507,11 @@ internal object SparseKnnClusterIndex {
                 val hi = max(i, j)
                 val key = (lo.toLong() shl 32) or (hi.toLong() and 0xFFFFFFFFL)
                 if (!seenPairs.add(key)) continue
+                // Enforce mutual top-K parity with dense graph so one-sided distant rank-24 edges don't chain.
+                val nbLoCheck = index.neighbors[lo]
+                val nbHiCheck = index.neighbors[hi]
+                val mutualTopK = nbLoCheck.contains(hi) && nbHiCheck.contains(lo)
+                if (!mutualTopK) continue
                 val ci = rawKindClusters[lo]
                 val cj = rawKindClusters[hi]
                 if (!FaceClusteringEngine.isAutoConsolidationPairEligible(ci, cj, rejectedPairs, effYouthIds)) continue
@@ -554,14 +574,19 @@ internal object SparseKnnClusterIndex {
                     })
                 }
                 if (!okEx) continue
-                // Mirror dense graph pet safety guard: headless multi-photo cat/dog clusters must
-                // clear reciprocal top-1 + raw centroid floor so sparse >1,200 scaling has zero safety cliff!
+                // Mirror dense graph pet safety guard: BOTH dual-head contradiction veto AND headless
+                // multi-photo cat/dog reciprocal guards so sparse >1,200 scaling has zero safety cliff!
                 if (!isHuman && entityKind != PersonClusterEntity.KIND_PET_BIRD &&
                     PetRecognitionEngine.isDinoPetEmbedding(ci.centroid.size)
                 ) {
                     val headPairSim = PetRecognitionEngine.evaluateDualPetHeadPair(ci, cj)
                     val bothHaveHeads = headPairSim > PetRecognitionEngine.HEAD_SIM_UNAVAILABLE_GUARD
-                    if (!bothHaveHeads) {
+                    if (bothHaveHeads) {
+                        val isV2Head = ci.petHeadCentroid?.size == PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS ||
+                            cj.petHeadCentroid?.size == PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS
+                        val headMin = if (isV2Head) 0.48f else 0.68f
+                        if (headPairSim < headMin) continue
+                    } else {
                         val nbLo = index.neighbors[lo]
                         val nbHi = index.neighbors[hi]
                         val mutualTop1 = (nbLo.count > 0 && nbLo.indices[0] == hi) &&
@@ -577,9 +602,9 @@ internal object SparseKnnClusterIndex {
                     }
                 }
                 val csls = sim - 0.20f * (hubVals[lo] + hubVals[hi]) + 0.05f * jaccard
-                // CSLS hubness veto parity with dense graph (`sim - 0.5*(hubLo+hubHi)` below safe floor)
-                val cslsBypassFloor = if (isHuman && FaceClusteringEngine.isArcFace512(majorityDim)) 0.62f
-                else if (isHuman) 0.72f
+                // CSLS hubness veto parity with dense graph (`cslsBypassFloor = 0.72f` for ArcFace-512)
+                val cslsBypassFloor = if (isHuman && FaceClusteringEngine.isArcFace512(majorityDim)) 0.72f
+                else if (isHuman) 0.78f
                 else PetRecognitionEngine.autoConsolidateThresholdFor(majorityDim, petSpeciesForHub) + 0.06f
                 val meanHub = 0.5f * (hubVals[lo] + hubVals[hi])
                 if (sim < cslsBypassFloor && meanHub >= splitExcludeFloor * 0.75f && (sim - meanHub) < 0.06f) {

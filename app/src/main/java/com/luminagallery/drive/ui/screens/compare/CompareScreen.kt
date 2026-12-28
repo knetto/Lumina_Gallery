@@ -148,7 +148,9 @@ fun CompareScreen(
     ) { result ->
         val removed = pendingTrashItem
         pendingTrashItem = null
-        if (result.resultCode == Activity.RESULT_OK && removed != null) {
+        val approved = result.resultCode == Activity.RESULT_OK && removed != null
+        container.localMediaRepository.notifySystemRemovalCompleted(approved)
+        if (approved && removed != null) {
             container.localMediaRepository.notifyPermissionChanged()
             items = items.filterNot { it.id == removed.id }
             scope.launch { snackbarHostState.showSnackbar("Moved ${removed.name} to Trash") }

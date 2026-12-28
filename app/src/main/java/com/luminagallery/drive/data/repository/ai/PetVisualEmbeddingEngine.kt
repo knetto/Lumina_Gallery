@@ -1089,6 +1089,9 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         )?.embedding?.takeIf { it.size == OPEN_NOODLE_DIM }
                     }
                 } else {
+                    val bodyFlipGains = computeMildWbSrgbGains(
+                        pixels, w, h, alpha = null, dx = bodyPrep.dx, dy = bodyPrep.dy, dw = bodyPrep.dw, dh = bodyPrep.dh
+                    )
                     bodyOn = runVisionFlippedPair(
                         session = openNoodle,
                         inName = openNoodleInputName,
@@ -1098,7 +1101,7 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                         w = w,
                         h = h,
                         pixelAlpha = null,
-                        chromaticGains = null,
+                        chromaticGains = bodyFlipGains,
                         zeroCenter = false,
                         captureView0Tokens = false,
                         useHalfRangeNorm = false
@@ -1122,19 +1125,37 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                 }
 
                 // For Cats / Rabbits / Small Pets / Birds, extract optional MegaDescriptor-B Q4 (1,024-d)
-                // body embedding using `pixels` (untouched because head crop wrote into `reusableHeadPixels`!).
+                // body embedding using neutral RGB(128,128,128) letterbox borders (`mean=0.5, std=0.5`)
+                // and consistent white-balance flip-TTA!
                 val megaB = if (allowHybridMegaDescriptor) ensureMegaBSession() else null
                 val bodyMegaB = if (megaB != null) {
+                    val megaFlipGains = computeMildWbSrgbGains(
+                        pixels, w, h, alpha = null, dx = bodyPrep.dx, dy = bodyPrep.dy, dw = bodyPrep.dw, dh = bodyPrep.dh
+                    )
+                    val megaPixels = if (bodyPrep.dx > 0 || bodyPrep.dy > 0 || bodyPrep.dw < w || bodyPrep.dh < h) {
+                        val neutralHalf = android.graphics.Color.rgb(128, 128, 128)
+                        val copy = pixels.copyOf()
+                        for (y in 0 until h) {
+                            val inY = y >= bodyPrep.dy && y < bodyPrep.dy + bodyPrep.dh
+                            val row = y * w
+                            for (x in 0 until w) {
+                                if (!inY || x < bodyPrep.dx || x >= bodyPrep.dx + bodyPrep.dw) {
+                                    copy[row + x] = neutralHalf
+                                }
+                            }
+                        }
+                        copy
+                    } else pixels
                     runVisionFlippedPair(
                         session = megaB,
                         inName = megaBInputName,
                         supportsDynamicBatch = megaBSupportsDynamicBatch,
                         onDynamicBatchDetected = { megaBSupportsDynamicBatch = it },
-                        pixels = pixels,
+                        pixels = megaPixels,
                         w = w,
                         h = h,
                         pixelAlpha = null,
-                        chromaticGains = null,
+                        chromaticGains = megaFlipGains,
                         zeroCenter = false,
                         captureView0Tokens = false,
                         useHalfRangeNorm = true

@@ -605,10 +605,11 @@ internal object SubjectVerificationJury {
             }
         }
 
+        val wideFlatPosterWinProb = if (wideFlatPosterWin != null && pWide != null) pWide[wideFlatPosterWin.ordinal] else 0f
         val clearWinner = topP >= FACE_CLEAR_WIN_PROB && (topP - real) >= FACE_CLEAR_WIN_MARGIN
         val lowReal = real < (if (hasStrongLivingCorroboration) FACE_LOW_REAL_PROB_CORROBORATED else FACE_LOW_REAL_PROB)
-        val effectiveTop = top ?: wideContextWin ?: tightInherentWin ?: wideFlatPosterWin
-        val effectiveTopP = maxOf(topP, wideContextWinProb, tightInherentWinProb)
+        val effectiveTop = wideContextWin ?: tightInherentWin ?: wideFlatPosterWin ?: top
+        val effectiveTopP = maxOf(topP, wideContextWinProb, tightInherentWinProb, wideFlatPosterWinProb)
         // Open-set OOD wall-poster guard: require minimal depiction evidence (or real < 0.45) before
         // rejecting solely on depth flatness so dark/vintage real faces with topNonHuman=0.02 survive!
         val flatUnsure = isDepthFlatPlane && !hasStrongLivingCorroboration &&

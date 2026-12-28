@@ -335,6 +335,7 @@ class CleanOutViewModel(
 
     fun onTrashCompleted(approved: Boolean) {
         _uiState.update { it.copy(pendingTrashSender = null) }
+        localMediaRepository.notifySystemRemovalCompleted(approved)
         if (approved) {
             localMediaRepository.notifyPermissionChanged()
             _uiState.update { it.copy(snackbarMessage = "Moved selected items to trash") }

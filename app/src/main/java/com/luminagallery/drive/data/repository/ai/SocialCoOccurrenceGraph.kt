@@ -117,12 +117,11 @@ internal object SocialCoOccurrenceGraph {
         fun localDayKey(epochMs: Long): Long = (epochMs + tz.getOffset(epochMs)) / MS_PER_DAY
         val allDays = HashSet<Long>()
         val personDays = HashMap<String, MutableSet<Long>>()
-        // Track actual co-presence within the SAME photo (or within a 6-hour local outing session
-        // on dated photos) so strangers photographed separately on the same day or undated (`0L`)
-        // downloads never create fake co-occurrence links!
+        // Track actual co-presence within the SAME photo (or within a rolling 6-hour outing session
+        // that works cleanly across midnight!) so strangers photographed separately never create fake links.
         val photoPeople = HashMap<String, MutableSet<String>>()
         val photoDay = HashMap<String, Long>()
-        val daySessionEvents = HashMap<Long, MutableList<Pair<Long, String>>>()
+        val datedEvents = ArrayList<Pair<Long, String>>(appearances.size)
 
         for ((photoId, personId, epochMs) in appearances) {
             if (personId.isBlank()) continue
@@ -131,7 +130,7 @@ internal object SocialCoOccurrenceGraph {
             if (hasValidDate) {
                 allDays.add(day)
                 personDays.getOrPut(personId) { HashSet() }.add(day)
-                daySessionEvents.getOrPut(day) { ArrayList(4) }.add(epochMs to personId)
+                datedEvents.add(epochMs to personId)
             }
             if (photoId.isNotBlank()) {
                 photoPeople.getOrPut(photoId) { HashSet() }.add(personId)
@@ -152,25 +151,44 @@ internal object SocialCoOccurrenceGraph {
             }
         }
         val sessionWindowMs = 6L * 3_600_000L
-        for ((day, events) in daySessionEvents) {
-            if (events.size < 2) continue
-            val personTimes = HashMap<String, MutableList<Long>>()
-            for ((ts, pid) in events) personTimes.getOrPut(pid) { ArrayList(2) }.add(ts)
-            if (personTimes.size < 2 || personTimes.size > 40) continue
-            val entries = personTimes.entries.toList()
-            for (i in 0 until entries.size) {
-                val (pidA, timesA) = entries[i]
-                for (j in i + 1 until entries.size) {
-                    val (pidB, timesB) = entries[j]
-                    val key = canonicalPair(pidA, pidB)
-                    if (pairDistinctDays[key]?.contains(day) == true) continue
-                    val closeInSession = timesA.any { ta ->
-                        timesB.any { tb -> kotlin.math.abs(ta - tb) <= sessionWindowMs }
+        if (datedEvents.size >= 2) {
+            datedEvents.sortBy { it.first }
+            // Partition into contiguous rolling 6-hour outing blocks (crossing midnight seamlessly!)
+            var blockStart = 0
+            while (blockStart < datedEvents.size) {
+                var blockEnd = blockStart + 1
+                while (blockEnd < datedEvents.size &&
+                    datedEvents[blockEnd].first - datedEvents[blockEnd - 1].first <= sessionWindowMs &&
+                    datedEvents[blockEnd].first - datedEvents[blockStart].first <= 18L * 3_600_000L
+                ) {
+                    blockEnd++
+                }
+                if (blockEnd - blockStart >= 2) {
+                    val personTimes = HashMap<String, MutableList<Long>>()
+                    for (idx in blockStart until blockEnd) {
+                        val (ts, pid) = datedEvents[idx]
+                        personTimes.getOrPut(pid) { ArrayList(2) }.add(ts)
                     }
-                    if (closeInSession) {
-                        pairDistinctDays.getOrPut(key) { HashSet() }.add(day)
+                    if (personTimes.size in 2..40) {
+                        val anchorDay = localDayKey(datedEvents[blockStart].first)
+                        val entries = personTimes.entries.toList()
+                        for (i in 0 until entries.size) {
+                            val (pidA, timesA) = entries[i]
+                            for (j in i + 1 until entries.size) {
+                                val (pidB, timesB) = entries[j]
+                                val key = canonicalPair(pidA, pidB)
+                                if (pairDistinctDays[key]?.contains(anchorDay) == true) continue
+                                val closeInSession = timesA.any { ta ->
+                                    timesB.any { tb -> kotlin.math.abs(ta - tb) <= sessionWindowMs }
+                                }
+                                if (closeInSession) {
+                                    pairDistinctDays.getOrPut(key) { HashSet() }.add(anchorDay)
+                                }
+                            }
+                        }
                     }
                 }
+                blockStart = blockEnd
             }
         }
         val pairDays = pairDistinctDays.mapValues { it.value.size }

@@ -376,6 +376,20 @@ class LocalMediaRepository(
     @Volatile
     var onItemsRemovedFromActiveLibrary: ((List<String>) -> Unit)? = null
 
+    private val pendingSystemRemovalIds = java.util.concurrent.atomic.AtomicReference<List<String>>(emptyList())
+
+    /**
+     * Call immediately after an Android 11+ system trash/delete `IntentSender` returns so
+     * confirmed deletions purge AI face/scene caches immediately without waiting for the next scan.
+     */
+    fun notifySystemRemovalCompleted(approved: Boolean) {
+        val ids = pendingSystemRemovalIds.getAndSet(emptyList())
+        if (approved && ids.isNotEmpty()) {
+            trashRefreshTrigger.value++
+            runCatching { onItemsRemovedFromActiveLibrary?.invoke(ids) }
+        }
+    }
+
     fun observeAllLocalMedia(): Flow<List<MediaItem>> = sharedAllLocalMedia
 
     /** A limited permission or an unavailable provider cannot confirm a photo was deleted. */
@@ -1175,9 +1189,13 @@ class LocalMediaRepository(
             } else null
         }
         if (uris.isEmpty()) return null
-        return runCatching {
+        val sender = runCatching {
             MediaStore.createTrashRequest(context.contentResolver, uris, toTrash).intentSender
         }.getOrNull()
+        if (sender != null) {
+            pendingSystemRemovalIds.set(if (toTrash) items.map { it.id } else emptyList())
+        }
+        return sender
     }
 
     fun buildPermanentDeleteIntentSender(items: List<MediaItem>): IntentSender? {
@@ -1188,9 +1206,13 @@ class LocalMediaRepository(
             } else null
         }
         if (uris.isEmpty()) return null
-        return runCatching {
+        val sender = runCatching {
             MediaStore.createDeleteRequest(context.contentResolver, uris).intentSender
         }.getOrNull()
+        if (sender != null) {
+            pendingSystemRemovalIds.set(items.map { it.id })
+        }
+        return sender
     }
 
     fun readMediaLatLon(item: MediaItem): Pair<Double, Double>? {

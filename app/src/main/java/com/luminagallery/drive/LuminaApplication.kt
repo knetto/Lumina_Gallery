@@ -27,6 +27,7 @@ class LuminaApplication : Application(), Configuration.Provider, SingletonImageL
         runCatching { WidgetRefreshScheduler.syncSchedule(this) }
         runCatching { LuminaPhotoWidgetProvider.scheduleColdStartRecovery(this) }
         LuminaPhotoWidgetProvider.refreshOnExclusionsChanged(this, container.galleryExtrasRepository.excludedAlbumIdsFlow)
+        LuminaPhotoWidgetProvider.refreshOnHiddenPeopleChanged(this, container.smartRecognitionManager.allPersonsFlow)
     }
 
     override fun onTrimMemory(level: Int) {

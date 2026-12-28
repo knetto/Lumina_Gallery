@@ -115,7 +115,11 @@ import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartObjectVocabulary
 import com.luminagallery.drive.domain.model.ExifMetadata
 import com.luminagallery.drive.domain.model.MediaItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -157,8 +161,32 @@ fun ExifMetadataBottomSheet(
     val detectedFaces by remember(item.id) {
         container.smartRecognitionManager.observeFacesForPhoto(item.id)
     }.collectAsStateWithLifecycle(initialValue = emptyList())
-    val allPersons by container.smartRecognitionManager.allPersonsFlow
-        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val allPersons by remember {
+        combine(
+            container.smartRecognitionManager.allPersonsFlow,
+            container.smartRecognitionManager.allActiveLightFacesFlow,
+            container.localMediaRepository.observeAllLocalMedia(),
+            container.galleryRepository.searchMedia("", null, null, null),
+            container.galleryExtrasRepository.excludedAlbumIdsFlow
+        ) { persons, faces, local, drive, excluded ->
+            val blocked = container.galleryRepository.expandBlockedFolderIds(excluded)
+            val visibleItemIds = HashSet<String>(local.size + drive.size)
+            for (m in local) if (!m.isRaw && m.parentId !in blocked) visibleItemIds.add(m.id)
+            for (m in drive) if (!m.isRaw && m.parentId !in blocked) visibleItemIds.add(m.id)
+            if (visibleItemIds.isEmpty()) {
+                persons
+            } else {
+                val allFacePids = HashSet<String>(persons.size)
+                val visibleFacePids = HashSet<String>(persons.size)
+                for (f in faces) {
+                    val pid = f.personId ?: continue
+                    allFacePids.add(pid)
+                    if (f.itemId in visibleItemIds) visibleFacePids.add(pid)
+                }
+                persons.filter { p -> p.personId in visibleFacePids || p.personId !in allFacePids }
+            }
+        }.flowOn(Dispatchers.Default)
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
     val smartIndex by remember(item.id) {
         container.smartRecognitionManager.observeSmartIndexForPhoto(item.id)
     }.collectAsStateWithLifecycle(initialValue = null)
@@ -668,11 +696,19 @@ fun ExifMetadataBottomSheet(
                     }
                 linked + unlinked
             }
-            val aiSceneTags = remember(smartIndex?.semanticEmbeddingBlob) {
-                container.smartRecognitionManager.classifyPhotoScenes(
-                    semanticInt8 = smartIndex?.semanticEmbeddingBlob,
-                    maxTags = 3
-                )
+            var aiSceneTags by remember(item.id) { mutableStateOf<List<String>>(emptyList()) }
+            LaunchedEffect(item.id, smartIndex?.semanticEmbeddingBlob) {
+                val blob = smartIndex?.semanticEmbeddingBlob
+                aiSceneTags = if (blob != null && blob.isNotEmpty()) {
+                    withContext(Dispatchers.Default) {
+                        container.smartRecognitionManager.classifyPhotoScenes(
+                            semanticInt8 = blob,
+                            maxTags = 3
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
             }
             val detectedLabels = remember(smartIndex, onDemandLabels, aiSceneTags) {
                 val indexed = smartIndex?.labelsCsv.orEmpty()
@@ -1384,6 +1420,7 @@ fun ExifMetadataBottomSheet(
                                     )
                                     onCopiedMessage(
                                         if (chosenName.isNotEmpty()) "Moved to $chosenName"
+                                        else if (sourcePerson?.isPet == true) "Moved to new pet"
                                         else "Moved to new person"
                                     )
                                 }

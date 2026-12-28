@@ -970,21 +970,23 @@ class CloudProfileSyncManager(
                 .debounce(600L)
                 .collect { localAlbums ->
                     if (localAlbums.isEmpty()) return@collect
-                    val rawPending = preferencesManager.getPendingLocalCloudRulesJson()
-                    if (rawPending.isBlank()) return@collect
-                    val pending = runCatching {
-                        json.decodeFromString<PendingLocalCloudRules>(rawPending)
-                    }.getOrNull() ?: return@collect
-                    if (pending.layouts.isEmpty() &&
-                        pending.hiddenAlbums.isEmpty() &&
-                        pending.lockedAlbums.isEmpty() &&
-                        pending.customAlbumCovers.isEmpty() &&
-                        pending.mediaAnnotations.isEmpty() &&
-                        pending.albumViewPrefs.isEmpty() &&
-                        pending.savedPeople.isEmpty()
-                    ) return@collect
+                    syncMutex.withLock {
+                        val rawPending = preferencesManager.getPendingLocalCloudRulesJson()
+                        if (rawPending.isBlank()) return@withLock
+                        val pending = runCatching {
+                            json.decodeFromString<PendingLocalCloudRules>(rawPending)
+                        }.getOrNull() ?: return@withLock
+                        if (pending.layouts.isEmpty() &&
+                            pending.hiddenAlbums.isEmpty() &&
+                            pending.lockedAlbums.isEmpty() &&
+                            pending.customAlbumCovers.isEmpty() &&
+                            pending.mediaAnnotations.isEmpty() &&
+                            pending.albumViewPrefs.isEmpty() &&
+                            pending.savedPeople.isEmpty()
+                        ) return@withLock
 
-                    reconcilePendingLocalRules(pending, localAlbums)
+                        reconcilePendingLocalRules(pending, localAlbums)
+                    }
                 }
         }
     }
@@ -1072,6 +1074,7 @@ class CloudProfileSyncManager(
             }
         }
 
+        val remainingCovers = mutableListOf<CloudCustomAlbumCover>()
         val coversToInsert = mutableListOf<CustomAlbumCoverEntity>()
         for (rule in pending.customAlbumCovers) {
             val targetAlbumId = if (rule.isAlbumLocal) {
@@ -1080,9 +1083,13 @@ class CloudProfileSyncManager(
                     savedRelativePath = rule.albumRelativePath,
                     savedFolderName = rule.albumFolderName,
                     localAlbums = localAlbums
-                ) ?: continue
+                )
             } else {
                 rule.albumId
+            }
+            if (targetAlbumId == null) {
+                remainingCovers.add(rule)
+                continue
             }
             if (targetAlbumId in existingCoverAlbumIds) continue
             if (rule.coverIsLocal) {
@@ -1092,7 +1099,11 @@ class CloudProfileSyncManager(
                     savedRelativePath = rule.coverRelativePath,
                     savedSizeBytes = rule.coverSizeBytes,
                     localMedia = localMedia
-                ) ?: continue
+                )
+                if (matchedMedia == null) {
+                    remainingCovers.add(rule)
+                    continue
+                }
                 coversToInsert.add(
                     CustomAlbumCoverEntity(
                         albumId = targetAlbumId,
@@ -1121,6 +1132,7 @@ class CloudProfileSyncManager(
             }
         }
 
+        val remainingAnnotations = mutableListOf<CloudMediaAnnotation>()
         val annotationsToInsert = mutableListOf<MediaAnnotationEntity>()
         for (rule in pending.mediaAnnotations) {
             val matchedMedia = LocalAlbumCloudMatcher.resolveTargetLocalMediaItem(
@@ -1129,7 +1141,11 @@ class CloudProfileSyncManager(
                 savedRelativePath = rule.localRelativePath,
                 savedSizeBytes = rule.localSizeBytes,
                 localMedia = localMedia
-            ) ?: continue
+            )
+            if (matchedMedia == null) {
+                remainingAnnotations.add(rule)
+                continue
+            }
             if (matchedMedia.id !in existingAnnotationIds) {
                 annotationsToInsert.add(
                     MediaAnnotationEntity(
@@ -1143,6 +1159,7 @@ class CloudProfileSyncManager(
             }
         }
 
+        val remainingViewPrefs = mutableListOf<CloudAlbumViewPref>()
         val viewPrefsToInsert = mutableListOf<AlbumViewPrefEntity>()
         for (rule in pending.albumViewPrefs) {
             val matchedBucket = LocalAlbumCloudMatcher.resolveTargetBucketId(
@@ -1150,7 +1167,11 @@ class CloudProfileSyncManager(
                 savedRelativePath = rule.localRelativePath,
                 savedFolderName = rule.localFolderName,
                 localAlbums = localAlbums
-            ) ?: continue
+            )
+            if (matchedBucket == null) {
+                remainingViewPrefs.add(rule)
+                continue
+            }
             if (matchedBucket !in existingViewPrefIds) {
                 viewPrefsToInsert.add(
                     AlbumViewPrefEntity(
@@ -1164,6 +1185,7 @@ class CloudProfileSyncManager(
             }
         }
 
+        val remainingSavedPeople = mutableListOf<CloudSavedPerson>()
         val savedAnchorsToInsert = mutableListOf<SavedPersonAnchorEntity>()
         val savedCoversToUpdate = mutableListOf<SavedPersonMemoryEntity>()
         if (pending.savedPeople.isNotEmpty() && localMedia.isNotEmpty()) {
@@ -1173,6 +1195,7 @@ class CloudProfileSyncManager(
                 val mem = existingMemoriesById[savedPerson.memoryId] ?: continue
                 val existingForMem = existingAnchorsByMemory[savedPerson.memoryId].orEmpty()
                 val existingByItem = existingForMem.groupBy { it.itemId }
+                val unresolvedAnchors = mutableListOf<CloudPersonFaceAnchor>()
 
                 for (anchor in savedPerson.anchors) {
                     if (!anchor.isLocal && !anchor.itemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX)) continue
@@ -1182,7 +1205,11 @@ class CloudProfileSyncManager(
                         savedRelativePath = anchor.localRelativePath,
                         savedSizeBytes = anchor.localSizeBytes,
                         localMedia = localMedia
-                    ) ?: continue
+                    )
+                    if (matchedMedia == null) {
+                        unresolvedAnchors.add(anchor)
+                        continue
+                    }
                     val box = PersonMemoryEngine.FaceBox(anchor.bboxLeft, anchor.bboxTop, anchor.bboxRight, anchor.bboxBottom)
                     val alreadyHas = existingByItem[matchedMedia.id].orEmpty().any { ex ->
                         ex.isExcluded == anchor.isExcluded &&
@@ -1208,6 +1235,7 @@ class CloudProfileSyncManager(
                         )
                     }
                 }
+                var unresolvedCover: CloudPersonFaceAnchor? = null
                 val coverRule = savedPerson.coverAnchor
                 if (mem.coverItemId.isNullOrBlank() && coverRule != null &&
                     (coverRule.isLocal || coverRule.itemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX))
@@ -1230,9 +1258,21 @@ class CloudProfileSyncManager(
                                 updatedAtEpochMs = now
                             )
                         )
+                    } else {
+                        unresolvedCover = coverRule
                     }
                 }
+                if (unresolvedAnchors.isNotEmpty() || unresolvedCover != null) {
+                    remainingSavedPeople.add(
+                        savedPerson.copy(
+                            coverAnchor = unresolvedCover,
+                            anchors = unresolvedAnchors
+                        )
+                    )
+                }
             }
+        } else if (pending.savedPeople.isNotEmpty()) {
+            remainingSavedPeople.addAll(pending.savedPeople)
         }
 
         if (layoutsToInsert.isNotEmpty() ||
@@ -1264,17 +1304,19 @@ class CloudProfileSyncManager(
                 }.getOrNull()
             }
         }
-        // Always consume matched pending rules (especially locked/hidden albums!) so unlocking or
-        // unhiding an album later can NEVER be reverted 600ms later by stale pending cloud rules!
-        val consumedAny = remainingLayouts.size != pending.layouts.size ||
-            remainingHidden.size != pending.hiddenAlbums.size ||
-            remainingLocked.size != pending.lockedAlbums.size
-        if (consumedAny) {
-            val updatedPending = pending.copy(
-                layouts = remainingLayouts,
-                hiddenAlbums = remainingHidden,
-                lockedAlbums = remainingLocked
-            )
+        // Always consume matched pending rules across every category so deleted covers, notes,
+        // view prefs, unlocked/unhidden albums, or edited saved-person anchors can NEVER be
+        // resurrected 600ms later by stale pending cloud rules!
+        val updatedPending = pending.copy(
+            layouts = remainingLayouts,
+            hiddenAlbums = remainingHidden,
+            lockedAlbums = remainingLocked,
+            customAlbumCovers = remainingCovers,
+            mediaAnnotations = remainingAnnotations,
+            albumViewPrefs = remainingViewPrefs,
+            savedPeople = remainingSavedPeople
+        )
+        if (updatedPending != pending) {
             val isEmpty = updatedPending.layouts.isEmpty() &&
                 updatedPending.hiddenAlbums.isEmpty() &&
                 updatedPending.lockedAlbums.isEmpty() &&
@@ -2173,35 +2215,8 @@ class CloudProfileSyncManager(
         cachedAppDataFileId = fileId
         preferencesManager.setLastCloudProfileSyncMs(snapshot.updatedAtEpochMs)
         preferencesManager.setCloudProfileDirty(false)
-        val refreshedPending = PendingLocalCloudRules(
-            layouts = snapshot.layouts.filter {
-                it.itemKind == AlbumGridItem.KIND_LOCAL || LocalMediaRepository.isLocalFolderId(it.itemId)
-            },
-            hiddenAlbums = snapshot.hiddenAlbums.filter {
-                it.isLocal || LocalMediaRepository.isLocalFolderId(it.albumId)
-            },
-            lockedAlbums = snapshot.lockedAlbums.filter {
-                it.isLocal || LocalMediaRepository.isLocalFolderId(it.albumId)
-            },
-            customAlbumCovers = snapshot.customAlbumCovers.filter { it.isAlbumLocal || it.coverIsLocal },
-            mediaAnnotations = snapshot.mediaAnnotations.filter {
-                it.isLocal || it.itemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX)
-            },
-            albumViewPrefs = snapshot.albumViewPrefs.filter {
-                it.isLocal || LocalMediaRepository.isLocalFolderId(it.albumId)
-            },
-            savedPeople = snapshot.savedPeople.mapNotNull { person ->
-                val localAnchors = person.anchors.filter {
-                    it.isLocal || it.itemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX)
-                }
-                val localCover = person.coverAnchor?.takeIf {
-                    it.isLocal || it.itemId.startsWith(LocalMediaRepository.LOCAL_ITEM_PREFIX)
-                }
-                if (localAnchors.isEmpty() && localCover == null) null
-                else person.copy(coverAnchor = localCover, anchors = localAnchors)
-            }
-        )
-        preferencesManager.setPendingLocalCloudRulesJson(json.encodeToString(refreshedPending))
+        // Never repopulate PendingLocalCloudRules from our own uploaded local state — pending
+        // rules exist strictly for remote-restored local items not yet matched on this device.
         lastSyncedFingerprint = snapshot.contentFingerprint(json)
         return snapshot.updatedAtEpochMs
     }

@@ -942,11 +942,20 @@ class GalleryRepository(
         }
     }
 
+    @Volatile
+    var onDriveItemsRemoved: ((Collection<String>) -> Unit)? = null
+
     suspend fun unpinRootFolder(folderId: String) = withContext(Dispatchers.IO) {
         inflightSubtreeSyncJobs.remove(folderId)?.cancel()
-        database.withTransaction {
+        val removedIds = database.withTransaction {
+            val beforeIds = itemDao.getAllItemIds().toHashSet()
             pinnedRootDao.deleteById(folderId)
             pruneUnreferencedDriveItemsLocked()
+            val afterIds = itemDao.getAllItemIds().toHashSet()
+            beforeIds.filter { it !in afterIds }
+        }
+        if (removedIds.isNotEmpty()) {
+            onDriveItemsRemoved?.invoke(removedIds)
         }
         folderMediaCache.clear()
         subfoldersCache.clear()
@@ -1100,6 +1109,7 @@ class GalleryRepository(
         }
 
         val now = System.currentTimeMillis()
+        val deletedDriveIds = LinkedHashSet<String>()
         database.withTransaction {
             if (removals.isNotEmpty()) {
                 val expandedRemovals = LinkedHashSet<String>(removals.size)
@@ -1110,6 +1120,7 @@ class GalleryRepository(
                         expandedRemovals.add(id)
                     }
                 }
+                deletedDriveIds.addAll(expandedRemovals)
                 expandedRemovals.chunked(SQLITE_MAX_BIND_PARAMS).forEach { chunk ->
                     itemDao.deleteByIds(chunk)
                 }
@@ -1127,6 +1138,9 @@ class GalleryRepository(
                     initialScanComplete = true
                 )
             )
+        }
+        if (deletedDriveIds.isNotEmpty()) {
+            onDriveItemsRemoved?.invoke(deletedDriveIds)
         }
     }
 

@@ -642,6 +642,7 @@ class ViewerViewModel(
 
     fun onTrashCompleted(approved: Boolean) {
         pendingTrashFlow.value = null
+        localMediaRepository.notifySystemRemovalCompleted(approved)
         if (approved) {
             localMediaRepository.notifyPermissionChanged()
             snackbarFlow.value = "Moved to trash"

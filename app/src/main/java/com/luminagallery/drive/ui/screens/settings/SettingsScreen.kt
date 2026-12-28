@@ -757,9 +757,7 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    if (adaPack is AiModelPackState.Ready &&
-                        (prefs.adaFaceEnabled == false || uiState.aiDiagnostics.activeModelsSummary.contains("AdaFace IR101"))
-                    ) {
+                    if (adaPack is AiModelPackState.Ready) {
                         OneUiDivider()
                         OneUiActionRow("Remove AdaFace download", "Free up space without changing People.") {
                             viewModel.removeOptionalModel(false)
@@ -2329,7 +2327,7 @@ private fun OneUiSmartRecognitionMeterBlock(
         else -> "People, pets & objects"
     }
     val subtitleText = when {
-        progress.isDownloadingModels -> "Downloading on-device models via Google Play Services"
+        progress.isDownloadingModels -> "Preparing on-device AI models…"
         progress.isIndexing && total > 0 -> "$indexed of $total · " +
             (progress.estimatedRemainingMs?.let(::formatScanEta)
                 ?: if (progress.remainingPhotos == 0) "Finishing…" else "Estimating time…")

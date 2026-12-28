@@ -590,9 +590,31 @@ internal class FaceGazeEngine(private val context: Context) {
         val detector = ensureSession() ?: return null
         return try {
             val work = inputBuffers ?: InputBuffers().also { inputBuffers = it }
-            val bounds = FaceGazeScorer.computePaddedSquareCropBounds(box, source.width, source.height)
-            val srcRect = Rect(bounds[0], bounds[1], bounds[2], bounds[3])
-            work.canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
+            val fw = (box.right - box.left) * source.width
+            val fh = (box.bottom - box.top) * source.height
+            val side = maxOf(fw, fh) * 1.45f
+            val cx = ((box.left + box.right) * 0.5f) * source.width
+            val cy = ((box.top + box.bottom) * 0.5f) * source.height
+            val half = (side * 0.5f).coerceAtLeast(8f)
+            val touchesBorder = cx - half < 0f || cy - half < 0f || cx + half > source.width || cy + half > source.height
+            val needsRotation = rollDegrees.isFinite() && abs(rollDegrees) >= 12f
+            if (needsRotation || touchesBorder) {
+                // Keep exact square aspect ratio near borders & upright-align tilted faces so
+                // MobileOne-S0 never sees anisotropically stretched or sideways-rotated eyes!
+                work.canvas.drawColor(android.graphics.Color.rgb(124, 116, 104))
+                val m = android.graphics.Matrix().apply {
+                    postTranslate(-cx, -cy)
+                    if (needsRotation) postRotate(-rollDegrees)
+                    val scale = SIZE.toFloat() / (half * 2f)
+                    postScale(scale, scale)
+                    postTranslate(SIZE * 0.5f, SIZE * 0.5f)
+                }
+                work.canvas.drawBitmap(source, m, work.paint)
+            } else {
+                val bounds = FaceGazeScorer.computePaddedSquareCropBounds(box, source.width, source.height)
+                val srcRect = Rect(bounds[0], bounds[1], bounds[2], bounds[3])
+                work.canvas.drawBitmap(source, srcRect, work.dstRect, work.paint)
+            }
             work.bitmap.getPixels(work.pixels, 0, SIZE, 0, 0, SIZE, SIZE)
 
             val plane = SIZE * SIZE
@@ -666,6 +688,7 @@ internal class FaceGazeEngine(private val context: Context) {
     fun close() {
         runCatching { session?.close() }
         session = null
+        OnnxRuntimeSupport.clearActiveModelKey(MODEL_ASSET_NAME)
         unavailable = false
         inputBuffers?.bitmap?.recycle()
         inputBuffers = null

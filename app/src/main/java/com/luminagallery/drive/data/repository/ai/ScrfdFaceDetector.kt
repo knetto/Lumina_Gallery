@@ -503,11 +503,13 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         synchronized(this) {
             val desired = activeModelAssetName
             if (session != null && loadedModelName != desired) {
+                loadedModelName?.let { OnnxRuntimeSupport.clearActiveModelKey(it) }
                 runCatching { session?.close() }
                 session = null
                 loadedModelName = null
             }
             if (qnnStatic640Session != null && qnnStatic640ModelName != desired) {
+                qnnStatic640ModelName?.let { OnnxRuntimeSupport.clearActiveModelKey("$it#qnn640") }
                 runCatching { qnnStatic640Session?.close() }
                 qnnStatic640Session = null
                 qnnStatic640ModelName = null
@@ -584,7 +586,7 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
                     enableWebGpu = !compactOnly,
                     context = context,
                     modelKey = file.name,
-                    gpuVerifier = if (!compactOnly) { sess -> verifyScrfdWebGpuSession(sess) } else null
+                    gpuVerifier = if (!compactOnly) { sess -> verifyScrfdWebGpuSession(file.absolutePath, sess) } else null
                 )
                 inputName = created.inputNames.firstOrNull() ?: "input.1"
                 outputNames = created.outputNames.toList()
@@ -602,40 +604,72 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         return null
     }
 
-    private fun verifyScrfdWebGpuSession(sess: OrtSession): Boolean {
-        val verifyIn = sess.inputNames.firstOrNull() ?: "input.1"
+    private fun extractScrfdParitySignature(sess: OrtSession, side: Int, buf: FloatBuffer): FloatArray? {
+        val s8Rows = (side / 8) * (side / 8) * 2
+        val s16Rows = (side / 16) * (side / 16) * 2
+        val s32Rows = (side / 32) * (side / 32) * 2
+        val expectedRows = setOf(s8Rows, s16Rows, s32Rows)
+        val inKey = sess.inputNames.firstOrNull() ?: "input.1"
+        buf.rewind()
+        return OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, side.toLong(), side.toLong())).use { t ->
+            sess.run(mapOf(inKey to t)).use { result ->
+                val seenCols = HashMap<Int, MutableSet<Int>>(3)
+                val headSamples = HashMap<Int, FloatArray>(9)
+                for ((_, rawVal) in result) {
+                    val onnxTensor = rawVal as? OnnxTensor ?: continue
+                    val shape = onnxTensor.info.shape
+                    if (shape.size < 2) return@use null
+                    val rows = shape[0].toInt()
+                    val cols = shape[1].toInt()
+                    if (rows !in expectedRows || (cols != 1 && cols != 4 && cols != 10)) return@use null
+                    val fb = onnxTensor.floatBuffer
+                    val rem = fb.remaining()
+                    val sampleCap = if (cols == 1) minOf(rem, rows) else minOf(rem, 512)
+                    val arr = FloatArray(sampleCap)
+                    fb.get(arr)
+                    if (!arr.all { it.isFinite() }) return@use null
+                    headSamples[rows * 16 + cols] = arr
+                    seenCols.getOrPut(rows) { HashSet() }.add(cols)
+                }
+                if (!expectedRows.all { r -> seenCols[r]?.containsAll(listOf(1, 4, 10)) == true }) {
+                    return@use null
+                }
+                var total = 0
+                val orderedKeys = intArrayOf(
+                    s8Rows * 16 + 1, s16Rows * 16 + 1, s32Rows * 16 + 1,
+                    s8Rows * 16 + 4, s16Rows * 16 + 4, s32Rows * 16 + 4,
+                    s8Rows * 16 + 10, s16Rows * 16 + 10, s32Rows * 16 + 10
+                )
+                for (k in orderedKeys) total += headSamples[k]?.size ?: return@use null
+                val combined = FloatArray(total)
+                var off = 0
+                for (k in orderedKeys) {
+                    val part = headSamples[k] ?: return@use null
+                    System.arraycopy(part, 0, combined, off, part.size)
+                    off += part.size
+                }
+                combined
+            }
+        }
+    }
+
+    private fun verifyScrfdWebGpuSession(modelPath: String, sess: OrtSession): Boolean {
         if (sess.outputNames.size < 9) return false
         for (side in intArrayOf(SIZE, HALF_INPUT_SIZE)) {
-            val s8Rows = (side / 8) * (side / 8) * 2
-            val s16Rows = (side / 16) * (side / 16) * 2
-            val s32Rows = (side / 32) * (side / 32) * 2
-            val expectedRows = setOf(s8Rows, s16Rows, s32Rows)
             val count = 3 * side * side
             val buf: FloatBuffer = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
             for (i in 0 until count) buf.put((i % 29 - 14) * 0.06f)
-            buf.rewind()
-            val ok = OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, side.toLong(), side.toLong())).use { t ->
-                sess.run(mapOf(verifyIn to t)).use { result ->
-                    val seenCols = HashMap<Int, MutableSet<Int>>(3)
-                    for ((_, rawVal) in result) {
-                        val onnxTensor = rawVal as? OnnxTensor ?: continue
-                        val shape = onnxTensor.info.shape
-                        if (shape.size < 2) return@use false
-                        val rows = shape[0].toInt()
-                        val cols = shape[1].toInt()
-                        if (rows !in expectedRows || (cols != 1 && cols != 4 && cols != 10)) return@use false
-                        val fb = onnxTensor.floatBuffer
-                        val checkLen = minOf(fb.remaining(), 256)
-                        for (i in 0 until checkLen) {
-                            if (!fb.get(i).isFinite()) return@use false
-                        }
-                        seenCols.getOrPut(rows) { HashSet() }.add(cols)
-                    }
-                    expectedRows.all { r -> seenCols[r]?.containsAll(listOf(1, 4, 10)) == true }
-                }
-            }
-            if (!ok) return false
+            val parityOk = OnnxRuntimeSupport.verifySessionParityAgainstCpu(
+                env = env,
+                modelPath = modelPath,
+                gpuSession = sess,
+                isQuantizedInt8 = false,
+                extractVector = { s -> extractScrfdParitySignature(s, side, buf) },
+                minCosine = 0.995f,
+                maxNormRelDiff = 0.04f
+            )
+            if (!parityOk) return false
         }
         return true
     }
@@ -649,6 +683,9 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         val file = materializeModelFile() ?: return null
         if (file.name != FLAGSHIP_MODEL_ASSET_NAME) return null
         val qnnKey = "${file.name}#qnn640"
+        // Avoid allocating and immediately discarding a throwaway 16.9 MB CPU session if QNN is already blocked.
+        val probeState = OnnxRuntimeSupport.readAcceleratorProbeState(context, qnnKey, "qnn_htp_v2", file.length())
+        if (probeState == OnnxRuntimeSupport.AcceleratorProbeState.BLOCKED) return null
         return runCatching {
             val created = OnnxRuntimeSupport.createSessionWithFallback(
                 env = env,
@@ -685,10 +722,6 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
 
     private fun verifyScrfdQnn640Session(modelPath: String, qnnSess: OrtSession): Boolean {
         if (qnnSess.outputNames.size < 9) return false
-        val s8Rows = (SIZE / 8) * (SIZE / 8) * 2
-        val s16Rows = (SIZE / 16) * (SIZE / 16) * 2
-        val s32Rows = (SIZE / 32) * (SIZE / 32) * 2
-        val expectedRows = setOf(s8Rows, s16Rows, s32Rows)
         val count = 3 * SIZE * SIZE
         val buf: FloatBuffer = ByteBuffer.allocateDirect(count * Float.SIZE_BYTES)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -698,51 +731,9 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
             modelPath = modelPath,
             accelSession = qnnSess,
             isQuantizedInt8 = false,
-            extractVector = { sess ->
-                val inKey = sess.inputNames.firstOrNull() ?: "input.1"
-                buf.rewind()
-                OnnxTensor.createTensor(env, buf, longArrayOf(1L, 3L, SIZE.toLong(), SIZE.toLong())).use { t ->
-                    sess.run(mapOf(inKey to t)).use { result ->
-                        val seenCols = HashMap<Int, MutableSet<Int>>(3)
-                        val scoreBuffers = HashMap<Int, FloatArray>(3)
-                        for ((_, rawVal) in result) {
-                            val onnxTensor = rawVal as? OnnxTensor ?: continue
-                            val shape = onnxTensor.info.shape
-                            if (shape.size < 2) return@use null
-                            val rows = shape[0].toInt()
-                            val cols = shape[1].toInt()
-                            if (rows !in expectedRows || (cols != 1 && cols != 4 && cols != 10)) return@use null
-                            val fb = onnxTensor.floatBuffer
-                            if (cols == 1) {
-                                val arr = FloatArray(minOf(fb.remaining(), rows))
-                                fb.get(arr)
-                                if (!arr.all { it.isFinite() }) return@use null
-                                scoreBuffers[rows] = arr
-                            } else {
-                                val checkLen = minOf(fb.remaining(), 256)
-                                for (i in 0 until checkLen) {
-                                    if (!fb.get(i).isFinite()) return@use null
-                                }
-                            }
-                            seenCols.getOrPut(rows) { HashSet() }.add(cols)
-                        }
-                        if (!expectedRows.all { r -> seenCols[r]?.containsAll(listOf(1, 4, 10)) == true }) {
-                            return@use null
-                        }
-                        val total = s8Rows + s16Rows + s32Rows
-                        val combined = FloatArray(total)
-                        var off = 0
-                        for (r in intArrayOf(s8Rows, s16Rows, s32Rows)) {
-                            val part = scoreBuffers[r] ?: return@use null
-                            System.arraycopy(part, 0, combined, off, part.size)
-                            off += part.size
-                        }
-                        combined
-                    }
-                }
-            },
+            extractVector = { sess -> extractScrfdParitySignature(sess, SIZE, buf) },
             minCosine = 0.995f,
-            maxNormRelDiff = 0.03f,
+            maxNormRelDiff = 0.04f,
             maxSpeedRatio = 0.90
         )
     }

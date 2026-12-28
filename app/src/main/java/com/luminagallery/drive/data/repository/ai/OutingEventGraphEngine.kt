@@ -187,7 +187,10 @@ internal object OutingEventGraphEngine {
             }
             val prev = curPhotos.last()
             val dt = p.photoEpochMs - prev.photoEpochMs
-            val sameSession = if (dt <= OUTING_SESSION_GAP_MS) {
+            val spanFromStart = p.photoEpochMs - curPhotos.first().photoEpochMs
+            val sameSession = if (spanFromStart > 18L * 3_600_000L) {
+                false
+            } else if (dt <= OUTING_SESSION_GAP_MS) {
                 true
             } else if (localDay(p.photoEpochMs) == localDay(prev.photoEpochMs)) {
                 val distM = haversineMeters(prev.latitude, prev.longitude, p.latitude, p.longitude)
@@ -309,7 +312,8 @@ internal object OutingEventGraphEngine {
                     }
                 }
 
-                // Recompute best non-winner body similarity accurately
+                // Recompute best non-winner body similarity AND check ALL library clusters (not just
+                // outing attendees) for face rivals so twins/siblings outside the outing aren't stolen!
                 if (bestPid != null) {
                     var rivalMaxBody = -1f
                     for (pid in attendeeIds) {
@@ -318,6 +322,14 @@ internal object OutingEventGraphEngine {
                         if (bSim > rivalMaxBody) rivalMaxBody = bSim
                     }
                     secondBodySim = rivalMaxBody
+                    for ((pid, cand) in clustersById) {
+                        if (pid == bestPid || pid in attendeeIds) continue
+                        if (cand.entityKind != PersonClusterEntity.KIND_HUMAN) continue
+                        if (cand.centroid.size != bg.embedding.size) continue
+                        if (bg.ageBand.isYouth != cand.ageBand.isYouth) continue
+                        val rivalSim = maxAttendeeFaceSim(bg.embedding, cand, emptyList())
+                        if (rivalSim > secondFaceSim) secondFaceSim = rivalSim
+                    }
                 }
 
                 val targetId = bestPid ?: continue
@@ -327,8 +339,8 @@ internal object OutingEventGraphEngine {
                 if (excludedPhotoIdsByPerson[targetId]?.contains(bg.itemId) == true) continue
                 if ("${bg.itemId}|$targetId" in claimedBgItemPersons) continue
 
-                // Check negative prototypes of target cluster
-                if (isVetoedByNegativePrototypes(bg.embedding, targetCand)) continue
+                // Full subspace-aware negative prototype safety check
+                if (isVetoedByNegativePrototypes(bg.embedding, targetCand, bestFaceSim)) continue
 
                 val isArc512 = FaceClusteringEngine.isArcFace512(bg.embedding.size)
                 val adultDelta = if (!bg.ageBand.isYouth) {
@@ -482,16 +494,26 @@ internal object OutingEventGraphEngine {
                         if (bSim > rivalBody) rivalBody = bSim
                     }
                     secondBodySim = rivalBody
+                    // Also check all non-outing clusters as face rivals so siblings/twins aren't falsely bridged!
+                    for ((pid, cand) in clustersById) {
+                        if (pid == f.personId || pid == bestTargetId || pid in attendeeIds) continue
+                        if (cand.entityKind != PersonClusterEntity.KIND_HUMAN) continue
+                        if (cand.ageBand.isYouth || cand.centroid.size != f.embedding.size) continue
+                        val rivalSim = maxAttendeeFaceSim(f.embedding, cand, emptyList())
+                        if (rivalSim > secondFaceSim) secondFaceSim = rivalSim
+                    }
                 }
 
                 val targetId = bestTargetId ?: continue
                 val targetCand = bestTargetCand ?: continue
-                // Hard safety guards: cannot-link, same-photo, rejected-pair, negative prototypes
+                // Hard safety guards: cannot-link, same-photo, rejected-pair, bidirectional exclusions, negative prototypes
                 if (FaceClusteringEngine.isRejectedPair(srcCand, targetCand, rejectedPairs)) continue
                 if (targetId in srcCand.cannotLinkPersonIds || srcCand.personId in targetCand.cannotLinkPersonIds) continue
                 if (srcCand.photoIds.any { it in targetCand.photoIds }) continue
-                if (excludedPhotoIdsByPerson[targetId]?.contains(f.itemId) == true) continue
-                if (isVetoedByNegativePrototypes(f.embedding, targetCand)) continue
+                val targetExcluded = excludedPhotoIdsByPerson[targetId].orEmpty() + targetCand.excludedPhotoIds
+                val srcExcluded = excludedPhotoIdsByPerson[srcCand.personId].orEmpty() + srcCand.excludedPhotoIds
+                if (f.itemId in targetExcluded || srcCand.photoIds.any { it in targetExcluded } || targetCand.photoIds.any { it in srcExcluded }) continue
+                if (isVetoedByNegativePrototypes(f.embedding, targetCand, bestFaceSim)) continue
 
                 val isArc512 = FaceClusteringEngine.isArcFace512(f.embedding.size)
                 val adultDelta = FaceClusteringEngine.pairAdultCosineDelta(
@@ -551,7 +573,9 @@ internal object OutingEventGraphEngine {
                     isOutingTransientStranger = isTransientStranger
                 )
 
-                // Flag uncurated 1-moment bystander singletons in multi-moment outings
+                // Flag ONLY genuinely ambiguous/degraded uncurated 1-moment singletons in multi-moment
+                // outings — NEVER demote high-confidence (`roleProb > 0.68`) crisp foreground friends
+                // merely because the photo has 2+ people!
                 val canDemoteAsSingleMomentBystander = session.totalDistinctMoments >= MIN_OUTING_MOMENTS_FOR_BYSTANDER_CHECK &&
                     effectiveMoments <= 1 &&
                     f.personId !in bridgedSourceIds &&
@@ -562,7 +586,7 @@ internal object OutingEventGraphEngine {
                     f.ownerSampleCount == 1 &&
                     f.ownerMemoryId == null &&
                     !f.ageBand.isYouth &&
-                    (f.photoActiveFaceCount >= 2 || f.isNoDrift || (f.roleProb in 0f..0.68f))
+                    (f.isNoDrift || (f.roleProb in 0f..0.68f))
                 if (canDemoteAsSingleMomentBystander) {
                     allBystanderIds.add(f.faceId)
                 }
@@ -608,7 +632,7 @@ internal object OutingEventGraphEngine {
 
     private fun outingDeepBodyThreshold(torso: FloatArray?): Float = when {
         torso == null -> 1.0f
-        FaceClusteringEngine.isOsnetTorsoDescriptor(torso) -> 0.72f
+        FaceClusteringEngine.isOsnetTorsoDescriptor(torso) -> FaceClusteringEngine.OSNET_TORSO_MIN_MATCH_COSINE
         torso.size == FaceClusteringEngine.DEEP_TORSO_COMBINED_DIM -> 0.80f
         else -> 1.0f // Never outfit-bridge using raw 32-d HSV alone
     }
@@ -667,15 +691,16 @@ internal object OutingEventGraphEngine {
 
     private fun isVetoedByNegativePrototypes(
         emb: FloatArray,
-        cand: FaceClusteringEngine.ClusterCandidate
+        cand: FaceClusteringEngine.ClusterCandidate,
+        positiveRawSim: Float = 0.55f
     ): Boolean {
-        val vetoFloor = if (FaceClusteringEngine.isArcFace512(emb.size)) 0.52f else 0.68f
-        for (neg in cand.negativePrototypes) {
-            if (neg.size == emb.size && FaceClusteringEngine.cosineSimilarity(emb, neg) >= vetoFloor) {
-                return true
-            }
-        }
-        return false
+        if (cand.negativePrototypes.isEmpty()) return false
+        return FaceClusteringEngine.evaluateNegativeRepulsionWithSubspace(
+            query = emb,
+            candidateCentroid = cand.centroid,
+            negativePrototypes = cand.negativePrototypes,
+            positiveRawSim = positiveRawSim
+        ).isHardVeto
     }
 
     private fun hasCorroboratingOutingSighting(

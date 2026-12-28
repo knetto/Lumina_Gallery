@@ -173,6 +173,7 @@ import coil3.request.crossfade
 import coil3.size.Precision
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import com.luminagallery.drive.data.remote.DriveConstants
 import com.luminagallery.drive.data.repository.LiveTextResult
 import com.luminagallery.drive.data.repository.LocalThumbnailRequest
@@ -198,9 +199,12 @@ import com.luminagallery.drive.ui.components.findActivity
 import com.luminagallery.drive.ui.components.oneUiClickable
 import com.luminagallery.drive.ui.components.topViewerScrim
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -496,7 +500,30 @@ fun ViewerScreen(
     }.collectAsStateWithLifecycle(initialValue = emptyList())
     val allPersonsForOverlay by remember(showFaceOverlay, activeTargetedFaceScan != null) {
         if (showFaceOverlay || activeTargetedFaceScan != null) {
-            appContainer.smartRecognitionManager.allPersonsFlow
+            combine(
+                appContainer.smartRecognitionManager.allPersonsFlow,
+                appContainer.smartRecognitionManager.allActiveLightFacesFlow,
+                appContainer.localMediaRepository.observeAllLocalMedia(),
+                appContainer.galleryRepository.searchMedia("", null, null, null),
+                appContainer.galleryExtrasRepository.excludedAlbumIdsFlow
+            ) { persons, faces, local, drive, excluded ->
+                val blocked = appContainer.galleryRepository.expandBlockedFolderIds(excluded)
+                val visibleItemIds = HashSet<String>(local.size + drive.size)
+                for (m in local) if (!m.isRaw && m.parentId !in blocked) visibleItemIds.add(m.id)
+                for (m in drive) if (!m.isRaw && m.parentId !in blocked) visibleItemIds.add(m.id)
+                if (visibleItemIds.isEmpty()) {
+                    persons
+                } else {
+                    val allFacePids = HashSet<String>(persons.size)
+                    val visibleFacePids = HashSet<String>(persons.size)
+                    for (f in faces) {
+                        val pid = f.personId ?: continue
+                        allFacePids.add(pid)
+                        if (f.itemId in visibleItemIds) visibleFacePids.add(pid)
+                    }
+                    persons.filter { p -> p.personId in visibleFacePids || p.personId !in allFacePids }
+                }
+            }.flowOn(Dispatchers.Default)
         } else {
             flowOf(emptyList())
         }
@@ -1819,9 +1846,11 @@ fun ViewerScreen(
                         targetPersonId = destPersonId
                     )
                     if (linkedId != null) {
-                        val destName = allPersonsForOverlay.firstOrNull { it.personId == linkedId }
-                            ?.name?.takeIf { it.isNotBlank() } ?: "person"
-                        viewModel.showMessage("Linked face to $destName")
+                        val destEntity = allPersonsForOverlay.firstOrNull { it.personId == linkedId }
+                        val isPetDest = destEntity?.isPet == true || scanResult.entityKind != PersonClusterEntity.KIND_HUMAN
+                        val destName = destEntity?.name?.takeIf { it.isNotBlank() }
+                            ?: if (isPetDest) "pet" else "person"
+                        viewModel.showMessage(if (isPetDest) "Linked to $destName" else "Linked face to $destName")
                     }
                 }
             },
@@ -1836,7 +1865,8 @@ fun ViewerScreen(
                         newEntityKind = kind
                     )
                     if (linkedId != null) {
-                        viewModel.showMessage("Linked face to $newName")
+                        val isPetDest = kind != PersonClusterEntity.KIND_HUMAN
+                        viewModel.showMessage(if (isPetDest) "Linked to $newName" else "Linked face to $newName")
                     }
                 }
             },

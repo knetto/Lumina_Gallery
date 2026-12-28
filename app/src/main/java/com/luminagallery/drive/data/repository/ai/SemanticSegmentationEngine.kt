@@ -440,7 +440,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 slot.minTeddyScore <= minTeddyScore
             ) {
                 return prevSnap.copy(
-                    animals = prevSnap.animals.filter { it.score >= minAnimalScore }.take(8),
+                    animals = prevSnap.animals.filter { it.score >= minAnimalScore }.take(16),
                     persons = prevSnap.persons.filter { it.score >= minPersonScore }.take(24),
                     teddyBears = prevSnap.teddyBears.filter { it.score >= minTeddyScore }.take(4)
                 )
@@ -797,7 +797,7 @@ class SemanticSegmentationEngine(private val context: Context) {
         slot.minTeddyScore = storeMinTeddy
         slot.snapshot = snap
         return snap.copy(
-            animals = snap.animals.filter { it.score >= minAnimalScore }.take(8),
+            animals = snap.animals.filter { it.score >= minAnimalScore }.take(16),
             persons = snap.persons.filter { it.score >= minPersonScore }.take(24),
             teddyBears = snap.teddyBears.filter { it.score >= minTeddyScore }.take(4)
         )
@@ -2678,12 +2678,16 @@ class SemanticSegmentationEngine(private val context: Context) {
             mask: FloatArray,
             maskW: Int,
             maskH: Int,
-            box: PersonMemoryEngine.FaceBox
+            box: PersonMemoryEngine.FaceBox,
+            imgW: Int = 1,
+            imgH: Int = 1
         ): Pair<PersonMemoryEngine.FaceBox, PersonMemoryEngine.FaceBox>? {
             if (maskW < 12 || maskH < 8 || mask.size < maskW * maskH || !box.isValidBox) return null
             if (box.area < 0.08f) return null
-            // Try horizontal split first when wide (`w >= h * 1.35`)
-            if (box.width >= box.height * 1.35f) {
+            val physW = box.width * imgW.coerceAtLeast(1).toFloat()
+            val physH = box.height * imgH.coerceAtLeast(1).toFloat()
+            // Try horizontal split first when physically wide (`physW >= physH * 1.35`)
+            if (physW >= physH * 1.35f) {
                 val colDensity = FloatArray(maskW)
                 for (x in 0 until maskW) {
                     var fg = 0f
@@ -2730,8 +2734,8 @@ class SemanticSegmentationEngine(private val context: Context) {
                     }
                 }
             }
-            // Try vertical split when tall (`h >= w * 1.35`, e.g., stacked/bunk-bed cuddling pets)
-            if (box.height >= box.width * 1.35f && maskH >= 12) {
+            // Try vertical split when physically tall (`physH >= physW * 1.35`, e.g., stacked/bunk-bed cuddling pets)
+            if (physH >= physW * 1.35f && maskH >= 12) {
                 val rowDensity = FloatArray(maskH)
                 for (y in 0 until maskH) {
                     var fg = 0f

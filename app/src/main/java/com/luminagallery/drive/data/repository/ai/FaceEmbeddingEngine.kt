@@ -104,6 +104,7 @@ class FaceEmbeddingEngine(private val context: Context) {
         synchronized(inferenceLock) {
             val targetName = activeModelAssetName
             if (ortSession != null && loadedModelName != targetName) {
+                loadedModelName?.let { OnnxRuntimeSupport.clearActiveModelKey(it) }
                 runCatching { ortSession?.close() }
                 ortSession = null
                 loadedModelName = null
@@ -960,7 +961,12 @@ class FaceEmbeddingEngine(private val context: Context) {
         // Pre-L2 QMagFace norm-weighted TTA summation: crisp crops naturally have larger feature
         // norm ||z|| and dominate weaker edge-clipped views at zero extra inference cost!
         val merged = fusePreL2NormWeightedEmbeddings(weightedRawEmbeddings)
-        val avgNorm = if (rawNorms.isNotEmpty()) rawNorms.average().toFloat() else 0f
+        if (merged.isEmpty() || vectorL2Norm(merged) <= 1e-4f) return null
+        val avgNorm = if (rawNorms.isNotEmpty()) {
+            val validNorms = rawNorms.filter { it.isFinite() && it > 1e-4f }
+            if (validNorms.isNotEmpty()) validNorms.average().toFloat() else 0f
+        } else 0f
+        if (!avgNorm.isFinite()) return null
         // Zero-cost (< 1 us) flip-TTA consistency cosine between primary view 0 and mirrored view 1
         val flipCos = if (weightedRawEmbeddings.size >= 2) {
             val v0 = weightedRawEmbeddings[0].first
@@ -1071,9 +1077,10 @@ class FaceEmbeddingEngine(private val context: Context) {
                         if (v0.size < 32 || v1.size < 32) return@runCatching null
                         val n0 = vectorL2Norm(v0)
                         val n1 = vectorL2Norm(v1)
+                        if (n0 <= 1e-4f || n1 <= 1e-4f) return@runCatching null
                         val avgNorm = (n0 + n1) * 0.5f
                         val merged = fusePreL2NormWeightedEmbeddings(listOf(v0 to 1.0f, v1 to 1.0f))
-                        if (merged.isEmpty()) return@runCatching null
+                        if (merged.isEmpty() || vectorL2Norm(merged) <= 1e-4f) return@runCatching null
                         val flipCos = FaceClusteringEngine.cosineSimilarity(v0, v1).coerceIn(-1f, 1f)
                         out[cropsByIndex[k].first] = EmbeddingWithNorm(
                             embedding = merged,
@@ -1117,8 +1124,12 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     private fun vectorL2Norm(v: FloatArray): Float {
         var sumSq = 0.0
-        for (x in v) sumSq += x.toDouble() * x.toDouble()
-        return kotlin.math.sqrt(sumSq).toFloat()
+        for (x in v) {
+            if (!x.isFinite()) return 0f
+            sumSq += x.toDouble() * x.toDouble()
+        }
+        val norm = kotlin.math.sqrt(sumSq).toFloat()
+        return if (norm.isFinite()) norm else 0f
     }
 
     private fun ensureDirectFloatBuffer(existing: FloatBuffer?, floatCount: Int): FloatBuffer =
@@ -1198,8 +1209,13 @@ class FaceEmbeddingEngine(private val context: Context) {
                         val v2 = rows[2] as? FloatArray ?: return@runCatching false
                         val v3 = rows[3] as? FloatArray ?: return@runCatching false
                         if (v0.size < 32 || v1.size < 32 || v2.size < 32 || v3.size < 32) return@runCatching false
-                        outRawNorms?.add(vectorL2Norm(v0))
-                        outRawNorms?.add(vectorL2Norm(v1))
+                        val n0 = vectorL2Norm(v0)
+                        val n1 = vectorL2Norm(v1)
+                        val n2 = vectorL2Norm(v2)
+                        val n3 = vectorL2Norm(v3)
+                        if (n0 <= 1e-4f || n1 <= 1e-4f || n2 <= 1e-4f || n3 <= 1e-4f) return@runCatching false
+                        outRawNorms?.add(n0)
+                        outRawNorms?.add(n1)
                         outWeightedRaw.add(v0 to primaryWeight)
                         outWeightedRaw.add(v1 to primaryWeight)
                         outWeightedRaw.add(v2 to secondaryWeight)
@@ -1263,11 +1279,15 @@ class FaceEmbeddingEngine(private val context: Context) {
                                     val v0 = rows[0] as? FloatArray
                                     val v1 = rows[1] as? FloatArray
                                     if (v0 != null && v0.size >= 32 && v1 != null && v1.size >= 32) {
-                                        outRawNorms?.add(vectorL2Norm(v0))
-                                        outRawNorms?.add(vectorL2Norm(v1))
-                                        outWeightedRaw.add(v0 to scaleWeight)
-                                        outWeightedRaw.add(v1 to scaleWeight)
-                                        true
+                                        val n0 = vectorL2Norm(v0)
+                                        val n1 = vectorL2Norm(v1)
+                                        if (n0 > 1e-4f && n1 > 1e-4f) {
+                                            outRawNorms?.add(n0)
+                                            outRawNorms?.add(n1)
+                                            outWeightedRaw.add(v0 to scaleWeight)
+                                            outWeightedRaw.add(v1 to scaleWeight)
+                                            true
+                                        } else false
                                     } else false
                                 } else false
                             }
@@ -1293,6 +1313,7 @@ class FaceEmbeddingEngine(private val context: Context) {
                                     runCatching { ortSession?.close() }
                                     ortSession = cpuSess
                                     OnnxRuntimeSupport.clearActiveModelKey(activeKey)
+                                    supportsDynamicBatch = true
                                     val fbShape = longArrayOf(2L, 3L, h.toLong(), w.toLong())
                                     batched.rewind()
                                     OnnxTensor.createTensor(env, batched, fbShape).use { t ->
@@ -1301,10 +1322,14 @@ class FaceEmbeddingEngine(private val context: Context) {
                                             val v0 = rows?.getOrNull(0) as? FloatArray
                                             val v1 = rows?.getOrNull(1) as? FloatArray
                                             if (v0 != null && v0.size >= 32 && v1 != null && v1.size >= 32) {
-                                                outRawNorms?.add(vectorL2Norm(v0))
-                                                outRawNorms?.add(vectorL2Norm(v1))
-                                                outWeightedRaw.add(v0 to scaleWeight)
-                                                outWeightedRaw.add(v1 to scaleWeight)
+                                                val n0 = vectorL2Norm(v0)
+                                                val n1 = vectorL2Norm(v1)
+                                                if (n0 > 1e-4f && n1 > 1e-4f) {
+                                                    outRawNorms?.add(n0)
+                                                    outRawNorms?.add(n1)
+                                                    outWeightedRaw.add(v0 to scaleWeight)
+                                                    outWeightedRaw.add(v1 to scaleWeight)
+                                                }
                                             }
                                         }
                                     }
@@ -1331,8 +1356,11 @@ class FaceEmbeddingEngine(private val context: Context) {
                                 else -> null
                             }
                             if (rawVec != null && rawVec.size >= 32) {
-                                outRawNorms?.add(vectorL2Norm(rawVec))
-                                outWeightedRaw.add(rawVec to scaleWeight)
+                                val n = vectorL2Norm(rawVec)
+                                if (n > 1e-4f) {
+                                    outRawNorms?.add(n)
+                                    outWeightedRaw.add(rawVec to scaleWeight)
+                                }
                             }
                         }
                     }
@@ -1351,6 +1379,7 @@ class FaceEmbeddingEngine(private val context: Context) {
         FileOutputStream(file).use { out ->
             avatar.compress(Bitmap.CompressFormat.JPEG, 90, out)
         }
+        bumpAvatarRevision(file.name)
         file.absolutePath
     } catch (_: Throwable) {
         null
@@ -1358,12 +1387,17 @@ class FaceEmbeddingEngine(private val context: Context) {
 
     fun deleteCropFile(path: String?) {
         if (path.isNullOrBlank()) return
-        runCatching { File(path).delete() }
+        runCatching {
+            val f = File(path)
+            f.delete()
+            bumpAvatarRevision(f.name)
+        }
     }
 
     fun clearAllCropFiles() {
         runCatching {
             faceCropsDir.listFiles()?.forEach { it.delete() }
+            bumpAllAvatarRevisions()
         }
     }
 
@@ -1851,5 +1885,22 @@ class FaceEmbeddingEngine(private val context: Context) {
                 bottom = (top + finalSide).coerceAtMost(imgH)
             )
         }
+
+        private val avatarCropRevisions = java.util.concurrent.ConcurrentHashMap<String, Int>()
+        private val globalAvatarRevision = java.util.concurrent.atomic.AtomicInteger(0)
+
+        internal fun bumpAvatarRevision(fileName: String) {
+            if (fileName.isBlank()) return
+            avatarCropRevisions.compute(fileName) { _, prev -> (prev ?: 0) + 1 }
+        }
+
+        internal fun bumpAllAvatarRevisions() {
+            avatarCropRevisions.clear()
+            globalAvatarRevision.incrementAndGet()
+        }
+
+        /** Lock-free, zero-disk-I/O cache-key suffix so overwritten face crops refresh immediately in Coil. */
+        fun avatarCacheKeySuffix(fileName: String): String =
+            "${globalAvatarRevision.get()}_${avatarCropRevisions[fileName] ?: 0}"
     }
 }

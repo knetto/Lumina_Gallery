@@ -41,7 +41,7 @@ object QwenRoleReasonerCore {
     const val SIBLING_SUBSET_MIN_IOU: Float = 0.32f
 
     const val MIN_DEVICE_TOTAL_RAM_BYTES: Long = 7_000_000_000L
-    /** Total RAM required to safely enable 2-slot continuous batching (`-np 2`) alongside Android & UI. */
+    /** Total RAM required to safely enable 2-slot continuous batching (`-np 2`) on Vulkan devices (`>= 8 GB` physical RAM, reporting `>= 7.5 GB`). */
     const val PARALLEL_2SLOT_MIN_TOTAL_RAM_BYTES: Long = 7_500_000_000L
     const val PARALLEL_2SLOT_MIN_AVAIL_RAM_BYTES: Long = 2_200_000_000L
     const val MIN_AVAILABLE_RAM_BYTES: Long = 1_800_000_000L

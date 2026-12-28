@@ -145,6 +145,9 @@ internal object PetHeadLocalizer {
 
         val bw = nr - nl
         val bh = nb - nt
+        // Guard BEFORE expanding to MIN_BOX_SPAN so patches clamped inside letterbox margins
+        // never inflate into degenerate synthetic 0.24-wide border strips!
+        if (bw <= 0.04f || bh <= 0.04f) return null
         nl = (nl - bw * 0.08f).coerceIn(0f, 1f)
         nr = (nr + bw * 0.08f).coerceIn(0f, 1f)
         nt = (nt - bh * 0.08f).coerceIn(0f, 1f)
@@ -277,6 +280,7 @@ internal object PetHeadLocalizer {
             var nt = (((minGy / GRID_SIDE.toFloat()) - contentTopNorm) / cSpanH).coerceIn(0f, 1f)
             var nb = ((((maxGy + 1) / GRID_SIDE.toFloat()) - contentTopNorm) / cSpanH).coerceIn(0f, 1f)
             val bw = nr - nl; val bh = nb - nt
+            if (bw <= 0.04f || bh <= 0.04f) return@repeat
             nl = (nl - bw * 0.08f).coerceIn(0f, 1f)
             nr = (nr + bw * 0.08f).coerceIn(0f, 1f)
             nt = (nt - bh * 0.08f).coerceIn(0f, 1f)

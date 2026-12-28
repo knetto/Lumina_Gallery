@@ -777,6 +777,7 @@ class HomeViewModel(
 
     fun onTrashCompleted(approved: Boolean) {
         pendingTrashFlow.value = null
+        localMediaRepository.notifySystemRemovalCompleted(approved)
         if (approved) {
             selectedPictureIdsFlow.value = emptySet()
             forcePictureSelectionFlow.value = false

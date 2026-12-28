@@ -130,7 +130,22 @@ internal object DogProfileMetric {
             val bias = if (modelV2?.residualDeltas != null) 0.055f else 0f
             val projSim = (FaceClusteringEngine.cosineSimilarity(pa, pb) + bias).coerceIn(-1f, 1f)
             if (!projSim.isFinite()) return 0f
-            return (projSim - rawSim).coerceIn(-0.045f, 0.035f)
+            // Compare projected 512-d OpenNoodle similarity against raw 512-d OpenNoodle visual
+            // similarity (not 736-d full cosine) so coat differences never leak spurious boosts.
+            var dotV = 0f
+            var na2 = 0f
+            var nb2 = 0f
+            for (i in V2_OFFSET until V2_OFFSET + V2_FEATURES) {
+                val xa = a[i]
+                val xb = b[i]
+                dotV += xa * xb
+                na2 += xa * xa
+                nb2 += xb * xb
+            }
+            val rawVisualSim = if (na2 > 1e-12f && nb2 > 1e-12f) {
+                (dotV / sqrt(na2 * nb2)).coerceIn(-1f, 1f)
+            } else rawSim
+            return (projSim - rawVisualSim).coerceIn(-0.045f, 0.035f)
         }
 
     private const val OFFSET = PetRecognitionEngine.PET_EMBEDDING_DIM
@@ -520,7 +535,20 @@ internal object DogProfileMetric {
             if (rawSim !in 0.30f..1f) return 0f
             val view = projectedSimilarityV2(a, b)
             if (!view.isFinite()) return 0f
-            return (view - rawSim).coerceIn(-0.045f, 0.035f)
+            var dotV = 0f
+            var na2 = 0f
+            var nb2 = 0f
+            for (i in V2_OFFSET until V2_OFFSET + V2_FEATURES) {
+                val xa = a[i]
+                val xb = b[i]
+                dotV += xa * xb
+                na2 += xa * xa
+                nb2 += xb * xb
+            }
+            val rawVisualSim = if (na2 > 1e-12f && nb2 > 1e-12f) {
+                (dotV / sqrt(na2 * nb2)).coerceIn(-1f, 1f)
+            } else rawSim
+            return (view - rawVisualSim).coerceIn(-0.045f, 0.035f)
         }
 
         fun getOrProject(v: FloatArray, precomputed: VectorProjection? = null): VectorProjection {
@@ -609,7 +637,7 @@ internal object DogProfileMetric {
                 for (j in 0 until n) {
                     if (i != j && isEligible(i, j)) {
                         val s = score(i, j)
-                        if (s.isFinite() && s >= HOUSEHOLD_SPLIT_FLOOR) highEligible++
+                        if (s.isFinite() && s >= effectiveSplitFloor) highEligible++
                     }
                 }
                 // Only exclude eligible splits beyond the top 3 when they form a large share (>=25%)
@@ -622,7 +650,7 @@ internal object DogProfileMetric {
                     if (i == j) continue
                     val s = score(i, j)
                     if (!s.isFinite()) continue
-                    if (excludeHighSplits && isEligible(i, j) && s >= HOUSEHOLD_SPLIT_FLOOR) continue
+                    if (excludeHighSplits && isEligible(i, j) && s >= effectiveSplitFloor) continue
                     bgSeen++
                     if (s <= nearest.last()) continue
                     var k = nearest.lastIndex
@@ -657,6 +685,9 @@ internal object DogProfileMetric {
             }
         }
 
+        private val isV2Mode: Boolean = profiles.any { it.centroid.size == V2_OFFSET + V2_FEATURES }
+        private val effectiveSplitFloor: Float = if (isV2Mode) 0.56f else HOUSEHOLD_SPLIT_FLOOR
+
         fun hasEvidence(i: Int, j: Int): Boolean =
             density[i].isFinite() && density[j].isFinite() && score(i, j).isFinite()
 
@@ -681,23 +712,27 @@ internal object DogProfileMetric {
                 sum += sim
                 count++
             }
-            return count >= 3 && sum >= 0.66f * count
+            val minMean = if (isV2Mode) 0.44f else 0.66f
+            return count >= 3 && sum >= minMean * count
         }
 
         fun supports(i: Int, j: Int, established: Boolean = false): Boolean {
             if (best[i] != j || best[j] != i) return false
             val s = score(i, j)
             val margin = minOf(lead[i], lead[j])
+            val estFloor = if (isV2Mode) 0.64f else 0.84f
+            val baseFloor = if (isV2Mode) 0.46f else 0.64f
+            val midFloor = if (isV2Mode) 0.58f else 0.76f
             // Larger profiles have smoother centroids and naturally higher scores.
-            if (established) return s >= 0.84f && margin >= 0.05f
+            if (established) return s >= estFloor && margin >= 0.05f
             // Both sides must win. A clear choice on one side may resolve a close
             // call on the other, but cannot resolve a tie or two ambiguous choices.
             val requiredLead = when {
                 profiles[i].sampleCount + profiles[j].sampleCount >= 4 -> 0.025f
-                s < 0.76f -> 0.018f
+                s < midFloor -> 0.018f
                 else -> 0f
             }
-            return s >= 0.64f && s >= (density[i] + density[j]) * 0.5f + 0.05f &&
+            return s >= baseFloor && s >= (density[i] + density[j]) * 0.5f + 0.05f &&
                 margin >= 0.003f && lead[i] + lead[j] >= requiredLead && viewsAgree(i, j)
         }
     }

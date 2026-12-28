@@ -234,6 +234,7 @@ internal class FaceOutlineDetector(private val context: Context) {
             val centerMouthY = (ly(13) + ly(14)) * 0.5f
             val cornersMouthY = (ly(61) + ly(291)) * 0.5f
             val mouthCornerLift = ((centerMouthY - cornersMouthY) / outerMouthW).coerceIn(-0.6f, 0.6f)
+            if (!zConvexity.isFinite() || !ear.isFinite() || !mar.isFinite() || !mouthCornerLift.isFinite()) return null
 
             return FaceMesh3DMetrics(
                 contour = points,

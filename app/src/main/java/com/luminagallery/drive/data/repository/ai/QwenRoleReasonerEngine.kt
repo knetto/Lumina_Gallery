@@ -460,7 +460,7 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
         val needsFlip = payload.faces.any { f ->
             if (f.somNumber !in firstPass.realLogprobKeys) return@any false
             val p1 = firstPass.probs[f.somNumber] ?: return@any false
-            val srsP = galleryPriors[f.faceIndex]?.setTransformerProb ?: f.setTransformerProb
+            val srsP = galleryPriors[f.faceIndex]?.setTransformerProb?.takeIf { it in 0f..1f } ?: f.setTransformerProb
             QwenRoleReasonerCore.needsSecondViewEnsemble(p1, srsP)
         }
         if (!needsFlip) return calibrateFirstPassSingleView()
@@ -621,12 +621,22 @@ internal class QwenRoleReasonerEngine(private val context: Context) {
                     expectedCount = totalFaces
                 )
                 if (activeUsingVulkan && !stopRequested && !parsed.hasAnyRealLogprobs && parsed.probs.isNotEmpty()) {
-                    Log.w(TAG, "Vulkan session returned fallback-only probabilities without real logprobs on ${payload.itemId} — disabling Vulkan for this build and retrying on CPU")
-                    markVulkanDisabledForBuild("missing real logprobs during inference")
-                    stopSession()
-                    if (!stopRequested && startSession(allowParallelBatching = false) && activePort > 0) {
+                    val retryPort = synchronized(sessionLock) {
+                        if (activeUsingVulkan && !stopRequested && activePort == activePortNow) {
+                            Log.w(TAG, "Vulkan session returned fallback-only probabilities without real logprobs on ${payload.itemId} — disabling Vulkan for this build and retrying on CPU")
+                            markVulkanDisabledForBuild("missing real logprobs during inference")
+                            stopSession()
+                            if (!stopRequested && startSession(allowParallelBatching = false) && activePort > 0) {
+                                activePort
+                            } else -1
+                        } else if (!activeUsingVulkan && !stopRequested && activePort > 0) {
+                            // Another concurrent -np 2 slot already restarted cleanly on CPU.
+                            activePort
+                        } else -1
+                    }
+                    if (retryPort > 0) {
                         return executeSingleSomCallDetailed(
-                            activePortNow = activePort,
+                            activePortNow = retryPort,
                             jpegBytes = jpegBytes,
                             payload = payload,
                             focused = focused,

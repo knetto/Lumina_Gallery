@@ -1440,25 +1440,38 @@ internal fun ViewerFaceHighlightOverlay(
         )
     } ?: imageRect
 
-    val pulseTransition = rememberInfiniteTransition(label = "faceOverlayPulse")
-    val pulsePhaseState = pulseTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(720, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "facePulseAlpha"
-    )
-    val shimmerPhaseState = pulseTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "faceShimmerSweep"
-    )
+    val isOverlayAnimating = scanningFaceId != null ||
+        scanningTapNorm != null ||
+        previewLockedBox != null ||
+        adjustingBox != null
+    val pulsePhaseState = if (isOverlayAnimating) {
+        val pulseTransition = rememberInfiniteTransition(label = "faceOverlayPulse")
+        pulseTransition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(720, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "facePulseAlpha"
+        )
+    } else {
+        remember { mutableStateOf(0.5f) }
+    }
+    val shimmerPhaseState = if (isOverlayAnimating) {
+        val shimmerTransition = rememberInfiniteTransition(label = "faceOverlayShimmer")
+        shimmerTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(2600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "faceShimmerSweep"
+        )
+    } else {
+        remember { mutableStateOf(0.5f) }
+    }
 
     val localizedFaces = remember(faces) { faces.filterNot { it.isFullFrameManualTag } }
     val manualTagFaces = remember(faces) { faces.filter { it.isFullFrameManualTag } }

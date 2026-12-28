@@ -29,6 +29,7 @@ internal object PersonalRoleAdapter {
 
     const val FEATURE_DIM: Int = 20
     const val MIN_EXAMPLES_TO_ACTIVATE: Int = 6
+    const val MIN_EXAMPLES_PER_CLASS: Int = 2
     const val MAX_STORED_EXAMPLES: Int = 256
     const val MAX_RESIDUAL_LOGIT: Float = 1.05f
 
@@ -117,10 +118,6 @@ internal object PersonalRoleAdapter {
             face.box.top <= 0.02f || face.box.bottom >= 0.98f
         val gaze = if (face.cameraEyeContactScore in 0f..1f) face.cameraEyeContactScore else 0.5f
         val torso = if (face.torsoEngagementScore in 0f..1f) face.torsoEngagementScore else 0.5f
-        val baseLogitNorm = if (baseRoleProb in 0f..1f) {
-            val c = baseRoleProb.coerceIn(1e-3f, 1f - 1e-3f)
-            (ln(c / (1f - c)) / 4.0f).coerceIn(-1f, 1f)
-        } else 0f
 
         out[0] = 1f
         out[1] = (rw * 2f).coerceIn(0f, 1f)
@@ -139,7 +136,9 @@ internal object PersonalRoleAdapter {
         out[14] = (ln(1f + max(0, face.scenePersonCount).toFloat()) / 3.5f).coerceIn(0f, 1f)
         out[15] = gaze
         out[16] = torso
-        out[17] = baseLogitNorm
+        // Slot 17 intentionally zeroed so Ridge never learns an inverted weight against SRS5 baseLogit
+        // (positive rescues come from low baseRoleProb while negative taps come from high baseRoleProb).
+        out[17] = 0f
         out[18] = if (face.hasNoForegroundSubject) 1f else 0f
         out[19] = if (face.inForegroundDepthPlane) 1f else 0f
         return out
@@ -169,10 +168,11 @@ internal object PersonalRoleAdapter {
         val cx = ((face.left + face.right) * 0.5f).coerceIn(0f, 1f)
         val cy = ((face.top + face.bottom) * 0.5f).coerceIn(0f, 1f)
         val isEdge = face.left <= 0.03f || face.right >= 0.97f || face.top <= 0.02f || face.bottom >= 0.98f
-        val baseLogitNorm = if (face.setTransformerProb in 0f..1f) {
-            val c = face.setTransformerProb.coerceIn(1e-3f, 1f - 1e-3f)
-            (ln(c / (1f - c)) / 4.0f).coerceIn(-1f, 1f)
-        } else 0f
+        val sharpNorm = if (face.sharpness in 0f..1.05f) {
+            face.sharpness.coerceIn(0f, 1f)
+        } else {
+            (face.sharpness.coerceAtLeast(0f) / 25f).coerceIn(0f, 1f)
+        }
 
         out[0] = 1f
         out[1] = (rw * 2f).coerceIn(0f, 1f)
@@ -182,7 +182,7 @@ internal object PersonalRoleAdapter {
         out[5] = dep
         out[6] = (dep - maxDep).coerceIn(-1f, 0f)
         out[7] = face.matchedPersonHeight.coerceIn(0f, 1f)
-        out[8] = (face.sharpness.coerceAtLeast(0f) / 25f).coerceIn(0f, 1f)
+        out[8] = sharpNorm
         out[9] = (abs(face.absEulerY) / 60f).coerceIn(0f, 1f)
         out[10] = (abs(cx - 0.5f) * 2f).coerceIn(0f, 1f)
         out[11] = (abs(cy - 0.5f) * 2f).coerceIn(0f, 1f)
@@ -191,7 +191,7 @@ internal object PersonalRoleAdapter {
         out[14] = (ln(1f + max(0, scenePersonCount).toFloat()) / 3.5f).coerceIn(0f, 1f)
         out[15] = 0.5f
         out[16] = 0.5f
-        out[17] = baseLogitNorm
+        out[17] = 0f
         out[18] = if (hasNoFg) 1f else 0f
         out[19] = if (face.inForegroundDepthPlane) 1f else 0f
         return out
@@ -217,10 +217,6 @@ internal object PersonalRoleAdapter {
         val cx = ((bboxLeft + bboxRight) * 0.5f).coerceIn(0f, 1f)
         val cy = ((bboxTop + bboxBottom) * 0.5f).coerceIn(0f, 1f)
         val isEdge = bboxLeft <= 0.03f || bboxRight >= 0.97f || bboxTop <= 0.02f || bboxBottom >= 0.98f
-        val baseLogitNorm = if (roleProb in 0f..1f) {
-            val c = roleProb.coerceIn(1e-3f, 1f - 1e-3f)
-            (ln(c / (1f - c)) / 4.0f).coerceIn(-1f, 1f)
-        } else 0f
 
         out[0] = 1f
         out[1] = (rw * 2f).coerceIn(0f, 1f)
@@ -239,7 +235,7 @@ internal object PersonalRoleAdapter {
         out[14] = out[13]
         out[15] = 0.5f
         out[16] = 0.5f
-        out[17] = baseLogitNorm
+        out[17] = 0f
         out[18] = 0f
         out[19] = 1f
         return out
@@ -255,28 +251,38 @@ internal object PersonalRoleAdapter {
     ): FittedAdapter? {
         val valid = examples.filter { it.features.size == FEATURE_DIM && it.label.isFinite() && it.label != 0f }
         if (valid.size < MIN_EXAMPLES_TO_ACTIVATE) return null
+        val totalPos = valid.count { it.label > 0f }
+        val totalNeg = valid.size - totalPos
+        // Require BOTH positive (subject rescue) and negative (bystander) examples so one-sided
+        // bystander cleanup never collapses all future detections to -MAX_RESIDUAL_LOGIT.
+        if (totalPos < MIN_EXAMPLES_PER_CLASS || totalNeg < MIN_EXAMPLES_PER_CLASS) return null
 
         val d = FEATURE_DIM
         val ata = DoubleArray(d * d)
         val atb = DoubleArray(d)
         var pos = 0
         var neg = 0
+        val posBalanceW = (valid.size / (2.0 * totalPos)).coerceIn(0.5, 2.0)
+        val negBalanceW = (valid.size / (2.0 * totalNeg)).coerceIn(0.5, 2.0)
 
         for (ex in valid) {
-            if (ex.label > 0f) pos++ else neg++
+            val isPos = ex.label > 0f
+            if (isPos) pos++ else neg++
             val ageMs = if (ex.timestampMs > 0L && nowEpochMs > ex.timestampMs) {
                 (nowEpochMs - ex.timestampMs).toDouble()
             } else 0.0
-            val sampleW = exp(-ln(2.0) * (ageMs / HALF_LIFE_MS)).coerceIn(0.35, 1.0)
+            val recencyW = exp(-ln(2.0) * (ageMs / HALF_LIFE_MS)).coerceIn(0.35, 1.0)
+            val sampleW = recencyW * if (isPos) posBalanceW else negBalanceW
             val y = ex.label.toDouble()
             val x = ex.features
             for (i in 0 until d) {
-                val xi = if (x[i].isFinite()) x[i].toDouble() else 0.0
+                // Always ignore legacy stored slot 17 (baseLogitNorm) during fitting as well.
+                val xi = if (i != 17 && x[i].isFinite()) x[i].toDouble() else 0.0
                 val wxi = sampleW * xi
                 atb[i] += wxi * y
                 val rowOff = i * d
                 for (j in i until d) {
-                    val xj = if (x[j].isFinite()) x[j].toDouble() else 0.0
+                    val xj = if (j != 17 && x[j].isFinite()) x[j].toDouble() else 0.0
                     ata[rowOff + j] += wxi * xj
                 }
             }

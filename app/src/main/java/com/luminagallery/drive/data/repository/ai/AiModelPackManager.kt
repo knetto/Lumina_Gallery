@@ -781,10 +781,21 @@ class AiModelPackManager(
                 assignCall(call)
                 try {
                     call.execute().use { resp ->
+                        if (resp.code == 416) {
+                            // Corrupted or out-of-range partial file: delete it so the next retry downloads cleanly from 0!
+                            runCatching { partFile.delete() }
+                            throw IOException("Partial download reset for ${spec.displayName} (HTTP 416) — please retry")
+                        }
                         if (!resp.isSuccessful && resp.code != 206) {
                             throw IOException("Failed to download ${spec.displayName} (HTTP ${resp.code})")
                         }
-                        val isResuming = resp.code == 206 && existingPartBytes > 0L
+                        val contentRange = resp.header("Content-Range").orEmpty()
+                        val rangeMatches = resp.code == 206 && existingPartBytes > 0L &&
+                            contentRange.startsWith("bytes $existingPartBytes-")
+                        val isResuming = rangeMatches
+                        if (resp.code == 206 && existingPartBytes > 0L && !rangeMatches) {
+                            runCatching { partFile.delete() }
+                        }
                         val startOffset = if (isResuming) existingPartBytes else 0L
                         val body = resp.body ?: throw IOException("Empty response for ${spec.displayName}")
                         var fileDownloaded = startOffset

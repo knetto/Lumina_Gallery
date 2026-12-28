@@ -427,15 +427,16 @@ class PetFaceAlignmentEngine(private val context: Context) {
                     val eyeCy = 0.5f * (le.y + re.y)
                     val eyeNose = hypot((nose.x - eyeCx).toDouble(), (nose.y - eyeCy).toDouble()).toFloat()
                     // Strong sideways offset relative to inter-ocular axis indicates 3/4 profile.
-                    // Project along the roll-corrected eye-line axis (`ex, ey` pointing leftEye -> rightEye)
-                    // so tilted/sideways lying pets keep consistent LEFT_PROFILE vs RIGHT_PROFILE labels!
+                    // In AP-10K, idx 0 = anatomical Left Eye (viewer-right when camera-facing),
+                    // so `(ex, ey) = (le - re) / iod` points viewer-right; dot with `(ex, ey)` gives
+                    // positive for viewer-right (`RIGHT_PROFILE`), matching the 1-eye side branch!
                     val ex = (le.x - re.x) / iod
                     val ey = (le.y - re.y) / iod
                     val lateral = (nose.x - eyeCx) * ex + (nose.y - eyeCy) * ey
                     if (abs(lateral) > iod * 0.65f && eyeNose > iod * 0.6f) {
                         val refX = if (hasNeck) keypoints[3].x else eyeCx
                         val refY = if (hasNeck) keypoints[3].y else eyeCy
-                        val dirAlongEyeAxis = (nose.x - refX) * (-ex) + (nose.y - refY) * (-ey)
+                        val dirAlongEyeAxis = (nose.x - refX) * ex + (nose.y - refY) * ey
                         return if (dirAlongEyeAxis < 0f) PetViewpoint.LEFT_PROFILE else PetViewpoint.RIGHT_PROFILE
                     }
                     if (iod >= eyeNose * 0.48f) return PetViewpoint.FRONT_FACE

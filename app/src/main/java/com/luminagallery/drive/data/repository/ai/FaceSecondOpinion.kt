@@ -33,9 +33,10 @@ internal object FaceSecondOpinion {
         rejectedPairs: Set<String>,
         minSecondarySim: Float = LVFACE_MIN_SECOND_OPINION_SIM,
         minConsensusMargin: Float = 0.055f,
+        others: List<PhotoFaceForAssignment> = emptyList(),
         verify: (String) -> Float?
     ): FaceClusteringEngine.MatchResult? {
-        if (face.ageBand.isYouth || face.isSideProfileOnly || face.embedding.size != 512) return null
+        if (face.ageBand.isYouth || face.isSideProfileOnly || face.isBackgroundPasserby || face.isUnclearBlurryOnly || face.embedding.size != 512) return null
         val engine = FaceClusteringEngine
         var firstCand: ClusterCandidate? = null
         var firstSim = -1f
@@ -67,25 +68,43 @@ internal object FaceSecondOpinion {
 
         val cons1 = dualModelConsensusScore(firstSim, v1)
         val cons2 = dualModelConsensusScore(secondSim, v2)
-        val (winner, winPrimary, winSecond, winCons, loseCons) = if (cons1 >= cons2) {
-            listOf(c1, firstSim, v1, cons1, cons2)
-        } else {
-            listOf(c2, secondSim, v2, cons2, cons1)
-        }
-        val winCand = winner as ClusterCandidate
-        val wp = winPrimary as Float
-        val ws = winSecond as Float
-        val wc = winCons as Float
-        val lc = loseCons as Float
+        val firstWins = cons1 >= cons2
+        val winCand = if (firstWins) c1 else c2
+        val loseCand = if (firstWins) c2 else c1
+        val wp = if (firstWins) firstSim else secondSim
+        val ws = if (firstWins) v1 else v2
+        val wc = if (firstWins) cons1 else cons2
+        val lc = if (firstWins) cons2 else cons1
         if (winCand.personId in unavailable || winCand.personId in face.forbiddenPersonIds) return null
+        if (winCand.sampleCount < 2 && !winCand.isNamed && !winCand.isFavorite) return null
         if (winCand.prototypes.any { it.ageBand.isYouth }) return null
-        if (ws < minSecondarySim || wc - lc < minConsensusMargin) return null
-        val winFloor = engine.adultVisualFloorForModelVersion(512, winCand.embeddingModelVersion, isSingletonTarget = winCand.sampleCount <= 1)
+        // Enforce user-rejected lookalike sibling separation with a stricter consensus margin.
+        val isRejectedRivalPair = engine.isRejectedPair(winCand, loseCand, rejectedPairs)
+        val effectiveMargin = if (isRejectedRivalPair) maxOf(minConsensusMargin, 0.085f) else minConsensusMargin
+        if (ws < minSecondarySim || wc - lc < effectiveMargin) return null
+        val winFloor = engine.adultVisualFloorForModelVersion(512, winCand.embeddingModelVersion, isSingletonTarget = false)
         if (wp < winFloor - 0.015f || wc < winFloor) return null
-        // Negative prototype safety check
-        if (winCand.negativePrototypes.any { neg -> neg.size == 512 && engine.cosineSimilarity(face.embedding, neg) >= 0.52f }) {
+        // Require a healthy centroid floor so a single noisy prototype cannot drive a tie-break.
+        val centroidCos = engine.cosineSimilarity(face.embedding, winCand.centroid)
+        if (centroidCos < 0.28f) return null
+        // Same-photo rival protection: do not steal winCand if another face in this photo beats us cleanly.
+        if (others.any { other ->
+                other.faceIndex != face.faceIndex &&
+                    other.embedding.size == 512 &&
+                    winCand.personId !in other.forbiddenPersonIds &&
+                    similarity(other, winCand) >= wp + 0.03f
+            }
+        ) {
             return null
         }
+        // Full subspace-aware negative prototype safety check
+        val negCheck = engine.evaluateNegativeRepulsionWithSubspace(
+            query = face.embedding,
+            candidateCentroid = winCand.centroid,
+            negativePrototypes = winCand.negativePrototypes,
+            positiveRawSim = wp
+        )
+        if (negCheck.isHardVeto) return null
         return FaceClusteringEngine.MatchResult(
             personId = winCand.personId,
             similarity = wc,

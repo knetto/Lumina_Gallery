@@ -21,12 +21,14 @@ import android.view.WindowManager
 import android.widget.RemoteViews
 import com.luminagallery.drive.MainActivity
 import com.luminagallery.drive.R
+import com.luminagallery.drive.data.local.entity.PersonClusterEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1140,6 +1142,19 @@ internal open class LuminaPhotoWidgetProvider : AppWidgetProvider() {
                     clearRenderCache(context)
                     refreshAllWidgets(context, advance = false)
                 }
+            }
+        }
+
+        fun refreshOnHiddenPeopleChanged(context: Context, allPersons: Flow<List<PersonClusterEntity>>) {
+            CoroutineScope(Dispatchers.IO).launch {
+                allPersons
+                    .map { list -> list.filter { it.isHidden }.mapTo(HashSet()) { it.personId } as Set<String> }
+                    .distinctUntilChanged()
+                    .drop(1)
+                    .collect {
+                        clearRenderCache(context)
+                        refreshAllWidgets(context, advance = false)
+                    }
             }
         }
 

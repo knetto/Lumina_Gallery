@@ -693,7 +693,7 @@ fun PersonDetailScreen(
                                                 label = { Text(if (person.isFavorite) "Pinned" else "Pin") }
                                             )
                                         }
-                                        if (sameKindOtherPersons.isNotEmpty()) {
+                                        if (sameKindOtherPersons.isNotEmpty() || uiState.hasAnyCombineCandidate) {
                                             item(key = "act_combine") {
                                                 AssistChip(
                                                     onClick = { showCombineSheet = true },
@@ -854,6 +854,7 @@ fun PersonDetailScreen(
                                             matches = uiState.possibleMatches,
                                             onReview = {
                                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                viewModel.setPossibleMatchesSheetOpen(true)
                                                 showPossibleMatchesSheet = true
                                             },
                                             onDismiss = viewModel::dismissPossibleMatchesBanner

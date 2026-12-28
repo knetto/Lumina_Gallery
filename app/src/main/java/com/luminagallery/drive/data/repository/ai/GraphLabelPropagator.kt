@@ -118,11 +118,13 @@ internal object GraphLabelPropagator {
                     if (gap > FaceClusteringEngine.CHILD_MAX_AUTO_MATCH_SPAN_MS) continue
                 }
             }
-            // Hard cannot-link & rejection firewalls
+            // Hard cannot-link, bidirectional excluded-photo & rejection firewalls
             if (FaceClusteringEngine.isRejectedPair(mergedCluster, cand, rejectedPairs)) continue
             if (cand.personId in mergedCluster.cannotLinkPersonIds ||
                 mergedCluster.personId in cand.cannotLinkPersonIds
             ) continue
+            if (mergedCluster.excludedPhotoIds.isNotEmpty() && cand.photoIds.any { it in mergedCluster.excludedPhotoIds }) continue
+            if (cand.excludedPhotoIds.isNotEmpty() && mergedCluster.photoIds.any { it in cand.excludedPhotoIds }) continue
             if (cand.photoIds.any {
                     it !in mergedCluster.multiFrameVideoItemIds &&
                         it !in cand.multiFrameVideoItemIds &&
@@ -130,17 +132,24 @@ internal object GraphLabelPropagator {
                 }
             ) continue
 
-            // Negative prototype check (both directions)
-            val negVetoed = mergedCluster.negativePrototypes.any { neg ->
-                neg.size == dim && FaceClusteringEngine.cosineSimilarity(cand.centroid, neg) >= negVetoFloor
-            } || cand.negativePrototypes.any { neg ->
-                neg.size == dim && FaceClusteringEngine.cosineSimilarity(mergedCluster.centroid, neg) >= negVetoFloor
-            }
-            if (negVetoed) continue
-
-            // For pets, require coat/marking compatibility & no dual-head contradiction
+            // Subspace-aware negative prototype check (both directions)
             val simMerged = maxClusterPrototypeSim(cand, mergedCluster)
             if (simMerged < mergedFloor) continue
+            val negVetoed = (mergedCluster.negativePrototypes.isNotEmpty() &&
+                FaceClusteringEngine.evaluateNegativeRepulsionWithSubspace(
+                    query = cand.centroid,
+                    candidateCentroid = mergedCluster.centroid,
+                    negativePrototypes = mergedCluster.negativePrototypes,
+                    positiveRawSim = simMerged
+                ).isHardVeto) ||
+                (cand.negativePrototypes.isNotEmpty() &&
+                    FaceClusteringEngine.evaluateNegativeRepulsionWithSubspace(
+                        query = mergedCluster.centroid,
+                        candidateCentroid = cand.centroid,
+                        negativePrototypes = cand.negativePrototypes,
+                        positiveRawSim = simMerged
+                    ).isHardVeto)
+            if (negVetoed) continue
             if (!isHuman && species != null) {
                 val rawCent = FaceClusteringEngine.cosineSimilarity(cand.centroid, mergedCluster.centroid)
                 if (!PetRecognitionEngine.passesCoatAndMarkingCompatibility(
@@ -185,13 +194,28 @@ internal object GraphLabelPropagator {
 
         // Select top non-conflicting bridge merges sorted by strongest corroboration
         val selected = ArrayList<TransitiveBridgeMerge>(min(maxPropagations, results.size))
+        val selectedCands = ArrayList<FaceClusteringEngine.ClusterCandidate>(min(maxPropagations, results.size))
         val byId = sameKind.associateBy { it.personId }
         for (m in results.sortedByDescending { it.mergedSimilarity + 0.5f * it.minBridgeEndSimilarity }) {
             if (selected.size >= maxPropagations) break
             val src = byId[m.sourcePersonId] ?: continue
-            // Avoid merging two fragments that share a photo with each other
-            if (src.photoIds.any { it in claimedPhotoIds }) continue
+            // Avoid merging two fragments that share a non-video photo, cannot-link, rejection, or exclusion
+            val sharesClaimedPhoto = src.photoIds.any {
+                it !in mergedCluster.multiFrameVideoItemIds &&
+                    it !in src.multiFrameVideoItemIds &&
+                    it in claimedPhotoIds
+            }
+            if (sharesClaimedPhoto) continue
+            val conflictsWithSelected = selectedCands.any { prev ->
+                FaceClusteringEngine.isRejectedPair(src, prev, rejectedPairs) ||
+                    prev.personId in src.cannotLinkPersonIds ||
+                    src.personId in prev.cannotLinkPersonIds ||
+                    (prev.excludedPhotoIds.isNotEmpty() && src.photoIds.any { it in prev.excludedPhotoIds }) ||
+                    (src.excludedPhotoIds.isNotEmpty() && prev.photoIds.any { it in src.excludedPhotoIds })
+            }
+            if (conflictsWithSelected) continue
             selected.add(m)
+            selectedCands.add(src)
             claimedPhotoIds.addAll(src.photoIds)
         }
         return selected

@@ -181,11 +181,10 @@ class SmartLibraryScanWorker(
                 userInitiatedResume = false
             )
             lastOutcome = outcome
-            val hasDeferredQwenBacklog = outcome == SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH &&
-                !smartRecognitionManager.isDeviceThermallyWarmForBackground() &&
-                smartRecognitionManager.countPendingQwenReviewsSync() >=
-                QwenRoleReasonerCore.ROLLING_STEADY_BATCH_TRIGGER
-            if ((outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL || hasDeferredQwenBacklog) &&
+            // Only hand off to the standalone Qwen worker once Pass-1 finishes (or is not immediately
+            // scheduling a competing continuation slice) so both workers never collide on scanMutex
+            // or overwrite each other's NOTIFICATION_ID!
+            if (outcome == SmartRecognitionManager.ScanRunOutcome.COMPLETED_ALL &&
                 !smartRecognitionManager.isScanPausedByUser &&
                 smartRecognitionManager.hasPendingQwenReviewsForCharging()
             ) {

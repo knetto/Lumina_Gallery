@@ -256,7 +256,7 @@ internal object PersonalLibraryCalibrator {
             if (c.sampleCount < 3 && !c.isNamed && !c.isFavorite) continue
             eligible.add(c)
         }
-        if (eligible.size <= MAX_CLASSES) return eligible
+        // Always sort canonically so order-sensitive fingerprinting never thrashes cache across callers.
         return eligible.sortedWith(
             compareByDescending<FaceClusteringEngine.ClusterCandidate> { it.isNamed || it.isFavorite }
                 .thenByDescending { it.sampleCount }

@@ -3882,6 +3882,20 @@ object PetRecognitionEngine {
      * cosine collapses by `sqrt(1 - megaWeight)` (`~0.707x`), so we score over the shared active
      * prefix `[0..prefixEnd)` instead.
      */
+    internal fun petAwareCosineSimilarity(a: FloatArray, b: FloatArray): Float {
+        if (a.size != b.size || a.isEmpty()) return -1f
+        var na2 = 0f
+        var nb2 = 0f
+        for (i in a.indices) {
+            val xa = a[i]
+            val xb = b[i]
+            na2 += xa * xa
+            nb2 += xb * xb
+        }
+        if (na2 <= 1e-12f || nb2 <= 1e-12f) return -1f
+        return petAwareCosineSimilarity(a, 1f / sqrt(na2), b, 1f / sqrt(nb2))
+    }
+
     internal fun petAwareCosineSimilarity(
         a: FloatArray,
         aInvNorm: Float,
@@ -4297,7 +4311,7 @@ object PetRecognitionEngine {
         val isV2Head = expectedHeadDim == PET_OPEN_NOODLE_VISUAL_SLOTS
         for (i in 0 until n) {
             val (faceId, vec) = unitVecs[i]
-            val simToCore = FaceClusteringEngine.cosineSimilarity(vec, coreCentroid)
+            val simToCore = petAwareCosineSimilarity(vec, coreCentroid)
             val coreComp = computePetAppearanceComponents(vec, coreCentroid)
             val coreCoatOk = passesCoatAndMarkingCompatibility(species, coreComp, simToCore)
 
@@ -4307,7 +4321,7 @@ object PetRecognitionEngine {
             for (cIdx in coreIndices) {
                 if (cIdx == i) continue
                 val cVec = unitVecs[cIdx].second
-                val s = FaceClusteringEngine.cosineSimilarity(vec, cVec)
+                val s = petAwareCosineSimilarity(vec, cVec)
                 coreSum += s
                 corePeers++
                 if (s > bestCompatibleCorePeer &&
@@ -4862,7 +4876,7 @@ object PetRecognitionEngine {
             } else 0f
         } else if (species == PetSpecies.DOG && embedding.size == PET_V2_DOG_EMBEDDING_DIM &&
             centroidCoatOk && bestMatchingProto != null && DogProfileMetric.isV2Available &&
-            candidate.sampleCount >= 2 && bestCandRaw in 0.30f..1f
+            bestCandRaw in 0.30f..1f
         ) {
             DogProfileMetric.v2PairAdjustment(embedding, bestMatchingProto, bestCandRaw)
         } else 0f
@@ -5652,7 +5666,7 @@ object PetRecognitionEngine {
             val adjEff = (eval.effectiveSim - if (eval.eligible) 0f else explicitRepulsion.penalty).coerceAtLeast(-1f)
             val isEstablished = cand.isNamed || cand.sampleCount >= 3
             val centroidSim = if (cand.centroid.size == dim) {
-                FaceClusteringEngine.cosineSimilarity(embedding, cand.centroid)
+                petAwareCosineSimilarity(embedding, cand.centroid)
             } else -1f
             val antiChainOk = centroidSim < 0f || centroidSim >= eval.rawSim - 0.15f
             val coatOk = cand.centroid.size == dim &&
@@ -6169,6 +6183,13 @@ object PetRecognitionEngine {
             }
             val pooled = FaceClusteringEngine.l2Normalize(acc)
             if (pooled.size != dim) continue
+            val trackHeads = track.mapNotNull { sameDim[it].petHeadEmbedding }
+                .filter { isValidPetHeadDim(it.size) }
+            val pooledHead = if (trackHeads.isNotEmpty()) {
+                val headDim = trackHeads[0].size
+                FaceClusteringEngine.averageNormalizedEmbeddings(trackHeads.filter { it.size == headDim })
+                    .takeIf { it.size == headDim }
+            } else null
 
             val match = findBestMatchingPetCluster(
                 species = species,
@@ -6180,7 +6201,8 @@ object PetRecognitionEngine {
                     albumId = albumId,
                     city = city,
                     latitude = latitude,
-                    longitude = longitude
+                    longitude = longitude,
+                    petHeadEmbedding = pooledHead
                 ),
                 requireAmbiguityMargin = true,
                 calibrations = calibrations,
@@ -6194,7 +6216,7 @@ object PetRecognitionEngine {
             for (idx in track) {
                 val u = unitObs[idx]
                 val sim = if (winner.centroid.size == dim) {
-                    FaceClusteringEngine.cosineSimilarity(u, winner.centroid)
+                    petAwareCosineSimilarity(u, winner.centroid)
                 } else -1f
                 if (sim >= memberFloor && passesCoatAndMarkingCompatibility(species, u, winner.centroid, sim)) {
                     agreeingFrames++

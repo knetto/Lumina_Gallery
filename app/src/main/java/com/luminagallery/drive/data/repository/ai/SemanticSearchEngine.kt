@@ -1053,7 +1053,8 @@ internal object SemanticEmbeddingCodec {
         val remainingSceneQuery: String,
         val excludePeople: Boolean = false,
         val excludedPersonIds: List<String> = emptyList(),
-        val negatedSceneTerms: List<String> = emptyList()
+        val negatedSceneTerms: List<String> = emptyList(),
+        val matchedPersonIdGroups: List<List<String>> = matchedPersonIds.map { listOf(it) }
     )
 
     private val EDGE_CONNECTOR_WORDS = setOf(
@@ -1133,12 +1134,18 @@ internal object SemanticEmbeddingCodec {
         val trimmed = rawQuery.trim()
         if (trimmed.isEmpty()) return ParsedSmartSearchQuery(emptyList(), null, "")
 
-        val namedTargets = knownPeople
-            .asSequence()
-            .map { it.personId to it.name.trim() }
-            .filter { (_, name) -> name.length >= 2 }
-            .sortedByDescending { (_, name) -> name.length }
-            .toList()
+        // Group targets sharing the exact same case-insensitive name (e.g. a human "Max" and a dog "Max")
+        // so matching or excluding the name captures ALL of them instead of consuming the token on the first.
+        val groupedTargets = LinkedHashMap<String, Pair<String, MutableList<String>>>()
+        for (target in knownPeople) {
+            val clean = target.name.trim()
+            if (clean.length < 2) continue
+            val key = clean.lowercase(Locale.US)
+            val entry = groupedTargets.getOrPut(key) { clean to ArrayList(2) }
+            if (target.personId !in entry.second) entry.second.add(target.personId)
+        }
+        val namedGroups = groupedTargets.values
+            .sortedByDescending { (name, _) -> name.length }
 
         var working = trimmed
         var excludePeople = false
@@ -1149,18 +1156,21 @@ internal object SemanticEmbeddingCodec {
 
         val excludedIds = ArrayList<String>(2)
         val matchedIds = ArrayList<String>(3)
-        for ((personId, name) in namedTargets) {
-            if (personId in matchedIds || personId in excludedIds) continue
+        val matchedIdGroups = ArrayList<List<String>>(3)
+        for ((name, ids) in namedGroups) {
+            val remainingIds = ids.filter { it !in matchedIds && it !in excludedIds }
+            if (remainingIds.isEmpty()) continue
             val escaped = Regex.escape(name)
             val negPattern = Regex("""(?i)\b(?:without|not|no|zonder|geen)\s+$escaped(?![\p{L}\p{N}])""")
             if (negPattern.containsMatchIn(working)) {
-                excludedIds.add(personId)
+                excludedIds.addAll(remainingIds)
                 working = negPattern.replaceFirst(working, " ").trim()
                 continue
             }
             val pattern = Regex("""(?i)(?<![\p{L}\p{N}])$escaped(?![\p{L}\p{N}])""")
             if (pattern.containsMatchIn(working)) {
-                matchedIds.add(personId)
+                matchedIds.addAll(remainingIds)
+                matchedIdGroups.add(remainingIds)
                 working = pattern.replaceFirst(working, " ").trim()
             }
         }
@@ -1213,7 +1223,8 @@ internal object SemanticEmbeddingCodec {
             remainingSceneQuery = tokens.joinToString(" "),
             excludePeople = excludePeople,
             excludedPersonIds = excludedIds,
-            negatedSceneTerms = negatedTerms
+            negatedSceneTerms = negatedTerms,
+            matchedPersonIdGroups = matchedIdGroups
         )
     }
 
@@ -2914,12 +2925,15 @@ internal class SemanticSearchEngine(private val context: Context) {
         if (invNorm <= 0f) return null
         fun score(idx: Int): Float =
             (SemanticEmbeddingCodec.dotQueryAgainstInt8(vecs[idx], semanticBlob) * invNorm).coerceIn(-1f, 1f)
-        // Temperature-scaled 4-way softmax + raw max cosine for clean threshold interpretability
+        // Temperature-scaled open-set 4-way softmax so threshold `>= 0.42f` is reachable on true scenes
+        // while rejecting low-similarity scenes cleanly via the OOD baseline.
+        val raw = floatArrayOf(score(0), score(1), score(2), score(3))
+        val probs = SubjectVerificationJury.openSetSoftmax(raw, temperature = 18f, oodCosineFloor = 0.08f)
         return ExtendedSceneRegimes(
-            selfieScore = score(0),
-            dinnerIndoorGroupScore = score(1),
-            sportsActionScore = score(2),
-            mirrorGlassScore = score(3)
+            selfieScore = probs[0],
+            dinnerIndoorGroupScore = probs[1],
+            sportsActionScore = probs[2],
+            mirrorGlassScore = probs[3]
         )
     }
 

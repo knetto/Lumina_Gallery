@@ -233,10 +233,15 @@ class AppContainer(context: Context) {
     }
 
     init {
-        // Immediately scrub AI recognition caches when local items are moved to Trash or deleted
+        // Immediately scrub AI recognition caches when local or Google Drive items are trashed/deleted/unpinned
         localMediaRepository.onItemsRemovedFromActiveLibrary = { removedIds ->
             appScope.launch {
                 runCatching { smartRecognitionManager.purgeItemIdsFromCache(removedIds) }
+            }
+        }
+        galleryRepository.onDriveItemsRemoved = { removedIds ->
+            appScope.launch {
+                runCatching { smartRecognitionManager.purgeItemIdsFromCache(removedIds.toList()) }
             }
         }
         // Immediately scrub cached faces & object tags whenever an album is locked or hidden
@@ -277,10 +282,16 @@ class AppContainer(context: Context) {
             DriveSyncScheduler.setBackgroundSyncEnabled(appContext, restored.backgroundSyncEnabled)
         },
         onSavedPeopleRestored = {
-            smartRecognitionManager.reconcileSavedMemoriesNow()
+            // Dispatch asynchronously so CloudProfileSyncManager.syncMutex never blocks waiting on
+            // SmartRecognitionManager.scanMutex during an active library scan!
+            appScope.launch {
+                runCatching { smartRecognitionManager.reconcileSavedMemoriesNow() }
+            }
         },
         onSavedPeopleCleared = {
-            smartRecognitionManager.clearRememberedClustersAfterCloudReset()
+            appScope.launch {
+                runCatching { smartRecognitionManager.clearRememberedClustersAfterCloudReset() }
+            }
         }
     )
 
