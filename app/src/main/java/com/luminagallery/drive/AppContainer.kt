@@ -129,11 +129,7 @@ class AppContainer(context: Context) {
         offlineMediaManager = offlineMediaManager
     )
 
-    val videoTrimmer: VideoTrimmer = VideoTrimmer(
-        context = appContext,
-        driveApi = driveApiService,
-        offlineMediaManager = offlineMediaManager
-    )
+    val videoTrimmer: VideoTrimmer = VideoTrimmer(context = appContext)
 
     val appUpdateManager: AppUpdateManager = AppUpdateManager(
         context = appContext,

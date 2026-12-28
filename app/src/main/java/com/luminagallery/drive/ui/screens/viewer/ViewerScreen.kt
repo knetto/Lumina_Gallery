@@ -75,6 +75,7 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Face
@@ -94,7 +95,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -220,7 +220,7 @@ fun ViewerScreen(
     initialItemId: String = "",
     isRectMorphing: Boolean = false,
     onActiveItemChanged: (String) -> Unit,
-    onOpenEditor: (itemId: String, sourceUri: String, displayName: String, isLocal: Boolean) -> Unit = { _, _, _, _ -> },
+    onOpenEditor: (itemId: String, sourceUri: String, displayName: String, isLocal: Boolean, isVideo: Boolean) -> Unit = { _, _, _, _, _ -> },
     onOpenPerson: ((personId: String) -> Unit)? = null,
     onSearchTag: ((tag: String) -> Unit)? = null,
     onFindSimilar: ((itemId: String) -> Unit)? = null,
@@ -252,7 +252,6 @@ fun ViewerScreen(
     var showWallpaperSheet by remember { mutableStateOf(false) }
     var showMoveCopySheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
-    var showTrimSheet by remember { mutableStateOf(false) }
     var pendingRenameNewName by remember { mutableStateOf<String?>(null) }
     var currentMotionInfo by remember { mutableStateOf<MotionPhotoInfo?>(null) }
     var isPlayingMotionPhoto by remember { mutableStateOf(false) }
@@ -1358,7 +1357,8 @@ fun ViewerScreen(
                                         currentItem.id,
                                         currentItem.localContentUri.orEmpty(),
                                         currentItem.name,
-                                        currentItem.isLocal
+                                        currentItem.isLocal,
+                                        false
                                     )
                                 }
                             )
@@ -1433,11 +1433,14 @@ fun ViewerScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Trim video", color = Color.White) },
+                                text = { Text("Edit video", color = Color.White) },
+                                leadingIcon = { Icon(Icons.Rounded.ContentCut, contentDescription = null, tint = Color.White) },
                                 onClick = {
                                     showOverflowMenu = false
                                     activeVideoController.pause()
-                                    showTrimSheet = true
+                                    onOpenEditor(
+                                        currentItem.id, currentItem.localContentUri.orEmpty(), currentItem.name, currentItem.isLocal, true
+                                    )
                                 }
                             )
                         }
@@ -1616,29 +1619,29 @@ fun ViewerScreen(
                             )
                         }
 
-                        if (!currentItem.isVideo) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .oneUiClickable(pressedScale = 0.84f, hoveredScale = 1.08f) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        onOpenEditor(
-                                            currentItem.id,
-                                            currentItem.localContentUri.orEmpty(),
-                                            currentItem.name,
-                                            currentItem.isLocal
-                                        )
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Edit,
-                                    contentDescription = "Edit",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(23.dp)
-                                )
-                            }
+                        Box(
+                            modifier = Modifier
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .oneUiClickable(pressedScale = 0.84f, hoveredScale = 1.08f) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    if (currentItem.isVideo) activeVideoController.pause()
+                                    onOpenEditor(
+                                        currentItem.id,
+                                        currentItem.localContentUri.orEmpty(),
+                                        currentItem.name,
+                                        currentItem.isLocal,
+                                        currentItem.isVideo
+                                    )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = "Edit",
+                                tint = Color.White,
+                                modifier = Modifier.size(23.dp)
+                            )
                         }
 
                         Box(
@@ -2043,121 +2046,6 @@ fun ViewerScreen(
                 TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
             }
         )
-    }
-
-    if (showTrimSheet && currentItem.isVideo) {
-        val totalMs = (activeVideoController.durationMs.takeIf { it > 0L }
-            ?: currentItem.durationMillis ?: 10_000L).coerceAtLeast(1_000L)
-        var range by remember(currentItem.id, totalMs) { mutableStateOf(0f..totalMs.toFloat()) }
-        var isTrimming by remember { mutableStateOf(false) }
-
-        ModalBottomSheet(
-            onDismissRequest = { if (!isTrimming) showTrimSheet = false },
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 24.dp)
-                    .padding(bottom = 26.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Text(
-                    text = "Trim video (lossless)",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "Start: ${FormatUtils.formatDurationPadded(range.start.toLong())}",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Text(
-                        text = "Clip: ${FormatUtils.formatDurationPadded((range.endInclusive - range.start).toLong().coerceAtLeast(0L))}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "End: ${FormatUtils.formatDurationPadded(range.endInclusive.toLong())}",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-                RangeSlider(
-                    value = range,
-                    onValueChange = { updated ->
-                        if (updated.endInclusive - updated.start >= 400f) {
-                            val seekTarget = if (abs(updated.start - range.start) > 1f) {
-                                updated.start.toLong()
-                            } else {
-                                updated.endInclusive.toLong()
-                            }
-                            range = updated
-                            activeVideoController.pause()
-                            activeVideoController.seekTo(seekTarget)
-                        }
-                    },
-                    valueRange = 0f..totalMs.toFloat(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    TextButton(
-                        enabled = !isTrimming,
-                        onClick = {
-                            activeVideoController.seekTo(range.start.toLong())
-                            activeVideoController.play()
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text("Preview start")
-                    }
-                    Button(
-                        onClick = {
-                            if (isTrimming) return@Button
-                            isTrimming = true
-                            coroutineScope.launch {
-                                appContainer.videoTrimmer.trimAndSaveCopy(
-                                    item = currentItem,
-                                    startMs = range.start.toLong(),
-                                    endMs = range.endInclusive.toLong()
-                                ).onSuccess { savedName ->
-                                    appContainer.localMediaRepository.notifyPermissionChanged()
-                                    isTrimming = false
-                                    showTrimSheet = false
-                                    viewModel.showMessage("Saved trimmed video: $savedName")
-                                }.onFailure { err ->
-                                    isTrimming = false
-                                    viewModel.showMessage(err.localizedMessage ?: "Trim failed")
-                                }
-                            }
-                        },
-                        enabled = !isTrimming,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.weight(1.4f)
-                    ) {
-                        if (isTrimming) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text("Trimming…")
-                        } else {
-                            Text("Save trimmed copy")
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

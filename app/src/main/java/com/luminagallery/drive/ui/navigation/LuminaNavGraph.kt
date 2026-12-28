@@ -49,6 +49,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.luminagallery.drive.LocalAppContainer
 import com.luminagallery.drive.LocalGalleryImageLoader
+import com.luminagallery.drive.data.repository.VideoFormatSupport
 import com.luminagallery.drive.data.local.LocalMediaRepository
 import com.luminagallery.drive.domain.model.AlbumMediaFilter
 import com.luminagallery.drive.domain.model.AlbumMediaSort
@@ -73,6 +74,7 @@ import com.luminagallery.drive.ui.screens.collection.CollectionScreen
 import com.luminagallery.drive.ui.screens.collection.CollectionViewModel
 import com.luminagallery.drive.ui.screens.compare.CompareScreen
 import com.luminagallery.drive.ui.screens.editor.PhotoEditorScreen
+import com.luminagallery.drive.ui.screens.editor.VideoEditorScreen
 import com.luminagallery.drive.ui.screens.folder.FolderScreen
 import com.luminagallery.drive.ui.screens.folder.FolderViewModel
 import com.luminagallery.drive.ui.screens.home.HomeScreen
@@ -163,7 +165,8 @@ data class EditorRoute(
     val sourceUri: String,
     val displayName: String,
     val isLocal: Boolean,
-    val isLocked: Boolean = false
+    val isLocked: Boolean = false,
+    val isVideo: Boolean = false
 )
 
 @Serializable
@@ -1284,7 +1287,7 @@ fun LuminaNavGraph(
                                 backStackEntry.savedStateHandle[KEY_LAST_VIEWED_ITEM_ID] = activeId
                                 writeToParentSavedState(parentScopeId, KEY_LAST_VIEWED_ITEM_ID, activeId)
                             },
-                            onOpenEditor = { itemId, sourceUri, displayName, isLocal ->
+                            onOpenEditor = { itemId, sourceUri, displayName, isLocal, isVideo ->
                                 runIfRouteActive(backStackEntry.id) {
                                     navController.navigate(
                                         EditorRoute(
@@ -1292,7 +1295,8 @@ fun LuminaNavGraph(
                                             sourceUri = sourceUri,
                                             displayName = displayName,
                                             isLocal = isLocal,
-                                            isLocked = isAlbumLocked(route.folderId) || sourceUri.startsWith("file://")
+                                            isLocked = isAlbumLocked(route.folderId) || sourceUri.startsWith("file://"),
+                                            isVideo = isVideo
                                         )
                                     )
                                 }
@@ -1337,18 +1341,20 @@ fun LuminaNavGraph(
                 ) { backStackEntry ->
                     val route = backStackEntry.toRoute<EditorRoute>()
                     HyperOsTransitionFrame(entryId = backStackEntry.id) {
-                        PhotoEditorScreen(
-                            itemId = route.itemId,
-                            sourceUri = route.sourceUri,
-                            displayName = route.displayName,
-                            isLocal = route.isLocal,
-                            onSavedAndClose = { msg ->
-                                Toast.makeText(activityContext, msg, Toast.LENGTH_SHORT).show()
-                                safePopBackStack(backStackEntry.id)
-                            },
-                            onDismiss = { safePopBackStack(backStackEntry.id) },
-                            isLocked = route.isLocked
-                        )
+                        val saved: (String) -> Unit = { msg ->
+                            Toast.makeText(activityContext, msg, Toast.LENGTH_SHORT).show()
+                            safePopBackStack(backStackEntry.id)
+                        }
+                        val leave = { safePopBackStack(backStackEntry.id); Unit }
+                        if (route.isVideo) {
+                            VideoEditorScreen(
+                                route.itemId, route.sourceUri, route.displayName, route.isLocal, saved, leave, route.isLocked
+                            )
+                        } else {
+                            PhotoEditorScreen(
+                                route.itemId, route.sourceUri, route.displayName, route.isLocal, saved, leave, route.isLocked
+                            )
+                        }
                     }
                 }
 
@@ -1418,7 +1424,8 @@ fun LuminaNavGraph(
                                 itemId = "ext_${uri.hashCode()}",
                                 sourceUri = uri,
                                 displayName = name,
-                                isLocal = true
+                                isLocal = true,
+                                isVideo = VideoFormatSupport.isVideoFile(name, externalViewMime) || VideoFormatSupport.isVideoFile(uri, externalViewMime)
                             )
                         )
                     },

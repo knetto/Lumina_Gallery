@@ -3806,6 +3806,92 @@ class SmartRecognitionManager(
         }
     }
 
+    private val cutoutFaceCache = object : LinkedHashMap<String, List<PersonMemoryEngine.FaceBox>>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<PersonMemoryEngine.FaceBox>>?): Boolean = size > 6
+    }
+
+    /** Human faces in the lift frame. A failed detector only means the cutout is not double-checked. */
+    private fun detectCutoutFaces(bmp: Bitmap, itemId: String): List<PersonMemoryEngine.FaceBox> = synchronized(cutoutFaceCache) {
+        cutoutFaceCache[itemId]?.let { return@synchronized it }
+        val found = runCatching { scrfdDetector.detectPhoto(bmp) }.getOrNull()
+            ?: runCatching { yuNetDetector.detectPhoto(bmp) }.getOrNull()
+            ?: return@synchronized emptyList()
+        found.map { it.toNormalizedBox(bmp.width.toFloat(), bmp.height.toFloat()) }
+            .filter { it.isValidBox && it.width >= 0.012f && it.height >= 0.012f }
+            .also { cutoutFaceCache[itemId] = it }
+    }
+
+    /** Renders a cutout after [FaceCompletenessGuard] made sure no face in it is cut in half. */
+    private fun renderCutoutWithWholeFaces(
+        source: Bitmap,
+        itemId: String,
+        personTarget: Boolean,
+        alphaMap: FloatArray,
+        maskWidth: Int,
+        maskHeight: Int,
+        usedPointSegmentation: Boolean,
+        maskCropBox: PersonMemoryEngine.FaceBox = PersonMemoryEngine.FaceBox(0f, 0f, 1f, 1f),
+        depthMap: DepthSubjectEngine.DepthMap? = null,
+        seedNormX: Float? = null,
+        seedNormY: Float? = null,
+        isHighResMatte: Boolean = false,
+        keepSingleComponent: Boolean = true,
+        recordFullFrameAlphaSize: Int = 512,
+        enabled: Boolean = true
+    ): LiftedSubjectCutout? {
+        val whole = if (!enabled) null else runCatching {
+            val faces = detectCutoutFaces(source, itemId)
+            val decisions = faces.associateWith { face ->
+                FaceCompletenessGuard.decide(
+                    coverage = FaceCompletenessGuard.coverage(alphaMap, maskWidth, maskHeight, maskCropBox, face),
+                    tapped = seedNormX != null && seedNormY != null &&
+                        seedNormX in face.left..face.right && seedNormY in face.top..face.bottom,
+                    personTarget = personTarget,
+                    hasTap = seedNormX != null
+                )
+            }
+            fun heads(wanted: FaceCompletenessGuard.Decision) = faces.filter { decisions[it] == wanted }
+                .sortedByDescending { it.area }
+                .mapIndexed { index, face ->
+                    // Hair needs the segmenter. Far-away faces in a crowd make do with the oval.
+                    val mask = if (index >= 8) null else subjectHighlightMaskEngine.extractHumanHeadMask(
+                        source = source, faceId = "cutout", faceBox = face,
+                        otherHumanBoxes = faces - face, enableSamRefinement = index < 2
+                    )
+                    if (mask == null) FaceCompletenessGuard.Head(face) else try {
+                        val w = mask.alphaBitmap.width
+                        val h = mask.alphaBitmap.height
+                        val pixels = IntArray(w * h)
+                        mask.alphaBitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                        FaceCompletenessGuard.Head(face, mask.cropBox, FloatArray(w * h) { (pixels[it] ushr 24) / 255f }, w, h)
+                    } finally {
+                        mask.alphaBitmap.recycle()
+                        mask.edgeBitmap.recycle()
+                    }
+                }
+            FaceCompletenessGuard.complete(
+                alphaMap, maskWidth, maskHeight, maskCropBox,
+                keep = heads(FaceCompletenessGuard.Decision.KEEP_WHOLE),
+                leaveOut = heads(FaceCompletenessGuard.Decision.LEAVE_OUT)
+            )
+        }.getOrNull()
+        return AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+            source = source,
+            alphaMap = whole?.alpha ?: alphaMap,
+            maskWidth = whole?.width ?: maskWidth,
+            maskHeight = whole?.height ?: maskHeight,
+            usedPointSegmentation = usedPointSegmentation,
+            maskCropBox = whole?.box ?: maskCropBox,
+            depthMap = depthMap,
+            seedNormX = seedNormX,
+            seedNormY = seedNormY,
+            isHighResMatte = isHighResMatte,
+            keepSingleComponent = keepSingleComponent,
+            recordFullFrameAlphaSize = recordFullFrameAlphaSize,
+            protectedCore = whole?.core
+        )
+    }
+
     /**
      * Fast, crash-proof Samsung One UI / iOS-style interactive **Lift Subject**:
      *  1. Decodes cleanly at `<= 1440px` long side (sharper than phone screens & 2.8× sharper than
@@ -3868,6 +3954,7 @@ class SmartRecognitionManager(
                                 }
                             }.getOrNull()
                         }
+                        launch(Dispatchers.Default) { detectCutoutFaces(bmp, item.id) }
                         yoloDeferred.await() to dbDeferred.await()
                     }
                 } else {
@@ -3876,6 +3963,8 @@ class SmartRecognitionManager(
 
                 val tapHintBox = tapDbHit?.first
                 val isHumanTarget = (tapObject?.isPerson == true) || (tapObject == null && tapDbHit?.second == true)
+                // Lifting a cup or a dog: the people around it are bystanders, not part of the sticker.
+                val facesAreTheSubject = tapObject == null || tapObject.isPerson
 
                 // Helper to compute U2-Net-P continuous fur/hair alpha on a specific crop box
                 fun computeU2NetAlphaOnBox(
@@ -4096,8 +4185,10 @@ class SmartRecognitionManager(
                                 depthWidth = if (depthCropAlpha != null) 160 else 0,
                                 depthHeight = if (depthCropAlpha != null) 160 else 0
                             )
-                            val rendered = AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                            val rendered = renderCutoutWithWholeFaces(
                                 source = bmp,
+                                itemId = item.id,
+                                personTarget = facesAreTheSubject,
                                 alphaMap = fusedStudio.alpha,
                                 maskWidth = fusedStudio.width,
                                 maskHeight = fusedStudio.height,
@@ -4141,8 +4232,10 @@ class SmartRecognitionManager(
                             }
                         }
 
-                        val rendered = AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                        val rendered = renderCutoutWithWholeFaces(
                             source = bmp,
+                            itemId = item.id,
+                            personTarget = facesAreTheSubject,
                             alphaMap = fusedAlpha,
                             maskWidth = mw,
                             maskHeight = mh,
@@ -4184,8 +4277,10 @@ class SmartRecognitionManager(
                         val depthFull = if (!skipFullDepth && depthSubjectEngine.isAvailable) {
                             runCatching { depthSubjectEngine.computeDepthMapCached(bmp, item.id) }.getOrNull()
                         } else null
-                        val rendered = AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                        val rendered = renderCutoutWithWholeFaces(
                             source = bmp,
+                            itemId = item.id,
+                            personTarget = facesAreTheSubject,
                             alphaMap = rmbgAlpha,
                             maskWidth = rmbgFull.width,
                             maskHeight = rmbgFull.height,
@@ -4235,8 +4330,10 @@ class SmartRecognitionManager(
                             }
                         }
                         AiCreativeMath.fillSmallInteriorHolesInPlace(salAlpha, sw, sh, maxHoleFraction = 0.014f)
-                        val rendered = AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                        val rendered = renderCutoutWithWholeFaces(
                             source = bmp,
+                            itemId = item.id,
+                            personTarget = facesAreTheSubject,
                             alphaMap = salAlpha,
                             maskWidth = sw,
                             maskHeight = sh,
@@ -4258,8 +4355,10 @@ class SmartRecognitionManager(
                         tapNormY = 0.5f
                     )
                     if (centerMask != null) {
-                        return@withContext AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                        return@withContext renderCutoutWithWholeFaces(
                             source = bmp,
+                            itemId = item.id,
+                            personTarget = facesAreTheSubject,
                             alphaMap = centerMask.alpha,
                             maskWidth = centerMask.width,
                             maskHeight = centerMask.height,
@@ -4467,8 +4566,12 @@ class SmartRecognitionManager(
 
                 // Do NOT apply a single global depth guide across multi-subject combines — two subjects
                 // at different focal planes would have the farther subject's edges damaged by the guide!
-                AiCreativeBitmapRenderer.renderLiftedSubjectCutout(
+                renderCutoutWithWholeFaces(
                     source = bmp,
+                    itemId = item.id,
+                    personTarget = tapObject == null || tapObject.isPerson,
+                    // Tapping to remove is explicit. Never bring back what the user just took out.
+                    enabled = isAdd,
                     alphaMap = combinedFull,
                     maskWidth = maskSize,
                     maskHeight = maskSize,
@@ -4563,6 +4666,57 @@ class SmartRecognitionManager(
         lifted.edgeGlowBitmap.recycle()
         lifted.alphaMaskBitmap.recycle()
         return lifted.cleanBitmap to lifted.stickerBitmap
+    }
+
+    val isObjectSelectAvailable: Boolean get() = subjectHighlightMaskEngine.isEdgeSamAvailable
+
+    /** The whole object under the finger, for tap-to-erase in the photo editor. */
+    internal suspend fun selectObjectForEditor(
+        bitmap: Bitmap,
+        normX: Float,
+        normY: Float
+    ): SubjectHighlightMaskEngine.PointAlphaMaskResult? = withContext(Dispatchers.IO) {
+        if (!subjectHighlightMaskEngine.isEdgeSamAvailable) return@withContext null
+        beginAiUsage()
+        try {
+            val target = runCatching { semanticSegmentationEngine.detectTargetObjectAtPoint(bitmap, normX, normY) }.getOrNull()
+            subjectHighlightMaskEngine.extractPointSubjectAlphaMap(
+                source = bitmap,
+                photoKey = "editor_${System.identityHashCode(bitmap)}_${bitmap.generationId}",
+                tapNormX = normX,
+                tapNormY = normY,
+                guidedBox = target?.box,
+                neighborBoxes = target?.neighborBoxes.orEmpty(),
+                extraPositivePoints = target?.corePositivePoints.orEmpty()
+            )
+        } finally {
+            endAiUsage()
+        }
+    }
+
+    /** People who are clearly not the subject, each as its own mask. Empty when nobody stands out. */
+    internal suspend fun findBackgroundPeopleForEditor(
+        bitmap: Bitmap
+    ): List<SubjectHighlightMaskEngine.PointAlphaMaskResult> = withContext(Dispatchers.IO) {
+        if (!subjectHighlightMaskEngine.isEdgeSamAvailable) return@withContext emptyList()
+        beginAiUsage()
+        try {
+            val people = semanticSegmentationEngine.analyzeScene(bitmap)?.persons.orEmpty().filter { it.score >= 0.32f }
+            val boxes = people.map { it.box }
+            EraserMath.pickBackgroundPeople(boxes).mapNotNull { index ->
+                val box = boxes[index]
+                subjectHighlightMaskEngine.extractPointSubjectAlphaMap(
+                    source = bitmap,
+                    photoKey = "editor_${System.identityHashCode(bitmap)}_${bitmap.generationId}",
+                    tapNormX = box.centerX,
+                    tapNormY = box.top + box.height * 0.36f,
+                    guidedBox = box,
+                    neighborBoxes = boxes.filterIndexed { other, _ -> other != index }
+                )
+            }
+        } finally {
+            endAiUsage()
+        }
     }
 
     /** Computes a Depth Anything V2 3D depth map for interactive Portrait AI editing (bokeh + Color Pop). */
