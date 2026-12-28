@@ -147,6 +147,86 @@ data class ReassignCandidateUi(
     val alreadyInPhoto: Boolean
 )
 
+internal fun rankReassignCandidatesShared(
+    current: PersonSummary,
+    otherPersons: List<PersonSummary>,
+    allEntities: List<PersonClusterEntity>,
+    embeddings: List<FloatArray>,
+    alreadyInPhotoIds: Set<String>
+): List<ReassignCandidateUi> {
+    val sameKindOthers = otherPersons
+        .filter { it.personId != current.personId && !it.isHidden && it.isPet == current.isPet }
+        .sortedWith(
+            compareByDescending<PersonSummary> { it.entityKind == current.entityKind }
+                .thenByDescending { it.isNamed }
+                .thenByDescending { it.photoCount }
+        )
+    if (sameKindOthers.isEmpty()) return emptyList()
+    val entityById = allEntities.associateBy { it.personId }
+    val otherById = sameKindOthers.associateBy { it.personId }
+    val clusterCandidates = sameKindOthers.mapNotNull { s ->
+        val entity = entityById[s.personId] ?: return@mapNotNull null
+        val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
+        if (centroid.isEmpty()) return@mapNotNull null
+        val protos = if (entity.prototypesBlob.isNotEmpty()) {
+            FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
+        } else emptyList()
+        FaceClusteringEngine.ClusterCandidate(
+            personId = s.personId,
+            centroid = centroid,
+            sampleCount = s.photoCount,
+            isNamed = s.isNamed,
+            photoIds = s.photoIds,
+            memoryId = entity.memoryId,
+            entityKind = entity.entityKind,
+            prototypes = protos,
+            embeddingModelVersion = entity.embeddingModelVersion
+        )
+    }
+    val rankedPairs = FaceClusteringEngine.rankReassignTargetsForFaces(
+        faceEmbeddings = embeddings,
+        targetEntityKind = current.entityKind,
+        otherClusters = clusterCandidates,
+        alreadyInPhotoIds = alreadyInPhotoIds
+    )
+    val isPetV2 = current.isPet && embeddings.any { PetRecognitionEngine.isPetV2Embedding(it.size) }
+    val likelyThreshold = when {
+        !current.isPet -> 0.36f
+        isPetV2 -> 0.34f
+        else -> 0.50f
+    }
+    val rankedIds = HashSet<String>(rankedPairs.size * 2)
+    val out = ArrayList<ReassignCandidateUi>(sameKindOthers.size)
+    for ((pid, sim) in rankedPairs) {
+        val summary = otherById[pid] ?: continue
+        rankedIds.add(pid)
+        val pct = (sim * 100f).toInt().coerceIn(0, 99)
+        val inPhoto = pid in alreadyInPhotoIds
+        out.add(
+            ReassignCandidateUi(
+                person = summary,
+                similarity = sim,
+                similarityPercent = pct,
+                isLikelyMatch = !inPhoto && sim >= likelyThreshold,
+                alreadyInPhoto = inPhoto
+            )
+        )
+    }
+    for (extra in sameKindOthers) {
+        if (extra.personId in rankedIds) continue
+        out.add(
+            ReassignCandidateUi(
+                person = extra,
+                similarity = 0f,
+                similarityPercent = 0,
+                isLikelyMatch = false,
+                alreadyInPhoto = extra.personId in alreadyInPhotoIds
+            )
+        )
+    }
+    return out
+}
+
 /**
  * Pure-Kotlin queue stabilizer for interactive People & Pets review prompts
  * (`MergeSuggestionCard`, `PossibleMatchesReviewSheet`, `UncertainFacesReviewSheet`):
@@ -2035,6 +2115,9 @@ class PeopleViewModel(
                 handledUncertainFaceIdsFlow.update { it + item.faceId }
                 val label = item.ownerPerson.displayTitle
                 smartRecognitionManager.confirmUncertainFaceAsync(item.ownerPerson.personId, item.faceId) { ok ->
+                    if (!ok) {
+                        handledUncertainFaceIdsFlow.update { it - item.faceId }
+                    }
                     snackbarFlow.value = if (ok) "Confirmed in $label" else "Could not save confirmation — please retry"
                 }
             }
@@ -2042,6 +2125,9 @@ class PeopleViewModel(
                 activeLibraryReviewSessionFlow.update { list -> list.filterNot { it.id == item.id } }
                 handledUncertainFaceIdsFlow.update { it + item.faceId }
                 smartRecognitionManager.confirmUncertainFaceAsync(item.person.personId, item.faceId) { ok ->
+                    if (!ok) {
+                        handledUncertainFaceIdsFlow.update { it - item.faceId }
+                    }
                     snackbarFlow.value = if (ok) "Kept face in People" else "Could not save — please retry"
                 }
             }
@@ -2082,6 +2168,9 @@ class PeopleViewModel(
                 handledUncertainFaceIdsFlow.update { it + item.faceId }
                 val label = item.ownerPerson.displayTitle
                 smartRecognitionManager.excludeSingleFaceAsync(item.faceId, ownerPersonId = item.ownerPerson.personId) { ok ->
+                    if (!ok) {
+                        handledUncertainFaceIdsFlow.update { it - item.faceId }
+                    }
                     snackbarFlow.value = if (ok) "Removed from $label" else "Could not remove photo — please retry"
                 }
             }
@@ -2090,6 +2179,65 @@ class PeopleViewModel(
                 handleTeachAiNegative(item)
             }
         }
+    }
+
+    /** Moves an audited uncertain face inside the library-wide review sheet to another person/pet or a separate 1-photo group. */
+    fun handleLibraryReviewReassignUncertain(
+        item: TeachAiReviewItemUi.UncertainOutlier,
+        targetPersonId: String?,
+        newPersonName: String = ""
+    ) {
+        activeLibraryReviewSessionFlow.update { list -> list.filterNot { it.id == item.id } }
+        handledUncertainFaceIdsFlow.update { it + item.faceId }
+        val ownerLabel = item.ownerPerson.displayTitle
+        val isKeepSeparate = targetPersonId == null && newPersonName.isBlank()
+        val targetSummary = targetPersonId?.let { tid ->
+            uiState.value.visiblePersons.firstOrNull { it.personId == tid }
+                ?: uiState.value.singlePhotoPersons.firstOrNull { it.personId == tid }
+        }
+        val destLabel = targetSummary?.displayTitle
+            ?: newPersonName.trim().ifBlank { if (item.ownerPerson.isPet) "new pet" else "new person" }
+        smartRecognitionManager.reassignFaceAsync(
+            faceId = item.faceId,
+            targetPersonId = targetPersonId,
+            newPersonName = newPersonName,
+            ownerPersonId = item.ownerPerson.personId
+        ) { ok ->
+            if (!ok) {
+                handledUncertainFaceIdsFlow.update { it - item.faceId }
+                snackbarFlow.value = "Could not move photo — please retry"
+            } else {
+                snackbarFlow.value = if (isKeepSeparate) {
+                    "Kept separate from $ownerLabel · will group future matches"
+                } else {
+                    "Moved to $destLabel"
+                }
+            }
+        }
+    }
+
+    /** Ranks same-kind people/pets from highest to lowest AI similarity for an audited face inside `TeachAiReviewSheet`. */
+    suspend fun rankReassignCandidatesForFace(
+        ownerPersonId: String,
+        faceId: String,
+        itemId: String
+    ): List<ReassignCandidateUi> = withContext(Dispatchers.Default) {
+        val allVisible = uiState.value.visiblePersons + uiState.value.singlePhotoPersons
+        val owner = allVisible.firstOrNull { it.personId == ownerPersonId } ?: return@withContext emptyList()
+        val others = allVisible.filter { it.personId != ownerPersonId && !it.isHidden }
+        val activeFaces = smartRecognitionManager.getActiveFacesForPhotos(listOf(itemId))
+        val targetFace = activeFaces.firstOrNull { it.faceId == faceId }
+        val emb = targetFace?.embeddingBlob?.takeIf { it.isNotEmpty() }
+            ?.let { FaceClusteringEngine.decodeEmbedding(it) }
+            ?.takeIf { it.isNotEmpty() }
+        val alreadyInPhoto = activeFaces.mapNotNullTo(HashSet()) { f -> f.personId?.takeIf { it != ownerPersonId } }
+        rankReassignCandidatesShared(
+            current = owner,
+            otherPersons = others,
+            allEntities = smartRecognitionManager.allPersonsFlow.value,
+            embeddings = listOfNotNull(emb),
+            alreadyInPhotoIds = alreadyInPhoto
+        )
     }
 
     fun confirmPossibleFacePrompt(prompt: TeachAiReviewItemUi.PossibleMatch) {
@@ -4678,7 +4826,7 @@ class PersonDetailViewModel(
         }
     }
 
-    /** Moves a single audited uncertain face directly to another person/pet (or a new group). */
+    /** Moves a single audited uncertain face directly to another person/pet (or a separate 1-photo group). */
     fun reassignUncertainFace(
         match: UncertainFaceMatchUi,
         targetPersonId: String?,
@@ -4693,6 +4841,8 @@ class PersonDetailViewModel(
             reviewSheetHadPositiveMutationFlow.value = true
         }
         uncertainFacesFlow.update { list -> list.filterNot { it.faceId == match.faceId } }
+        val ownerLabel = uiState.value.person?.displayTitle ?: "this group"
+        val isKeepSeparate = targetPersonId == null && newPersonName.isBlank()
         val targetSummary = targetPersonId?.let { tid -> uiState.value.otherPersons.firstOrNull { it.personId == tid } }
         val destLabel = targetSummary?.displayTitle
             ?: newPersonName.trim().ifBlank { if (uiState.value.person?.isPet == true) "new pet" else "new person" }
@@ -4706,7 +4856,11 @@ class PersonDetailViewModel(
                 if (uncertainFacesFlow.value.isEmpty() && !isUnifiedReviewSheetOpenFlow.value) {
                     uncertainRefreshTick.update { it + 1 }
                 }
-                snackbarFlow.value = "Moved to $destLabel"
+                snackbarFlow.value = if (isKeepSeparate) {
+                    "Kept separate from $ownerLabel · will group future matches"
+                } else {
+                    "Moved to $destLabel"
+                }
             } else {
                 handledUncertainFaceIdsFlow.update { it - match.faceId }
                 if (!isUnifiedReviewSheetOpenFlow.value) uncertainRefreshTick.update { it + 1 }
@@ -4761,68 +4915,13 @@ class PersonDetailViewModel(
         current: PersonSummary,
         embeddings: List<FloatArray>,
         alreadyInPhotoIds: Set<String>
-    ): List<ReassignCandidateUi> {
-        val sameKindOthers = uiState.value.otherPersons.filter { it.isPet == current.isPet }
-        if (sameKindOthers.isEmpty()) return emptyList()
-        val entityById = smartRecognitionManager.allPersonsFlow.value.associateBy { it.personId }
-        val otherById = sameKindOthers.associateBy { it.personId }
-        val clusterCandidates = sameKindOthers.mapNotNull { s ->
-            val entity = entityById[s.personId] ?: return@mapNotNull null
-            val centroid = FaceClusteringEngine.decodeEmbedding(entity.centroidBlob)
-            if (centroid.isEmpty()) return@mapNotNull null
-            val protos = if (entity.prototypesBlob.isNotEmpty()) {
-                FaceClusteringEngine.decodePrototypes(entity.prototypesBlob)
-            } else emptyList()
-            FaceClusteringEngine.ClusterCandidate(
-                personId = s.personId,
-                centroid = centroid,
-                sampleCount = s.photoCount,
-                isNamed = s.isNamed,
-                photoIds = s.photoIds,
-                memoryId = entity.memoryId,
-                entityKind = entity.entityKind,
-                prototypes = protos,
-                embeddingModelVersion = entity.embeddingModelVersion
-            )
-        }
-        val rankedPairs = FaceClusteringEngine.rankReassignTargetsForFaces(
-            faceEmbeddings = embeddings,
-            targetEntityKind = current.entityKind,
-            otherClusters = clusterCandidates,
-            alreadyInPhotoIds = alreadyInPhotoIds
-        )
-        val likelyThreshold = if (current.isPet) 0.50f else 0.36f
-        val rankedIds = HashSet<String>(rankedPairs.size * 2)
-        val out = ArrayList<ReassignCandidateUi>(sameKindOthers.size)
-        for ((pid, sim) in rankedPairs) {
-            val summary = otherById[pid] ?: continue
-            rankedIds.add(pid)
-            val pct = (sim * 100f).toInt().coerceIn(0, 99)
-            val inPhoto = pid in alreadyInPhotoIds
-            out.add(
-                ReassignCandidateUi(
-                    person = summary,
-                    similarity = sim,
-                    similarityPercent = pct,
-                    isLikelyMatch = !inPhoto && sim >= likelyThreshold,
-                    alreadyInPhoto = inPhoto
-                )
-            )
-        }
-        for (extra in sameKindOthers) {
-            if (extra.personId in rankedIds) continue
-            out.add(
-                ReassignCandidateUi(
-                    person = extra,
-                    similarity = 0f,
-                    similarityPercent = 0,
-                    isLikelyMatch = false,
-                    alreadyInPhoto = extra.personId in alreadyInPhotoIds
-                )
-            )
-        }
-        return out
-    }
+    ): List<ReassignCandidateUi> = rankReassignCandidatesShared(
+        current = current,
+        otherPersons = uiState.value.otherPersons,
+        allEntities = smartRecognitionManager.allPersonsFlow.value,
+        embeddings = embeddings,
+        alreadyInPhotoIds = alreadyInPhotoIds
+    )
 
     fun dismissUncertainFacesBanner() {
         uncertainFacesDismissedFlow.value = true

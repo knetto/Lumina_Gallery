@@ -14658,16 +14658,7 @@ object FaceClusteringEngine {
                 if (a.excludedPhotoIds.isNotEmpty() && b.photoIds.any { it in a.excludedPhotoIds }) continue
                 if (b.excludedPhotoIds.isNotEmpty() && a.photoIds.any { it in b.excludedPhotoIds }) continue
                 if (a.centroid.size != b.centroid.size && !crossDimMammal) continue
-                if (a.photoIds.isNotEmpty() && b.photoIds.isNotEmpty()) {
-                    val ignoreA = a.multiFrameVideoItemIds
-                    val ignoreB = b.multiFrameVideoItemIds
-                    val sharesPhoto = if (a.photoIds.size <= b.photoIds.size) {
-                        a.photoIds.any { it !in ignoreA && it !in ignoreB && it in b.photoIds }
-                    } else {
-                        b.photoIds.any { it !in ignoreA && it !in ignoreB && it in a.photoIds }
-                    }
-                    if (sharesPhoto) continue
-                }
+                if (sharesNonVideoPhoto(a, b)) continue
 
                 val isHuman = a.entityKind == PersonClusterEntity.KIND_HUMAN
                 val arcFace = isHuman && isArcFace512(a.centroid.size)
@@ -14770,6 +14761,26 @@ object FaceClusteringEngine {
                     )).coerceIn(-1f, 1f)
                     val isV2HeadSuggest = (effA.petHeadCentroid?.size == PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS) ||
                         (effA.petHeadPrototypes.firstOrNull()?.size == PetRecognitionEngine.PET_OPEN_NOODLE_VISUAL_SLOTS)
+                    // Visible-head identity veto for cats: when BOTH clusters show RTMPose-localized
+                    // faces and head embeddings clearly disagree, do NOT prompt "Same pet?" just
+                    // because their fur coats look similar (e.g. two different tabbies or tuxedos).
+                    if (dominantSpecies == PetRecognitionEngine.PetSpecies.CAT &&
+                        headPairSimSuggest > PetRecognitionEngine.HEAD_SIM_UNAVAILABLE_GUARD
+                    ) {
+                        val catHeadVetoFloor = if (isV2HeadSuggest) 0.34f else 0.58f
+                        val catBodyOverride = if (isV2HeadSuggest) 0.56f else 0.78f
+                        if (headPairSimSuggest < catHeadVetoFloor && sim < catBodyOverride) {
+                            continue
+                        }
+                    }
+                    // Dual-backbone individual-marking veto for PetV2 Hybrid cats: prevent breed-only
+                    // OpenNoodle similarity from suggesting merging two different cats when MegaDescriptor-B disagrees.
+                    if (isPetV2Suggest && dominantSpecies == PetRecognitionEngine.PetSpecies.CAT &&
+                        comp?.megaBSim != null && comp.megaBSim < 0.22f && sim < 0.48f &&
+                        headPairSimSuggest < 0.46f
+                    ) {
+                        continue
+                    }
                     val strongDualHeadSuggest = coatOk && comp != null && PetRecognitionEngine.isDualHeadScoreStrong(
                         headPairSimSuggest, comp, dominantSpecies, sim, isV2Head = isV2HeadSuggest
                     )
@@ -14916,6 +14927,68 @@ object FaceClusteringEngine {
                         rawPairs.add(MergeSuggestion(a.personId, b.personId, effectiveBridgeSim, reason))
                     }
                 }
+            }
+        }
+        if (rawPairs.isNotEmpty() && sorted.size >= 3) {
+            val candByIdForRivals = sorted.associateBy { it.personId }
+            rawPairs.removeAll { pair ->
+                val ca = candByIdForRivals[pair.targetPersonId] ?: return@removeAll true
+                val cb = candByIdForRivals[pair.sourcePersonId] ?: return@removeAll true
+                if (ca.entityKind != cb.entityKind || ca.centroid.size != cb.centroid.size) return@removeAll false
+                val isHumanPair = ca.entityKind == PersonClusterEntity.KIND_HUMAN
+                if (pair.similarity >= (if (isHumanPair) 0.58f else 0.62f)) return@removeAll false
+                val (larger, smaller) = when {
+                    ca.isNamed != cb.isNamed -> if (ca.isNamed) ca to cb else cb to ca
+                    ca.sampleCount >= cb.sampleCount -> ca to cb
+                    else -> cb to ca
+                }
+                var eclipsedByRival = false
+                for (rival in sorted) {
+                    if (rival.personId == ca.personId || rival.personId == cb.personId) continue
+                    if (rival.entityKind != smaller.entityKind || rival.centroid.size != smaller.centroid.size) continue
+                    if (!rival.isNamed && rival.sampleCount < 2) continue
+                    if (areProvenDistinctClusters(smaller, rival, rejectedPairs)) continue
+                    if (rival.excludedPhotoIds.isNotEmpty() && smaller.photoIds.any { it in rival.excludedPhotoIds }) continue
+                    if (smaller.excludedPhotoIds.isNotEmpty() && rival.photoIds.any { it in smaller.excludedPhotoIds }) continue
+                    val rivalCentSim = if (rival.centroid.isNotEmpty()) {
+                        fastCosineSimilarity(smaller.centroid, smaller.centroidInvNorm, rival.centroid, rival.centroidInvNorm)
+                    } else -1f
+                    val rivalSim = max(
+                        rivalCentSim,
+                        bestPrototypePairSimilarity(
+                            smaller,
+                            rival,
+                            minThreshold = max(0.29f, rivalCentSim),
+                            precomputedCentroidSim = rivalCentSim
+                        )
+                    )
+                    if (rivalSim < 0.29f) continue
+                    if (evaluateNegativeRepulsionFast(smaller.centroid, smaller.centroidInvNorm, rivalSim, rival.negativePrototypes, rival.negativeInvNorms, isPet = !isHumanPair).isHardVeto ||
+                        evaluateNegativeRepulsionFast(rival.centroid, rival.centroidInvNorm, rivalSim, smaller.negativePrototypes, smaller.negativeInvNorms, isPet = !isHumanPair).isHardVeto
+                    ) {
+                        continue
+                    }
+                    if (!isHumanPair && !isPetClusterCoatCompatible(smaller, rival, rivalSim, rival.entityKind)) {
+                        continue
+                    }
+                    val strongerMargin = if (isHumanPair) 0.045f else 0.040f
+                    if (rivalSim > pair.similarity + strongerMargin) {
+                        eclipsedByRival = true
+                        break
+                    }
+                    if (areProvenDistinctClusters(larger, rival, rejectedPairs)) {
+                        val provenMargin = if (isHumanPair) {
+                            if (pair.reason == MergeSuggestionReason.COMPANION_CONTEXT) 0.060f else 0.035f
+                        } else {
+                            0.030f
+                        }
+                        if (rivalSim >= pair.similarity - provenMargin) {
+                            eclipsedByRival = true
+                            break
+                        }
+                    }
+                }
+                eclipsedByRival
             }
         }
         if (pairFilter != null && rawPairs.isNotEmpty()) {
@@ -15566,6 +15639,29 @@ object FaceClusteringEngine {
         }
     }
 
+    private fun sharesNonVideoPhoto(a: ClusterCandidate, b: ClusterCandidate): Boolean {
+        if (a.photoIds.isEmpty() || b.photoIds.isEmpty()) return false
+        val ignoreA = a.multiFrameVideoItemIds
+        val ignoreB = b.multiFrameVideoItemIds
+        return if (a.photoIds.size <= b.photoIds.size) {
+            a.photoIds.any { it !in ignoreA && it !in ignoreB && it in b.photoIds }
+        } else {
+            b.photoIds.any { it !in ignoreA && it !in ignoreB && it in a.photoIds }
+        }
+    }
+
+    private fun areProvenDistinctClusters(
+        a: ClusterCandidate,
+        b: ClusterCandidate,
+        rejectedPairs: Set<String>
+    ): Boolean =
+        a.personId != b.personId && (
+            isRejectedPair(a, b, rejectedPairs) ||
+                b.personId in a.cannotLinkPersonIds ||
+                a.personId in b.cannotLinkPersonIds ||
+                sharesNonVideoPhoto(a, b)
+            )
+
     /**
      * Surfaces borderline faces/pets in the active-learning gray zone for the "Review possible
      * matches" banner inside `PersonDetailScreen`. One tap confirms (adding a real prototype &
@@ -15834,30 +15930,74 @@ object FaceClusteringEngine {
                     PetRecognitionEngine.isPetV2Embedding(face.embedding.size)
                 val isV1HybridCatFace = petSpecies == PetRecognitionEngine.PetSpecies.CAT &&
                     PetRecognitionEngine.isHybridPetEmbedding(face.embedding.size)
-                if ((isV1HybridCatFace && comp.coatSim != null && comp.coatSim <= 0.77f && effectiveRaw < 0.80f) ||
-                    (isV2CatFace && comp.coatSim != null && comp.coatSim <= 0.52f && effectiveRaw < 0.52f)
-                ) {
-                    val headSim = if (face.petHeadEmbedding != null &&
-                        PetRecognitionEngine.isValidPetHeadDim(face.petHeadEmbedding.size)
-                    ) {
+                if (petSpecies == PetRecognitionEngine.PetSpecies.CAT) {
+                    val faceHead = face.petHeadEmbedding
+                    val hasMatchingHead = faceHead != null &&
+                        PetRecognitionEngine.isValidPetHeadDim(faceHead.size) &&
+                        ((target.petHeadCentroid?.size == faceHead.size) ||
+                            target.petHeadPrototypes.any { it.size == faceHead.size })
+                    val headSim = if (hasMatchingHead && faceHead != null) {
                         var bestH = target.petHeadCentroid
-                            ?.takeIf { it.size == face.petHeadEmbedding.size }
-                            ?.let { cosineSimilarity(face.petHeadEmbedding, it) } ?: -1f
+                            ?.takeIf { it.size == faceHead.size }
+                            ?.let { cosineSimilarity(faceHead, it) } ?: PetRecognitionEngine.HEAD_SIM_UNAVAILABLE
                         for (hp in target.petHeadPrototypes) {
-                            if (hp.size == face.petHeadEmbedding.size) {
-                                bestH = maxOf(bestH, cosineSimilarity(face.petHeadEmbedding, hp))
+                            if (hp.size == faceHead.size) {
+                                bestH = maxOf(bestH, cosineSimilarity(faceHead, hp))
                             }
                         }
                         bestH
-                    } else -1f
-                    val minHeadForMismatchCoat = if (isV2CatFace) 0.48f else 0.76f
-                    if (headSim < minHeadForMismatchCoat) continue
+                    } else PetRecognitionEngine.HEAD_SIM_UNAVAILABLE
+                    if ((isV1HybridCatFace && comp.coatSim != null && comp.coatSim <= 0.77f && effectiveRaw < 0.80f) ||
+                        (isV2CatFace && comp.coatSim != null && comp.coatSim <= 0.52f && effectiveRaw < 0.52f)
+                    ) {
+                        val minHeadForMismatchCoat = if (isV2CatFace) 0.48f else 0.76f
+                        if (headSim < minHeadForMismatchCoat) continue
+                    }
+                    // Unconditional visible-head facial veto for cats: even when two different cats
+                    // share a similar fur coat (e.g. two tabbies or two tuxedos), disagreeing localized
+                    // faces must never trigger an "Is this <Cat>?" prompt!
+                    if (hasMatchingHead && headSim > PetRecognitionEngine.HEAD_SIM_UNAVAILABLE_GUARD) {
+                        val catHeadVetoFloor = if (isV2CatFace) 0.36f else 0.60f
+                        val catBodyOverride = if (isV2CatFace) 0.56f else 0.78f
+                        if (headSim < catHeadVetoFloor && effectiveRaw < catBodyOverride) continue
+                    }
+                    // PetV2 Hybrid MegaDescriptor-B individual-marking disagreement guard
+                    if (isV2CatFace && comp.megaBSim != null && comp.megaBSim < 0.22f &&
+                        effectiveRaw < 0.48f && headSim < 0.46f
+                    ) {
+                        continue
+                    }
                 }
             }
             if (effectiveRaw < minRawSim || effectiveSim < minEffSim) continue
 
-            // Skip if another distinct named or established cluster is clearly a MUCH better match!
+            // Established unnamed source guard: when a face already fits comfortably inside the
+            // core of its own 4+ photo unnamed cluster (e.g. an unnamed brother or household cat
+            // album) far better than it matches `target`, do NOT pluck it out as a single-face
+            // "Is this <target>?" prompt (true cluster duplicates are handled by merge suggestions).
+            if (source != null && source.sampleCount >= 4 && source.centroid.size == dim) {
+                val sourceCentroidSim = if (isHuman) {
+                    cosineSimilarity(face.embedding, source.centroid)
+                } else {
+                    PetRecognitionEngine.petAwareCosineSimilarity(face.embedding, source.centroid)
+                }
+                val establishedCoreFloor = if (isHuman) 0.55f else (petSuggestMin + 0.10f)
+                if (sourceCentroidSim >= establishedCoreFloor && sourceCentroidSim >= effectiveRaw + 0.12f) {
+                    continue
+                }
+            }
+
+            // Rival-eclipse & sibling/household-cat guard:
+            //  1) If another named/established cluster already matches better than `target`, skip!
+            //  2) If a PROVEN DISTINCT rival (co-occurs in a photo with `target`, cannotLink, or
+            //     rejected merge — e.g. two brothers or two household cats!) scores close to
+            //     `target`, skip so look-alike brothers & cats never cross-prompt!
+            //  3) Never let shared-family `reviewCompanionBonus` lift a borderline brother match
+            //     past the floor when a proven distinct rival is close visually!
             var eclipsedByRival = false
+            val visualEffWithoutBonus = max(targetEval.effectiveSim, effectiveRaw)
+            val rivalRelevantFloor = if (isHuman) 0.28f else (petSuggestMin - 0.06f).coerceAtLeast(0.24f)
+            val provenRivalMargin = if (isHuman) 0.050f else 0.045f
             for (other in sameKindClusters) {
                 if (other.personId == target.personId ||
                     (face.sourcePersonId.isNotBlank() && other.personId == face.sourcePersonId)
@@ -15880,15 +16020,35 @@ object FaceClusteringEngine {
                         calibrations = calibrations
                     )
                 }
-                val otherEffectiveSim = if (isHuman) {
+                if (otherEval.wasNegativeVeto) continue
+                val otherVisualSim = if (isHuman) {
                     val (otherMemberRaw, _, _) = computeMemberMatchRaw(face.embedding, other, otherEval.rawSim)
-                    max(otherEval.effectiveSim, otherMemberRaw)
+                    otherMemberRaw
                 } else {
-                    otherEval.effectiveSim
+                    otherEval.rawSim
                 }
-                if (!otherEval.wasNegativeVeto && otherEffectiveSim > effectiveSim + 0.055f) {
+                val otherEffectiveSim = max(otherEval.effectiveSim, otherVisualSim)
+                if (otherEffectiveSim > effectiveSim + 0.015f || otherVisualSim > effectiveRaw + 0.020f) {
                     eclipsedByRival = true
                     break
+                }
+                if (areProvenDistinctClusters(target, other, rejectedPairs)) {
+                    if (max(otherEffectiveSim, otherVisualSim) >= rivalRelevantFloor &&
+                        (otherEffectiveSim >= effectiveSim - provenRivalMargin ||
+                            otherVisualSim >= effectiveRaw - provenRivalMargin)
+                    ) {
+                        eclipsedByRival = true
+                        break
+                    }
+                    // Strip shared-family companion bonus if a proven rival (e.g. brother) is close visually
+                    if (reviewCompanionBonus > 0f && isHuman &&
+                        otherVisualSim >= rivalRelevantFloor &&
+                        otherVisualSim >= effectiveRaw - 0.065f &&
+                        visualEffWithoutBonus < minEffSim
+                    ) {
+                        eclipsedByRival = true
+                        break
+                    }
                 }
             }
             if (eclipsedByRival) continue
