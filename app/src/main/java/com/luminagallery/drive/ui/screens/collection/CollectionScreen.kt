@@ -114,9 +114,8 @@ fun CollectionScreen(
             emptySet()
         }
     }
-    val usePerTileCollageOpen = remember(openOrigin, collageHeroIds) {
-        collageHeroIds.isNotEmpty() &&
-            CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
+    val usePerTileCollageOpen = remember(collageHeroIds) {
+        collageHeroIds.isNotEmpty()
     }
     val expandingHeroIds = remember(usePerTileCollageOpen, collageHeroIds) {
         if (usePerTileCollageOpen) collageHeroIds else emptySet()

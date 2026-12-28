@@ -469,10 +469,10 @@ internal object CollageMorphMath {
 
     /**
      * Returns true when a tapped folder card's normalized screen center `(originX, originY)` is
-     * close enough to the top-left 2x2 child grid anchor `(0.36, 0.30)` that 1:1 per-tile collage
-     * flight looks crisp and natural. Bottom-row / bottom-corner cards (`originY > 0.60` or weighted
-     * travel distance `> 0.34`) use the cohesive decoupled container morph instead so tiles never
-     * streak diagonally across the whole screen on open or close.
+     * close to the top-left 2x2 child grid anchor `(0.36, 0.30)`. Folders further away (bottom row
+     * or bottom corners where `originY > 0.60` or weighted travel `> 0.34`) still use true 1:1
+     * per-tile collage flight via [interpolateTileRect] with a cohesive long-travel arc & early
+     * size bloom so the preview covers grow smoothly into their opened slots from anywhere on screen.
      */
     fun isPerTileCollageWithinReach(originX: Float, originY: Float): Boolean {
         val ox = originX.coerceIn(0f, 1f)
@@ -482,6 +482,36 @@ internal object CollageMorphMath {
         val dy = oy - 0.30f
         val travel = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
         return travel <= 0.34f
+    }
+
+    /**
+     * Interpolates a flying collage tile between its settled [openRect] (`flight = 0f`) and its
+     * collapsed slot inside the folder cover [collapsedRect] (`flight = 1f`).
+     *
+     * Near/top-half origins (`isLongTravel = false`) use direct linear interpolation.
+     * Bottom-of-screen long-travel origins (`isLongTravel = true`) apply a gentle inward arc and
+     * slightly earlier size bloom on open (mirrored cleanly on close) so all 2..4 preview tiles
+     * stay locked in one bold, cohesive formation with zero streaking or scatter.
+     */
+    fun interpolateTileRect(
+        openRect: Rect,
+        collapsedRect: Rect,
+        flight: Float,
+        isLongTravel: Boolean,
+        closing: Boolean
+    ): Rect {
+        val f = flight.coerceIn(0f, 1f)
+        if (!isLongTravel || f <= 0.0005f || f >= 0.9995f) {
+            return lerp(openRect, collapsedRect, f)
+        }
+        val xFlight = if (!closing) f.pow(1.12f) else 1f - (1f - f).pow(1.10f)
+        val yFlight = f
+        val sizeFlight = if (!closing) f.pow(1.18f) else f
+        val cx = openRect.center.x + (collapsedRect.center.x - openRect.center.x) * xFlight
+        val cy = openRect.center.y + (collapsedRect.center.y - openRect.center.y) * yFlight
+        val w = (openRect.width + (collapsedRect.width - openRect.width) * sizeFlight).coerceAtLeast(1f)
+        val h = (openRect.height + (collapsedRect.height - openRect.height) * sizeFlight).coerceAtLeast(1f)
+        return Rect(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f)
     }
 }
 
@@ -1571,10 +1601,10 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         originY = targetOrigin.pivotFractionY
     )
     val canAttemptPerTileCollage = collageCover != null &&
-        collageWithinReach &&
         collageCover.previews.size in 2..4 &&
         collageChildIds.size == collageCover.previews.size &&
         collageChildIdSet.size == collageChildIds.size
+    val isLongTravelCollage = canAttemptPerTileCollage && !collageWithinReach
     val isDecoupledAlbumCardMorph = useAlbumCoverCrossfade &&
         !canAttemptPerTileCollage &&
         !circularTarget &&
@@ -1660,10 +1690,11 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 }
             }
         }
+        val openDurationMs = if (isLongTravelCollage) 350 else OneUiMotion.MORPH_OPEN_MS
         openAnim.animateTo(
             targetValue = 0f,
             animationSpec = tween(
-                durationMillis = OneUiMotion.MORPH_OPEN_MS,
+                durationMillis = openDurationMs,
                 easing = OneUiMotion.MorphOpenEasing
             )
         )
@@ -1692,9 +1723,10 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
         closeAnim.snapTo(startFlight)
         // Wait one rendered frame so CollagePerTileMorphOverlay is composed & HomeScreen is ready before t=0.
         withFrameNanos { }
-        val dur = (OneUiMotion.MORPH_CLOSE_MS * (1f - startFlight))
+        val baseCloseMs = if (isLongTravelCollage) 360 else OneUiMotion.MORPH_CLOSE_MS
+        val dur = (baseCloseMs * (1f - startFlight))
             .toInt()
-            .coerceIn(140, OneUiMotion.MORPH_CLOSE_MS)
+            .coerceIn(140, baseCloseMs)
         closeAnim.animateTo(
             targetValue = 1f,
             animationSpec = tween(
@@ -2344,6 +2376,7 @@ fun AnimatedVisibilityScope.HyperOsRectMorphFrame(
                 coverInfo = collageCover,
                 originTracker = originTracker,
                 geometry = overlayGeometry,
+                isClosingProvider = { animTransition.targetState == EnterExitState.PostExit },
                 areChildRectsValid = { w, h -> areAllChildRectsValid(w, h) },
                 resolveChildRect = { idx, w, h -> resolveChildRect(idx, w, h) },
                 frameSizeRef = frameSizeRef,
@@ -2365,6 +2398,7 @@ private fun CollagePerTileMorphOverlay(
     coverInfo: AlbumCoverMorphInfo.Collage,
     originTracker: AlbumTransitionOriginTracker,
     geometry: () -> MorphGeometry?,
+    isClosingProvider: () -> Boolean,
     areChildRectsValid: (Float, Float) -> Boolean,
     resolveChildRect: (Int, Float, Float) -> Rect?,
     frameSizeRef: FrameSizeHolder,
@@ -2459,7 +2493,17 @@ private fun CollagePerTileMorphOverlay(
                                 count = count,
                                 gapPx = gapPx
                             )
-                            val cur = lerp(openRect, collapsedRect, g.flight)
+                            val isLongTravel = !CollageMorphMath.isPerTileCollageWithinReach(
+                                originX = (g.dstRect.center.x / sw).coerceIn(0f, 1f),
+                                originY = (g.dstRect.center.y / sh).coerceIn(0f, 1f)
+                            )
+                            val cur = CollageMorphMath.interpolateTileRect(
+                                openRect = openRect,
+                                collapsedRect = collapsedRect,
+                                flight = g.flight,
+                                isLongTravel = isLongTravel,
+                                closing = isClosingProvider()
+                            )
                             val uScale = morphScale(baseFrame, cur)
                             val localClip = morphClipRect(baseFrame, cur, uScale, cropBias = 0.5f)
 

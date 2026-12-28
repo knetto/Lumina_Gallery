@@ -760,4 +760,37 @@ class FolderExpandMorphTest {
         assertEquals(0f, com.luminagallery.drive.ui.components.LuminaStaggerMath.computeRevealAlpha(0f, 1f, 0f), 0.0001f)
         assertEquals(1f, com.luminagallery.drive.ui.components.LuminaStaggerMath.computeRevealAlpha(1f, 1f, 0f), 0.0001f)
     }
+
+    @Test
+    fun collageMorphMath_interpolateTileRect_handlesBottomLongTravelEndpointsAndEarlyBloom() {
+        val openRect = Rect(40f, 240f, 340f, 540f) // 300x300 settled top-left album slot
+        val collapsedRect = Rect(780f, 1860f, 920f, 2000f) // 140x140 bottom-right sub-tile
+
+        // Exact endpoints on both open and close (pixel-for-pixel start & landing!)
+        for (closing in listOf(false, true)) {
+            val atOpen = CollageMorphMath.interpolateTileRect(openRect, collapsedRect, flight = 0f, isLongTravel = true, closing = closing)
+            val atClosed = CollageMorphMath.interpolateTileRect(openRect, collapsedRect, flight = 1f, isLongTravel = true, closing = closing)
+            assertEquals(openRect.left, atOpen.left, 0.01f)
+            assertEquals(openRect.top, atOpen.top, 0.01f)
+            assertEquals(openRect.right, atOpen.right, 0.01f)
+            assertEquals(openRect.bottom, atOpen.bottom, 0.01f)
+            assertEquals(collapsedRect.left, atClosed.left, 0.01f)
+            assertEquals(collapsedRect.top, atClosed.top, 0.01f)
+            assertEquals(collapsedRect.right, atClosed.right, 0.01f)
+            assertEquals(collapsedRect.bottom, atClosed.bottom, 0.01f)
+        }
+
+        // Mid-flight on long-travel open: blooms slightly larger than linear & curves gently inward
+        val midLinear = CollageMorphMath.interpolateTileRect(openRect, collapsedRect, flight = 0.5f, isLongTravel = false, closing = false)
+        val midLongOpen = CollageMorphMath.interpolateTileRect(openRect, collapsedRect, flight = 0.5f, isLongTravel = true, closing = false)
+        assertTrue(
+            "Long-travel open tile must bloom larger than linear mid-flight (${midLongOpen.width} > ${midLinear.width})",
+            midLongOpen.width > midLinear.width + 4f
+        )
+        assertTrue(
+            "Long-travel open tile from bottom-right must arc gently inward toward destination X",
+            midLongOpen.center.x < midLinear.center.x
+        )
+        assertEquals(midLinear.center.y, midLongOpen.center.y, 0.01f)
+    }
 }

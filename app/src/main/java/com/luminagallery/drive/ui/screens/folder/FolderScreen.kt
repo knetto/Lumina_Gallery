@@ -241,9 +241,8 @@ fun FolderScreen(
             emptySet()
         }
     }
-    val usePerTileCollageOpen = remember(openOrigin, collageHeroSubfolderIds) {
-        collageHeroSubfolderIds.isNotEmpty() &&
-            CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
+    val usePerTileCollageOpen = remember(collageHeroSubfolderIds) {
+        collageHeroSubfolderIds.isNotEmpty()
     }
     val expandingHeroSubfolderIds = remember(usePerTileCollageOpen, collageHeroSubfolderIds) {
         if (usePerTileCollageOpen) collageHeroSubfolderIds else emptySet()
