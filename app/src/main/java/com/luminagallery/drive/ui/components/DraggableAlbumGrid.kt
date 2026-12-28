@@ -406,12 +406,9 @@ fun DraggableAlbumGrid(
                     originY = staggerOrigin.pivotFractionY
                 )
             } else {
-                com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareLeftoverWaves(
+                com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverBloomWaves(
                     leftoverGridIndices = leftoverIndices,
-                    columns = safeColumns,
-                    totalItems = workingItems.size,
-                    originX = staggerOrigin.pivotFractionX,
-                    originY = staggerOrigin.pivotFractionY
+                    columns = safeColumns
                 )
             }
             buildMap(leftoverIndices.size) {
@@ -426,12 +423,9 @@ fun DraggableAlbumGrid(
                             maxSlideDp = staggerMaxSlideDp
                         )
                     } else {
-                        com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareSlideDp(
+                        com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverBloomSlideDp(
                             gridIndex = gridIdx,
                             columns = safeColumns,
-                            totalItems = workingItems.size,
-                            originX = staggerOrigin.pivotFractionX,
-                            originY = staggerOrigin.pivotFractionY,
                             maxSlideDp = staggerMaxSlideDp
                         )
                     }

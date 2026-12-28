@@ -117,6 +117,9 @@ fun CollectionScreen(
     val usePerTileCollageOpen = remember(collageHeroIds) {
         collageHeroIds.isNotEmpty()
     }
+    val isLongTravelOpen = remember(openOrigin) {
+        !CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
+    }
     val expandingHeroIds = remember(usePerTileCollageOpen, collageHeroIds) {
         if (usePerTileCollageOpen) collageHeroIds else emptySet()
     }
@@ -368,15 +371,15 @@ fun CollectionScreen(
                         showCloudBadges = uiState.showCloudBadges,
                         staggerState = leftoverStaggerState,
                         staggerSkipIds = expandingHeroIds,
-                        staggerInitialDelayMs = if (usePerTileCollageOpen) 45L else 0L,
-                        staggerStepMs = if (usePerTileCollageOpen) 20L else 18L,
-                        staggerMaxSteps = if (usePerTileCollageOpen) 6 else 5,
-                        staggerMaxSlideDp = if (usePerTileCollageOpen) 6f else 11f,
-                        staggerStartScale = if (usePerTileCollageOpen) 0.96f else 0.96f,
-                        staggerDurationMs = if (usePerTileCollageOpen) 240 else 300,
-                        staggerFadeFraction = 1f,
+                        staggerInitialDelayMs = if (usePerTileCollageOpen) (if (isLongTravelOpen) 90L else 70L) else 0L,
+                        staggerStepMs = if (usePerTileCollageOpen) 34L else 18L,
+                        staggerMaxSteps = if (usePerTileCollageOpen) 7 else 5,
+                        staggerMaxSlideDp = if (usePerTileCollageOpen) 18f else 11f,
+                        staggerStartScale = if (usePerTileCollageOpen) 0.92f else 0.96f,
+                        staggerDurationMs = if (usePerTileCollageOpen) 280 else 300,
+                        staggerFadeFraction = if (usePerTileCollageOpen) 0.78f else 1f,
                         staggerStartAlpha = if (usePerTileCollageOpen) 0f else 1f,
-                        staggerEasing = OneUiMotion.MorphOpenEasing,
+                        staggerEasing = if (usePerTileCollageOpen) OneUiMotion.WaterfallEasing else OneUiMotion.MorphOpenEasing,
                         useContainerOpenStagger = !usePerTileCollageOpen,
                         staggerOrigin = openOrigin,
                         gridState = gridState,

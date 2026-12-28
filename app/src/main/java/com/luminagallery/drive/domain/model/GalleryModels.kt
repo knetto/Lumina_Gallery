@@ -645,6 +645,50 @@ internal object AlbumCoverGridMath {
         }
         return OriginSlideDp(xDp = xDp, yDp = yDp)
     }
+
+    /**
+     * Computes compressed diagonal wave indices (`0, 1, 2, ...`) radiating outward from the
+     * top-left 2x2 flying collage hero block so leftover albums ripple cleanly around the
+     * arriving hero covers regardless of whether the folder was tapped at top, middle, or bottom.
+     */
+    fun computeLeftoverBloomWaves(
+        leftoverGridIndices: List<Int>,
+        columns: Int
+    ): Map<Int, Int> {
+        if (leftoverGridIndices.isEmpty()) return emptyMap()
+        val cols = columns.coerceIn(2, 5)
+        val rawWaves = leftoverGridIndices.map { gridIdx ->
+            val row = (gridIdx / cols).coerceAtLeast(0)
+            val col = (gridIdx % cols).coerceAtLeast(0)
+            gridIdx to (row + col - 2).coerceAtLeast(0)
+        }
+        val distinctSorted = rawWaves.map { it.second }.distinct().sorted()
+        val rankByRaw = HashMap<Int, Int>(distinctSorted.size * 2)
+        distinctSorted.forEachIndexed { rank, raw -> rankByRaw[raw] = rank }
+        val out = LinkedHashMap<Int, Int>(rawWaves.size)
+        for ((gridIdx, raw) in rawWaves) {
+            out[gridIdx] = rankByRaw[raw] ?: 0
+        }
+        return out
+    }
+
+    /**
+     * Full-amplitude upward glide + gentle outward fan from the top-left 2x2 hero block for
+     * leftover albums on per-tile collage opens (eliminating near-zero `1dp` dead rows on bottom
+     * opens so every remaining album clearly and smoothly blooms into place).
+     */
+    fun computeLeftoverBloomSlideDp(
+        gridIndex: Int,
+        columns: Int,
+        maxSlideDp: Float = 18f
+    ): OriginSlideDp {
+        val cols = columns.coerceIn(2, 5)
+        val row = (gridIndex / cols).coerceAtLeast(0)
+        val col = (gridIndex % cols).coerceAtLeast(0)
+        val safeMax = maxSlideDp.coerceAtLeast(0f)
+        val xDp = if (row < 2 && col >= 2) -safeMax * 0.28f else 0f
+        return OriginSlideDp(xDp = xDp, yDp = safeMax)
+    }
 }
 
 @Immutable

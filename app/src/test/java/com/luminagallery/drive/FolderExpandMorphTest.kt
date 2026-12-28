@@ -793,4 +793,32 @@ class FolderExpandMorphTest {
         )
         assertEquals(midLinear.center.y, midLongOpen.center.y, 0.01f)
     }
+
+    @Test
+    fun albumCoverGridMath_leftoverBloomWavesAndSlidesRadiateCrisplyFromHeroBlock() {
+        val cols = 3
+        val leftovers = listOf(2, 5, 6, 7, 8, 9, 10, 11)
+        val waves = AlbumCoverGridMath.computeLeftoverBloomWaves(leftovers, cols)
+        // Row 0 Col 2 (idx 2) and Row 2 Col 0 (idx 6) immediately frame the 2x2 hero block -> wave 0
+        assertEquals(0, waves.getValue(2))
+        assertEquals(0, waves.getValue(6))
+        // Row 1 Col 2 (idx 5), Row 2 Col 1 (idx 7), and Row 3 Col 0 (idx 9) -> wave 1
+        assertEquals(1, waves.getValue(5))
+        assertEquals(1, waves.getValue(7))
+        assertEquals(1, waves.getValue(9))
+        // Row 2 Col 2 (idx 8) and Row 3 Col 1 (idx 10) -> wave 2
+        assertEquals(2, waves.getValue(8))
+        assertEquals(2, waves.getValue(10))
+        // Row 3 Col 2 (idx 11) -> wave 3
+        assertEquals(3, waves.getValue(11))
+
+        // Every leftover card receives full upward glide (no near-zero 1dp bottom-row dead spots!)
+        for (idx in leftovers) {
+            val s = AlbumCoverGridMath.computeLeftoverBloomSlideDp(idx, cols, maxSlideDp = 18f)
+            assertEquals(18f, s.yDp, 0.01f)
+        }
+        // Cards beside the 2x2 hero block fan gently outward from the left
+        assertTrue(AlbumCoverGridMath.computeLeftoverBloomSlideDp(2, cols, 18f).xDp < 0f)
+        assertEquals(0f, AlbumCoverGridMath.computeLeftoverBloomSlideDp(7, cols, 18f).xDp, 0.01f)
+    }
 }

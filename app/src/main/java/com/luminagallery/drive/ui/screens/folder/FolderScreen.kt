@@ -244,6 +244,9 @@ fun FolderScreen(
     val usePerTileCollageOpen = remember(collageHeroSubfolderIds) {
         collageHeroSubfolderIds.isNotEmpty()
     }
+    val isLongTravelOpen = remember(openOrigin) {
+        !CollageMorphMath.isPerTileCollageWithinReach(openOrigin.pivotFractionX, openOrigin.pivotFractionY)
+    }
     val expandingHeroSubfolderIds = remember(usePerTileCollageOpen, collageHeroSubfolderIds) {
         if (usePerTileCollageOpen) collageHeroSubfolderIds else emptySet()
     }
@@ -285,23 +288,17 @@ fun FolderScreen(
         } else {
             val cols = uiState.albumGridColumns.coerceIn(2, 5)
             val leftoverIndices = uiState.subfolders.indices.filter { uiState.subfolders[it].id !in expandingHeroSubfolderIds }
-            val wavesByIdx = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareLeftoverWaves(
+            val wavesByIdx = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverBloomWaves(
                 leftoverGridIndices = leftoverIndices,
-                columns = cols,
-                totalItems = uiState.subfolders.size,
-                originX = openOrigin.pivotFractionX,
-                originY = openOrigin.pivotFractionY
+                columns = cols
             )
             buildMap(leftoverIndices.size) {
                 for (gridIdx in leftoverIndices) {
                     val sub = uiState.subfolders[gridIdx]
-                    val slide = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeOriginAwareSlideDp(
+                    val slide = com.luminagallery.drive.domain.model.AlbumCoverGridMath.computeLeftoverBloomSlideDp(
                         gridIndex = gridIdx,
                         columns = cols,
-                        totalItems = uiState.subfolders.size,
-                        originX = openOrigin.pivotFractionX,
-                        originY = openOrigin.pivotFractionY,
-                        maxSlideDp = 6f
+                        maxSlideDp = 18f
                     )
                     put(sub.id, (wavesByIdx[gridIdx] ?: 0) to slide)
                 }
@@ -1441,16 +1438,16 @@ fun FolderScreen(
                                                                             key = "sub_leftover_${folder.id}",
                                                                             index = leftoverWave,
                                                                             state = subfolderStaggerState,
-                                                                            initialDelayMs = if (useContainerOpenSubfolderStagger) 0L else 45L,
-                                                                            stepMs = if (useContainerOpenSubfolderStagger) 18L else 20L,
-                                                                            maxSteps = if (useContainerOpenSubfolderStagger) 5 else 6,
+                                                                            initialDelayMs = if (useContainerOpenSubfolderStagger) 0L else (if (isLongTravelOpen) 90L else 70L),
+                                                                            stepMs = if (useContainerOpenSubfolderStagger) 18L else 34L,
+                                                                            maxSteps = if (useContainerOpenSubfolderStagger) 5 else 7,
                                                                             maxAnimatedIndex = 13,
                                                                             slideX = slide.xDp.dp,
                                                                             slideY = slide.yDp.dp,
-                                                                            startScale = 0.96f,
-                                                                            durationMs = if (useContainerOpenSubfolderStagger) 300 else 240,
-                                                                            easing = OneUiMotion.MorphOpenEasing,
-                                                                            fadeFraction = 1f,
+                                                                            startScale = if (useContainerOpenSubfolderStagger) 0.96f else 0.92f,
+                                                                            durationMs = if (useContainerOpenSubfolderStagger) 300 else 280,
+                                                                            easing = if (useContainerOpenSubfolderStagger) OneUiMotion.MorphOpenEasing else OneUiMotion.WaterfallEasing,
+                                                                            fadeFraction = if (useContainerOpenSubfolderStagger) 1f else 0.78f,
                                                                             startAlpha = if (useContainerOpenSubfolderStagger) 1f else 0f
                                                                         )
                                                                     } else {
