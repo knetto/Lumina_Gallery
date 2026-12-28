@@ -103,8 +103,19 @@ internal fun localPreview(source: Bitmap?, edits: LocalEdits, field: ReflectionF
 
 private data class GradePreviewRequest(
     val recipe: PhotoEditRecipe,
-    val showClipping: Boolean
-)
+    val showClipping: Boolean,
+    val areas: AreaEdits,
+    val mask: Bitmap?,
+    val frame: CropRectNorm
+) {
+    val untouched: Boolean get() = recipe.isNeutral && !showClipping && !hasAreas
+    val hasAreas: Boolean get() = areas.active && mask != null
+
+    suspend fun render(source: Bitmap): Pair<Bitmap, ImageHistogram> {
+        val parts = if (hasAreas) areas.render(source, mask!!) else source
+        return PhotoColorEngine.renderBitmap(parts, recipe, owned = parts !== source, showClippingOverlay = showClipping, frame = frame)
+    }
+}
 
 /**
  * Two-stage non-blocking color-science preview:
@@ -115,9 +126,14 @@ private data class GradePreviewRequest(
 internal fun gradedPreview(
     source: Bitmap?,
     recipe: PhotoEditRecipe,
-    showClipping: Boolean
+    showClipping: Boolean,
+    areas: AreaEdits = AreaEdits(),
+    mask: Bitmap? = null,
+    crop: CropRectNorm = CropRectNorm()
 ): Pair<Bitmap?, ImageHistogram?> {
-    val latest by rememberUpdatedState(GradePreviewRequest(recipe, showClipping))
+    // Only a vignette depends on the crop, so moving the crop does not render anything else again.
+    val request = GradePreviewRequest(recipe, showClipping, areas, mask, if (recipe.vignette != 0f) crop else CropRectNorm())
+    val latest by rememberUpdatedState(request)
     var preview by remember { mutableStateOf<Bitmap?>(null) }
     var histogram by remember { mutableStateOf<ImageHistogram?>(null) }
 
@@ -133,7 +149,7 @@ internal fun gradedPreview(
 
         snapshotFlow { latest }.conflate().collect { req ->
             detailed?.cancelAndJoin()
-            if (req.recipe.isNeutral && !req.showClipping) {
+            if (req.untouched) {
                 val hist = baseHist ?: withContext(Dispatchers.Default) {
                     val px = IntArray(source.width * source.height)
                     source.getPixels(px, 0, source.width, 0, 0, source.width, source.height)
@@ -149,12 +165,7 @@ internal fun gradedPreview(
             }.also { small = it }
 
             val (fastBmp, fastHist) = withContext(Dispatchers.Default) {
-                PhotoColorEngine.renderBitmap(
-                    source = frame,
-                    recipe = req.recipe,
-                    owned = false,
-                    showClippingOverlay = req.showClipping
-                )
+                req.render(frame)
             }
             preview = fastBmp
             histogram = fastHist
@@ -164,12 +175,7 @@ internal fun gradedPreview(
                     delay(130)
                     try {
                         val (hiBmp, hiHist) = withContext(Dispatchers.Default) {
-                            PhotoColorEngine.renderBitmap(
-                                source = source,
-                                recipe = req.recipe,
-                                owned = false,
-                                showClippingOverlay = req.showClipping
-                            )
+                            req.render(source)
                         }
                         preview = hiBmp
                         histogram = hiHist
@@ -184,7 +190,7 @@ internal fun gradedPreview(
     // While a changed photo is being graded, the previous frame stays up. Showing the ungraded
     // source instead would flash the original colours after every heal or erase.
     val held = preview?.takeIf { source != null && abs(it.width * source.height - it.height * source.width) <= maxOf(source.width, source.height) * 2 }
-    val activeBmp = if (recipe.isNeutral && !showClipping) source else (held ?: source)
+    val activeBmp = if (request.untouched) source else (held ?: source)
     return activeBmp to histogram
 }
 

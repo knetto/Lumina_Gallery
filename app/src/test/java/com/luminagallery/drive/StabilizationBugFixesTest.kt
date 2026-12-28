@@ -18,6 +18,7 @@ import com.luminagallery.drive.data.repository.ai.PetFaceAlignmentEngine.PetLand
 import com.luminagallery.drive.data.repository.ai.PetFaceAlignmentEngine.PetViewpoint
 import com.luminagallery.drive.data.repository.ai.SemanticEmbeddingCodec
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
+import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -497,5 +498,187 @@ class StabilizationBugFixesTest {
         FaceEmbeddingEngine.bumpAllAvatarRevisions()
         val afterClear = FaceEmbeddingEngine.avatarCacheKeySuffix("face_test_1.jpg")
         assertNotEquals("Clearing all crops must invalidate every cached avatar key", after, afterClear)
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Non-crowd scenic distant-person head-zoom & strict bystander gate
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun scenicHeadZoomRescuesDistantCanyonSubjectsWhileSkippingCrowdsAndHairBlobs() {
+        // Mirrors DSCF1052.JPG: 1 large foreground photographer (h=0.36) + 3 distant standing people (h=0.105, w=0.055)
+        val fgPhotographer = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.20f, 0.56f, 0.36f, 0.92f),
+            score = 0.94f
+        )
+        val distant1 = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.26f, 0.47f, 0.315f, 0.575f),
+            score = 0.68f
+        )
+        val distant2 = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.32f, 0.46f, 0.375f, 0.568f),
+            score = 0.72f
+        )
+        val distant3 = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.38f, 0.465f, 0.435f, 0.572f),
+            score = 0.70f
+        )
+        val canyonPersons = listOf(fgPhotographer, distant1, distant2, distant3)
+
+        // 1. Non-crowd scenic scene (4 <= 5 persons): all 3 distant people get tagged small-scenic head-zoom tiles!
+        val scenicTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = canyonPersons,
+            existingFaceBoxes = emptyList(),
+            imageWidth = 1707,
+            imageHeight = 2560,
+            maxTiles = 6,
+            allowSmallScenicPersons = true,
+            allowCrowdedRescan = false
+        )
+        val smallRescueTiles = scenicTiles.filter { it.isSmallScenicRescue }
+        assertEquals("All 3 distant standing canyon subjects must get small-scenic head tiles", 3, smallRescueTiles.size)
+
+        // 2. Street crowd (6+ persons) during auto-scan: distant small people stay skipped!
+        val crowdPersons = canyonPersons + listOf(
+            SemanticSegmentationEngine.ScenePerson(PersonMemoryEngine.FaceBox(0.55f, 0.48f, 0.605f, 0.585f), 0.66f),
+            SemanticSegmentationEngine.ScenePerson(PersonMemoryEngine.FaceBox(0.65f, 0.48f, 0.705f, 0.585f), 0.66f)
+        )
+        val crowdAutoTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = crowdPersons,
+            existingFaceBoxes = emptyList(),
+            imageWidth = 1707,
+            imageHeight = 2560,
+            maxTiles = 12,
+            allowSmallScenicPersons = true,
+            allowCrowdedRescan = false
+        )
+        assertTrue(
+            "6+ person street crowd must NOT trigger relaxed small-scenic head tiles during auto-scan",
+            crowdAutoTiles.none { it.isSmallScenicRescue }
+        )
+
+        // 3. Manual full-photo Rescan (allowCrowdedRescan = true) unlocks smaller standing persons even in >5 scenes
+        val crowdManualRescanTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = crowdPersons,
+            existingFaceBoxes = emptyList(),
+            imageWidth = 1707,
+            imageHeight = 2560,
+            maxTiles = 10,
+            allowSmallScenicPersons = true,
+            allowCrowdedRescan = true
+        )
+        assertTrue(
+            "Manual Rescan must still unlock small standing persons",
+            crowdManualRescanTiles.count { it.isSmallScenicRescue } >= 3
+        )
+
+        // 4. Disembodied bar hair blob (square/wide h=0.096, w=0.11, score=0.523) MUST stay rejected
+        val barHairBlob = SemanticSegmentationEngine.ScenePerson(
+            box = PersonMemoryEngine.FaceBox(0.18f, 0.34f, 0.29f, 0.436f),
+            score = 0.523f
+        )
+        val barTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = listOf(barHairBlob, fgPhotographer),
+            existingFaceBoxes = emptyList(),
+            imageWidth = 1000,
+            imageHeight = 1400,
+            maxTiles = 6,
+            allowSmallScenicPersons = true,
+            allowCrowdedRescan = true
+        )
+        assertTrue("Disembodied hair blob must never trigger small-scenic rescue", barTiles.none { it.isSmallScenicRescue })
+    }
+
+    @Test
+    fun smallScenicBystanderGateRequiresCameraEngagementOrKnownPerson() {
+        // 1. Looking straight into camera in a 4-person scenic shot -> allowed as foreground subject
+        assertTrue(
+            SmartRecognitionManager.qualifiesSmallScenicRescuedFaceAsForeground(
+                confirmedFace = true,
+                isUnclearBlurryOnly = false,
+                isSideProfileOnly = false,
+                scrfdConfidence = 0.84f,
+                juryRealHumanProb = 0.88f,
+                rawFeatureNorm = 20.5f,
+                absEulerY = 8f,
+                cameraEyeContactScore = 0.72f,
+                smilingProb = 0.75f,
+                scenePersonCount = 4,
+                isCrowdOrClutterOrPrint = false,
+                isKnownOrCompanionPrior = false
+            )
+        )
+
+        // 2. Random passerby walking by / averted gaze (not looking at camera, unknown) -> strictly blocked from foreground!
+        assertFalse(
+            SmartRecognitionManager.qualifiesSmallScenicRescuedFaceAsForeground(
+                confirmedFace = true,
+                isUnclearBlurryOnly = false,
+                isSideProfileOnly = false,
+                scrfdConfidence = 0.84f,
+                juryRealHumanProb = 0.88f,
+                rawFeatureNorm = 20.5f,
+                absEulerY = 18f,
+                cameraEyeContactScore = 0.20f,
+                smilingProb = 0.05f,
+                scenePersonCount = 4,
+                isCrowdOrClutterOrPrint = false,
+                isKnownOrCompanionPrior = false
+            )
+        )
+
+        // 3. Turned head / side profile -> strictly blocked from foreground
+        assertFalse(
+            SmartRecognitionManager.qualifiesSmallScenicRescuedFaceAsForeground(
+                confirmedFace = true,
+                isUnclearBlurryOnly = false,
+                isSideProfileOnly = false,
+                scrfdConfidence = 0.84f,
+                juryRealHumanProb = 0.88f,
+                rawFeatureNorm = 20.5f,
+                absEulerY = 34f,
+                cameraEyeContactScore = 0.65f,
+                smilingProb = 0.60f,
+                scenePersonCount = 4,
+                isCrowdOrClutterOrPrint = false,
+                isKnownOrCompanionPrior = true
+            )
+        )
+
+        // 4. Known companion facing camera (even with moderate gaze) -> allowed
+        assertTrue(
+            SmartRecognitionManager.qualifiesSmallScenicRescuedFaceAsForeground(
+                confirmedFace = true,
+                isUnclearBlurryOnly = false,
+                isSideProfileOnly = false,
+                scrfdConfidence = 0.82f,
+                juryRealHumanProb = 0.85f,
+                rawFeatureNorm = 19.5f,
+                absEulerY = 14f,
+                cameraEyeContactScore = 0.40f,
+                smilingProb = 0.10f,
+                scenePersonCount = 4,
+                isCrowdOrClutterOrPrint = false,
+                isKnownOrCompanionPrior = true
+            )
+        )
+
+        // 5. Crowd scene (> 5 persons) -> strictly blocked from foreground promotion
+        assertFalse(
+            SmartRecognitionManager.qualifiesSmallScenicRescuedFaceAsForeground(
+                confirmedFace = true,
+                isUnclearBlurryOnly = false,
+                isSideProfileOnly = false,
+                scrfdConfidence = 0.90f,
+                juryRealHumanProb = 0.92f,
+                rawFeatureNorm = 22f,
+                absEulerY = 5f,
+                cameraEyeContactScore = 0.85f,
+                smilingProb = 0.80f,
+                scenePersonCount = 7,
+                isCrowdOrClutterOrPrint = false,
+                isKnownOrCompanionPrior = true
+            )
+        )
     }
 }

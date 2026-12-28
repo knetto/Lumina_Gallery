@@ -12,6 +12,19 @@ internal const val MIN_CLIP_MS = 500L
 internal const val COLOR_TABLE_SIZE = 33
 internal val VIDEO_SPEEDS = listOf(0.25f, 0.5f, 1f, 1.5f, 2f, 4f)
 
+/** Stretch of the original video, in milliseconds. */
+internal data class Span(val from: Long, val to: Long) {
+    val length: Long get() = to - from
+}
+
+/** What lies between two splits. [key] is where it starts before trimming, so it keeps its identity. */
+internal data class VideoPart(val key: Long, val span: Span, val kept: Boolean)
+
+/** Music laid under the whole video. It starts over when it is shorter. */
+internal data class MusicTrack(val uri: String, val name: String, val durationMs: Long)
+
+internal const val MIN_PART_MS = 300L
+
 /** Every choice made in the video editor. One value, so undo is a list of these. */
 internal data class VideoEdits(
     val startMs: Long = 0L,
@@ -27,9 +40,52 @@ internal data class VideoEdits(
     val lookId: String = ORIGINAL_LOOK,
     val lookStrength: Float = 1f,
     val speed: Float = 1f,
-    val volume: Float = 1f
+    val volume: Float = 1f,
+    val splits: List<Long> = emptyList(),
+    /** Keys of the parts between splits that are left out. */
+    val removed: Set<Long> = emptySet(),
+    val music: MusicTrack? = null,
+    val musicVolume: Float = 0.7f,
+    val markup: List<MarkupItem> = emptyList()
 ) {
-    val clipMs: Long get() = (endMs - startMs).coerceAtLeast(0L)
+    val parts: List<VideoPart>
+        get() {
+            val cells = listOf(0L) + splits
+            val all = cells.mapIndexedNotNull { i, from ->
+                val span = Span(maxOf(from, startMs), min(cells.getOrElse(i + 1) { Long.MAX_VALUE }, endMs))
+                if (span.length <= 0L) null else VideoPart(from, span, from !in removed)
+            }
+            // Trimming can leave only removed parts. Something has to stay.
+            return if (all.none { it.kept }) all.map { it.copy(kept = true) } else all
+        }
+
+    /** What ends up in the video, with neighbouring parts joined. */
+    val kept: List<Span>
+        get() = parts.filter { it.kept }.fold(emptyList()) { done, part ->
+            val last = done.lastOrNull()
+            if (last != null && last.to == part.span.from) done.dropLast(1) + Span(last.from, part.span.to) else done + part.span
+        }
+
+    fun partAt(ms: Long): VideoPart? = parts.let { all -> all.firstOrNull { ms < it.span.to } ?: all.lastOrNull() }
+
+    fun canSplitAt(ms: Long): Boolean =
+        ms - startMs >= MIN_PART_MS && endMs - ms >= MIN_PART_MS && splits.all { abs(it - ms) >= MIN_PART_MS }
+
+    fun splitAt(ms: Long): VideoEdits {
+        if (!canSplitAt(ms)) return this
+        val inside = (listOf(0L) + splits).last { it < ms }
+        return copy(splits = (splits + ms).sorted(), removed = if (inside in removed) removed + ms else removed)
+    }
+
+    fun withPart(part: VideoPart, keep: Boolean): VideoEdits =
+        if (keep) copy(removed = removed - part.key)
+        else if (parts.count { it.kept } <= 1) this
+        else copy(removed = removed + part.key)
+
+    /** Where in the finished video a moment of the original ends up. */
+    fun outputAt(ms: Long): Long = (kept.sumOf { (min(ms, it.to) - it.from).coerceAtLeast(0L) } / speed).roundToLong()
+
+    val clipMs: Long get() = kept.sumOf { it.length }
     val outputMs: Long get() = (clipMs / speed).roundToLong()
     val quarterTurns: Int get() = turns.mod(4)
 
@@ -39,25 +95,43 @@ internal data class VideoEdits(
     val hasSound: Boolean get() = volume < 0.995f
     val hasSpeed: Boolean get() = abs(speed - 1f) > 0.001f
 
-    fun isTrimmed(durationMs: Long): Boolean = startMs > 0L || endMs < durationMs
+    fun isTrimmed(durationMs: Long): Boolean = kept != listOf(Span(0L, durationMs))
 
     fun color(looks: List<LookPreset>): PhotoEditRecipe {
         val look = looks.firstOrNull { it.id == lookId }
         val strength = if (look == null || look.id == ORIGINAL_LOOK) 0f else lookStrength
-        return videoColor(recipe.combineWithLook((look ?: BUILT_IN_LOOKS.first()).recipe, strength))
+        val all = recipe.combineWithLook((look ?: BUILT_IN_LOOKS.first()).recipe, strength)
+        // The table can't hold a vignette, but it is easy to lay over the finished frame.
+        return videoColor(all).copy(vignette = all.vignette)
     }
 
     /** Turns what is on screen, so a mirrored clip still goes clockwise. */
     fun turnedClockwise(): VideoEdits = copy(
         turns = turns + if (mirrored) -1 else 1,
         crop = CropRectNorm(1f - crop.bottom, crop.left, 1f - crop.top, crop.right),
-        landscape = !landscape
+        landscape = !landscape,
+        markup = markup.map { it.remapped(PictureTurn.RIGHT) }
     )
+
+    fun turnedCounterclockwise(): VideoEdits = copy(
+        turns = turns - if (mirrored) -1 else 1,
+        crop = CropRectNorm(crop.top, 1f - crop.right, crop.bottom, 1f - crop.left),
+        landscape = !landscape,
+        markup = markup.map { it.remapped(PictureTurn.LEFT) }
+    )
+
+    /** Back to the original shape, with drawings still in their place. */
+    fun unshaped(landscape: Boolean): VideoEdits {
+        var now = if (mirrored) flipped() else this
+        while (now.quarterTurns != 0) now = if (now.quarterTurns == 3) now.turnedClockwise() else now.turnedCounterclockwise()
+        return now.copy(straighten = 0f, crop = CropRectNorm(), aspect = CropAspect.FREE, landscape = landscape)
+    }
 
     fun flipped(): VideoEdits = copy(
         mirrored = !mirrored,
         straighten = -straighten,
-        crop = crop.copy(left = 1f - crop.right, right = 1f - crop.left)
+        crop = crop.copy(left = 1f - crop.right, right = 1f - crop.left),
+        markup = markup.map { it.remapped(PictureTurn.MIRROR) }
     )
 
     companion object {
@@ -67,7 +141,7 @@ internal data class VideoEdits(
 
 /** A colour table changes one pixel at a time, so tools that look at neighbouring pixels are left out. */
 internal fun videoColor(recipe: PhotoEditRecipe): PhotoEditRecipe =
-    recipe.copy(clarity = 0f, sharpen = 0f, dehaze = 0f, vignette = 0f, grain = 0f)
+    recipe.copy(clarity = 0f, sharpen = 0f, dehaze = 0f, vignette = 0f, grain = 0f, texture = 0f, denoise = 0f)
 
 /**
  * The recipe as a lookup table: N wide, N * N high, with blue running across, green down and
@@ -83,7 +157,7 @@ internal fun buildColorTable(recipe: PhotoEditRecipe, size: Int = COLOR_TABLE_SI
             ((g * 255f / top).roundToInt() shl 8) or
             (b * 255f / top).roundToInt()
     }
-    if (!recipe.isNeutral) PhotoColorEngine.applyToPixels(table, size, size * size, recipe)
+    if (!videoColor(recipe).isNeutral) PhotoColorEngine.applyToPixels(table, size, size * size, videoColor(recipe))
     return table
 }
 
@@ -222,6 +296,7 @@ internal fun planVideoSave(
     val soundCopies = !edits.hasSound || edits.volume <= 0.005f
     val shrinks = quality.shortSide != null && quality.shortSide < VideoGeometry.output(source, edits).shortSide
     val copies = neutralColor && !edits.hasGeometry && !edits.hasSpeed && soundCopies && !shrinks &&
+        edits.kept.size == 1 && edits.music == null && edits.markup.isEmpty() &&
         (edits.isTrimmed(durationMs) || edits.hasSound)
     val outFps = (fps.takeIf { it in 1f..240f } ?: 30f).let { min(it * max(edits.speed, 1f), 60f) }
     val pixels = frame.width.toLong() * frame.height

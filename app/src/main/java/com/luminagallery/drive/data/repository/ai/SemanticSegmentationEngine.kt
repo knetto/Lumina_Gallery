@@ -3144,15 +3144,62 @@ class SemanticSegmentationEngine(private val context: Context) {
          * detections that have NO detected face yet (plus the empty half of wide hugging-couple
          * `person` boxes where only 1 of 2 side-by-side faces was found!).
          */
+        data class HeadRescueTile(
+            val tile: FaceClusteringEngine.TileRegion,
+            val isSmallScenicRescue: Boolean = false
+        )
+
+        /**
+         * Identifies a genuine standing distant person in a non-crowd scenic photo (e.g. family
+         * posing down a canyon behind a foreground photographer) while strictly rejecting:
+         *  - street/city crowds (`totalPersonCount > 5` unless manual Rescan explicitly overrides)
+         *  - disembodied square/wide hair or shoulder fragments (`height < width * 1.15`, e.g. bar hair blob)
+         *  - microscopic specks (`height < 0.08` or `width < 0.03`).
+         */
+        internal fun isSmallScenicStandingPerson(
+            p: ScenePerson,
+            totalPersonCount: Int,
+            allowCrowdedRescan: Boolean = false
+        ): Boolean {
+            if (!allowCrowdedRescan && totalPersonCount > 5) return false
+            val pw = p.box.width
+            val ph = p.box.height
+            return p.score >= 0.45f &&
+                ph >= 0.080f &&
+                pw >= 0.030f &&
+                ph >= pw * 1.15f
+        }
+
         internal fun computeUnmatchedPersonHeadTiles(
             persons: List<ScenePerson>,
             existingFaceBoxes: List<PersonMemoryEngine.FaceBox>,
             imageWidth: Int,
             imageHeight: Int,
-            maxTiles: Int = 4
-        ): List<FaceClusteringEngine.TileRegion> {
+            maxTiles: Int = 4,
+            allowSmallScenicPersons: Boolean = false,
+            allowCrowdedRescan: Boolean = false
+        ): List<FaceClusteringEngine.TileRegion> = computeUnmatchedPersonHeadTilesClassified(
+            persons = persons,
+            existingFaceBoxes = existingFaceBoxes,
+            imageWidth = imageWidth,
+            imageHeight = imageHeight,
+            maxTiles = maxTiles,
+            allowSmallScenicPersons = allowSmallScenicPersons,
+            allowCrowdedRescan = allowCrowdedRescan
+        ).map { it.tile }
+
+        internal fun computeUnmatchedPersonHeadTilesClassified(
+            persons: List<ScenePerson>,
+            existingFaceBoxes: List<PersonMemoryEngine.FaceBox>,
+            imageWidth: Int,
+            imageHeight: Int,
+            maxTiles: Int = 4,
+            allowSmallScenicPersons: Boolean = false,
+            allowCrowdedRescan: Boolean = false
+        ): List<HeadRescueTile> {
             if (persons.isEmpty() || imageWidth < 160 || imageHeight < 160) return emptyList()
             val maxPersonDim = persons.maxOf { max(it.box.width, it.box.height) }
+            val smallScenicSet = java.util.IdentityHashMap<ScenePerson, Boolean>()
             val salientPersons = persons
                 .filter { p ->
                     val majorDim = max(p.box.width, p.box.height)
@@ -3162,13 +3209,23 @@ class SemanticSegmentationEngine(private val context: Context) {
                     // never hallucinates a face on pure hair!
                     val isDisembodiedSmallFragment = p.box.height < 0.14f && p.score < 0.60f
                     val touchesBorder = p.box.left <= 0.035f || p.box.right >= 0.965f
-                    !isDisembodiedSmallFragment &&
+                    val isStandardSalient = !isDisembodiedSmallFragment &&
                         p.score >= 0.40f &&
                         (minorDim >= 0.055f ||
                             (touchesBorder && p.box.height >= 0.20f && p.score >= 0.45f && minorDim >= 0.035f) ||
                             (p.box.height >= 0.22f && p.score >= 0.50f && minorDim >= 0.038f)) &&
                         majorDim >= 0.09f &&
                         (majorDim >= maxPersonDim * 0.32f || p.box.width >= 0.09f)
+                    if (isStandardSalient) {
+                        true
+                    } else if (allowSmallScenicPersons &&
+                        isSmallScenicStandingPerson(p, persons.size, allowCrowdedRescan)
+                    ) {
+                        smallScenicSet[p] = true
+                        true
+                    } else {
+                        false
+                    }
                 }
                 .sortedByDescending { it.score * (0.35f + it.box.area) }
 
@@ -3178,21 +3235,23 @@ class SemanticSegmentationEngine(private val context: Context) {
             val owners = matchFacesToScenePersons(
                 existingFaceBoxes.indices.associateWith { existingFaceBoxes[it] }, salientPersons
             ).values
-            val tiles = ArrayList<FaceClusteringEngine.TileRegion>(maxTiles)
-            fun addTile(lNorm: Float, tNorm: Float, rNorm: Float, bNorm: Float) {
+            val tiles = ArrayList<HeadRescueTile>(maxTiles)
+            fun addTile(lNorm: Float, tNorm: Float, rNorm: Float, bNorm: Float, isSmallScenic: Boolean = false) {
                 if (tiles.size >= maxTiles) return
-                val lPx = (lNorm.coerceIn(0f, 1f) * imageWidth).toInt().coerceIn(0, (imageWidth - 96).coerceAtLeast(0))
-                val tPx = (tNorm.coerceIn(0f, 1f) * imageHeight).toInt().coerceIn(0, (imageHeight - 96).coerceAtLeast(0))
-                val rPx = (rNorm.coerceIn(0f, 1f) * imageWidth).toInt().coerceIn(lPx + 96, imageWidth)
-                val bPx = (bNorm.coerceIn(0f, 1f) * imageHeight).toInt().coerceIn(tPx + 96, imageHeight)
+                val minSidePx = if (isSmallScenic) 64 else 96
+                val minValidPx = if (isSmallScenic) 60 else 80
+                val lPx = (lNorm.coerceIn(0f, 1f) * imageWidth).toInt().coerceIn(0, (imageWidth - minSidePx).coerceAtLeast(0))
+                val tPx = (tNorm.coerceIn(0f, 1f) * imageHeight).toInt().coerceIn(0, (imageHeight - minSidePx).coerceAtLeast(0))
+                val rPx = (rNorm.coerceIn(0f, 1f) * imageWidth).toInt().coerceIn(lPx + minSidePx, imageWidth)
+                val bPx = (bNorm.coerceIn(0f, 1f) * imageHeight).toInt().coerceIn(tPx + minSidePx, imageHeight)
                 val tw = rPx - lPx
                 val th = bPx - tPx
-                if (tw < 80 || th < 80) return
+                if (tw < minValidPx || th < minValidPx) return
                 // Skip if tile already spans almost the entire image (no meaningful zoom gain)
                 if (tw >= imageWidth * 0.90f && th >= imageHeight * 0.88f) return
                 val candidate = FaceClusteringEngine.TileRegion(lPx, tPx, tw, th)
-                if (tiles.none { it == candidate }) {
-                    tiles.add(candidate)
+                if (tiles.none { it.tile == candidate }) {
+                    tiles.add(HeadRescueTile(candidate, isSmallScenicRescue = isSmallScenic))
                 }
             }
 
@@ -3201,20 +3260,27 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val pb = p.box
                 val pw = pb.width
                 val ph = pb.height
+                val isSmallScenic = smallScenicSet[p] == true
                 val isHorizontalPerson = pw > ph * 1.15f
                 val touchesOuterLeft = pb.left <= 0.035f
                 val touchesOuterRight = pb.right >= 0.965f
                 val touchesOuterBorder = touchesOuterLeft || touchesOuterRight
-                val headT = if (isHorizontalPerson) {
-                    (pb.top - max(ph * 0.24f, pw * 0.14f)).coerceIn(0f, 1f)
-                } else {
-                    (pb.top - ph * 0.08f).coerceIn(0f, 1f)
+                val headT = when {
+                    isSmallScenic -> (pb.top - ph * 0.14f).coerceIn(0f, 1f)
+                    isHorizontalPerson -> (pb.top - max(ph * 0.24f, pw * 0.14f)).coerceIn(0f, 1f)
+                    else -> (pb.top - ph * 0.08f).coerceIn(0f, 1f)
                 }
                 // Short head-and-shoulders / border-clipped YOLO person crops (`ph <= 0.32` or
                 // border-clipped `ph <= 0.40`) already frame ONLY the head+neck; chopping at
                 // `pb.top + max(ph*0.46, pw*0.92)` on tall portrait selfies slices off the mouth/chin!
-                val isShortHeadOnlyPerson = ph <= 0.32f || (touchesOuterBorder && ph <= 0.40f)
+                // Distant standing scenic people (`isSmallScenic`) DO show the full body head-to-feet,
+                // so frame tightly around their upper torso + head to maximize 3x upscale face detail!
+                val isShortHeadOnlyPerson = !isSmallScenic && (ph <= 0.32f || (touchesOuterBorder && ph <= 0.40f))
                 val headB = when {
+                    isSmallScenic -> min(
+                        (pb.bottom + ph * 0.04f).coerceAtMost(1f),
+                        (pb.top + max(ph * 0.56f, pw * 1.15f)).coerceAtMost(1f)
+                    )
                     isHorizontalPerson -> (pb.bottom + max(ph * 0.24f, pw * 0.14f)).coerceIn(headT, 1f)
                     isShortHeadOnlyPerson -> (pb.bottom + ph * 0.08f).coerceAtMost(1f)
                     else -> min(
@@ -3230,13 +3296,22 @@ class SemanticSegmentationEngine(private val context: Context) {
                     (touchesOuterLeft && matchingFaces.none { it.left <= 0.05f }) ||
                         (touchesOuterRight && matchingFaces.none { it.right >= 0.95f })
                 if (matchingFaces.isEmpty() || owners.none { it.person === p } || needsOuterBorderHalfFaceTile) {
-                    val leftPad = if (touchesOuterLeft) pb.left else max(pw * 0.20f, if (touchesOuterBorder) 0.05f else 0f)
-                    val rightPad = if (touchesOuterRight) (1f - pb.right) else max(pw * 0.20f, if (touchesOuterBorder) 0.06f else 0f)
+                    val leftPad = when {
+                        touchesOuterLeft -> pb.left
+                        isSmallScenic -> max(pw * 0.28f, 0.015f)
+                        else -> max(pw * 0.20f, if (touchesOuterBorder) 0.05f else 0f)
+                    }
+                    val rightPad = when {
+                        touchesOuterRight -> (1f - pb.right)
+                        isSmallScenic -> max(pw * 0.28f, 0.015f)
+                        else -> max(pw * 0.20f, if (touchesOuterBorder) 0.06f else 0f)
+                    }
                     addTile(
                         lNorm = pb.left - leftPad,
                         tNorm = headT,
                         rNorm = pb.right + rightPad,
-                        bNorm = headB
+                        bNorm = headB,
+                        isSmallScenic = isSmallScenic
                     )
                 } else if (matchingFaces.size == 1 && pw >= 0.14f && (pw * imageWidth) >= (ph * imageHeight) * 0.46f) {
                     // Wide merged couple/hug box (e.g. two women hugging on beach!): if the only detected

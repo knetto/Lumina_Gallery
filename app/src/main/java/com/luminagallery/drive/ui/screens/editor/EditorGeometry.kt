@@ -1,9 +1,13 @@
 package com.luminagallery.drive.ui.screens.editor
 
 import android.graphics.Matrix
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 internal enum class CropAspect(val label: String, val ratio: Float?) {
@@ -12,8 +16,10 @@ internal enum class CropAspect(val label: String, val ratio: Float?) {
     SQUARE("1:1", 1f),
     FOUR_FIVE("4:5", 4f / 5f),
     THREE_FOUR("3:4", 3f / 4f),
+    FIVE_SEVEN("5:7", 5f / 7f),
     TWO_THREE("2:3", 2f / 3f),
-    NINE_SIXTEEN("9:16", 9f / 16f);
+    NINE_SIXTEEN("9:16", 9f / 16f),
+    CINEMA("9:21", 9f / 21f);
 
     fun effectiveRatio(imgRatio: Float, landscape: Boolean): Float? {
         val base = ratio ?: return null
@@ -30,8 +36,10 @@ internal enum class CropAspect(val label: String, val ratio: Float?) {
         FREE, ORIGINAL, SQUARE -> label
         FOUR_FIVE -> if (landscape) "5:4" else "4:5"
         THREE_FOUR -> if (landscape) "4:3" else "3:4"
+        FIVE_SEVEN -> if (landscape) "7:5" else "5:7"
         TWO_THREE -> if (landscape) "3:2" else "2:3"
         NINE_SIXTEEN -> if (landscape) "16:9" else "9:16"
+        CINEMA -> if (landscape) "21:9" else "9:21"
     }
 }
 
@@ -49,6 +57,119 @@ internal data class CropRectNorm(
 ) {
     val isCropped: Boolean
         get() = left > 0.001f || top > 0.001f || right < 0.999f || bottom < 0.999f
+
+    /** The kept part on screen, when the whole picture is drawn in [picture]. */
+    fun inside(picture: Rect): Rect = Rect(
+        picture.left + left * picture.width, picture.top + top * picture.height,
+        picture.left + right * picture.width, picture.top + bottom * picture.height
+    )
+}
+
+internal const val MIN_CROP = 0.06f
+
+/** Where the whole picture has to be drawn so that its kept part fills the view. */
+internal fun cropViewRect(crop: CropRectNorm, viewW: Float, viewH: Float, imageRatio: Float, margin: Float): Rect {
+    if (viewW <= 2 * margin || viewH <= 2 * margin || imageRatio <= 0f) return Rect.Zero
+    val w = (crop.right - crop.left).coerceAtLeast(0.01f) * imageRatio
+    val h = (crop.bottom - crop.top).coerceAtLeast(0.01f)
+    val fullH = min((viewW - 2 * margin) / w, (viewH - 2 * margin) / h)
+    val fullW = fullH * imageRatio
+    val left = viewW / 2f - (crop.left + crop.right) / 2f * fullW
+    val top = viewH / 2f - (crop.top + crop.bottom) / 2f * fullH
+    return Rect(left, top, left + fullW, top + fullH)
+}
+
+/** Pinching the picture under the frame. The point between the fingers ([fx], [fy] of the frame) stays put. */
+internal fun zoomCrop(crop: CropRectNorm, zoom: Float, fx: Float, fy: Float, minSize: Float = MIN_CROP): CropRectNorm {
+    val w = crop.right - crop.left
+    val h = crop.bottom - crop.top
+    if (w <= 0f || h <= 0f || zoom <= 0f) return crop
+    // Both sides change by the same factor, so a chosen ratio stays exact.
+    val most = min(1f / w, 1f / h)
+    val least = maxOf(minSize / w, minSize / h).coerceAtMost(most)
+    val factor = (1f / zoom).coerceIn(least, most)
+    val nw = min(1f, w * factor)
+    val nh = min(1f, h * factor)
+    val left = (crop.left + fx * (w - nw)).coerceIn(0f, 1f - nw)
+    val top = (crop.top + fy * (h - nh)).coerceIn(0f, 1f - nh)
+    return CropRectNorm(left, top, left + nw, top + nh)
+}
+
+/** The handle under a finger, corners first. Null means the finger is on the picture. */
+internal fun cropHandleAt(at: Offset, frame: Rect, reach: Float): CropHandle? {
+    // On a tiny frame the handles may not swallow the middle.
+    val near = min(reach, min(frame.width, frame.height) * 0.42f).coerceAtLeast(reach * 0.5f)
+    fun close(x: Float, y: Float) = (at - Offset(x, y)).getDistance() <= near
+    val c = frame.center
+    return when {
+        close(frame.left, frame.top) -> CropHandle.TOP_LEFT
+        close(frame.right, frame.top) -> CropHandle.TOP_RIGHT
+        close(frame.left, frame.bottom) -> CropHandle.BOTTOM_LEFT
+        close(frame.right, frame.bottom) -> CropHandle.BOTTOM_RIGHT
+        // Whole edges can be pulled, not only the short bar in the middle.
+        abs(at.y - frame.top) <= near * 0.6f && at.x in frame.left..frame.right || close(c.x, frame.top) -> CropHandle.TOP
+        abs(at.y - frame.bottom) <= near * 0.6f && at.x in frame.left..frame.right || close(c.x, frame.bottom) -> CropHandle.BOTTOM
+        abs(at.x - frame.left) <= near * 0.6f && at.y in frame.top..frame.bottom || close(frame.left, c.y) -> CropHandle.LEFT
+        abs(at.x - frame.right) <= near * 0.6f && at.y in frame.top..frame.bottom || close(frame.right, c.y) -> CropHandle.RIGHT
+        else -> null
+    }
+}
+
+/**
+ * Finds how far a photo has to turn so its horizon and walls are level. Looks for the angle at
+ * which edges line up best. Null when nothing in the photo is clearly straight.
+ */
+internal fun suggestStraighten(pixels: IntArray, width: Int, height: Int, limit: Float = 10f): Float? {
+    if (width < 16 || height < 16 || pixels.size < width * height) return null
+    val luma = FloatArray(width * height) { i ->
+        val c = pixels[i]
+        0.299f * ((c ushr 16) and 255) + 0.587f * ((c ushr 8) and 255) + 0.114f * (c and 255)
+    }
+    val slope = kotlin.math.tan(Math.toRadians(limit + 4.0)).toFloat()
+    val strength = ArrayList<Float>()
+    val xs = ArrayList<Float>()
+    val ys = ArrayList<Float>()
+    val level = ArrayList<Boolean>()
+    for (y in 1 until height - 1) for (x in 1 until width - 1) {
+        fun at(dx: Int, dy: Int) = luma[(y + dy) * width + x + dx]
+        val gx = at(1, -1) + 2 * at(1, 0) + at(1, 1) - at(-1, -1) - 2 * at(-1, 0) - at(-1, 1)
+        val gy = at(-1, 1) + 2 * at(0, 1) + at(1, 1) - at(-1, -1) - 2 * at(0, -1) - at(1, -1)
+        val g = hypot(gx, gy)
+        if (g < 70f) continue
+        val flat = abs(gx) <= abs(gy) * slope
+        if (!flat && abs(gy) > abs(gx) * slope) continue
+        strength += g
+        xs += x - width / 2f
+        ys += y - height / 2f
+        level += flat
+    }
+    if (strength.size < (width + height) / 4) return null
+    // The strongest edges are enough, and keep noisy grass and leaves out of the vote.
+    val cut = if (strength.size > 5000) strength.sorted()[strength.size - 5000] else 0f
+    val chosen = strength.indices.filter { strength[it] >= cut }
+    val reach = hypot(width.toFloat(), height.toFloat()).toInt() + 2
+
+    fun score(degrees: Float): Double {
+        val r = Math.toRadians(degrees.toDouble())
+        val c = cos(r).toFloat()
+        val s = sin(r).toFloat()
+        val rows = IntArray(reach + 1)
+        val columns = IntArray(reach + 1)
+        for (i in chosen) {
+            if (level[i]) rows[(ys[i] * c - xs[i] * s + reach / 2f).roundToInt().coerceIn(0, reach)]++
+            else columns[(xs[i] * c + ys[i] * s + reach / 2f).roundToInt().coerceIn(0, reach)]++
+        }
+        return rows.sumOf { it.toDouble() * it } + columns.sumOf { it.toDouble() * it }
+    }
+
+    val steps = (limit * 4).toInt()
+    val scores = (-steps..steps).map { it / 4f to score(it / 4f) }
+    val best = scores.maxBy { it.second }
+    val typical = scores.map { it.second }.sorted()[scores.size / 2]
+    if (best.second < typical * 1.35) return null
+    val fine = (-3..3).map { best.first + it / 10f }.maxBy(::score)
+    // The picture is tilted by this much, so it has to turn back.
+    return ((-fine * 10f).roundToInt() / 10f).takeIf { abs(it) < limit - 0.3f }
 }
 
 /**

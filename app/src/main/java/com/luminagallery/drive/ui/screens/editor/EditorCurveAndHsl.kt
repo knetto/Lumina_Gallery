@@ -5,11 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -22,7 +19,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -43,18 +39,6 @@ internal enum class CurveChannel(val label: String, val tint: Color) {
     RED("R", Color(0xFFFF6B6B)),
     GREEN("G", Color(0xFF5CE38D)),
     BLUE("B", Color(0xFF5CA3FF))
-}
-
-internal enum class HslAxis(val label: String) {
-    HUE("Hue"),
-    SATURATION("Sat"),
-    LUMINANCE("Lum")
-}
-
-internal enum class GradeZone(val label: String) {
-    SHADOWS("Shadows"),
-    HIGHLIGHTS("Highlights"),
-    BALANCE("Balance")
 }
 
 @Composable
@@ -107,7 +91,7 @@ internal fun InteractiveToneCurvePanel(
                 val edited = !ToneCurveSet.isLinearCurve(nodesFor(curves, ch))
                 Row(
                     modifier = Modifier
-                        .height(28.dp)
+                        .height(34.dp)
                         .clip(CircleShape)
                         .background(if (selected) ch.tint.copy(alpha = 0.18f) else Color(0xFF1A1F27), CircleShape)
                         .border(
@@ -123,7 +107,7 @@ internal fun InteractiveToneCurvePanel(
                     Text(
                         text = ch.label,
                         color = if (selected) ch.tint else Color.White.copy(alpha = 0.72f),
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
                     if (edited) {
@@ -151,7 +135,7 @@ internal fun InteractiveToneCurvePanel(
                     }
                 },
                 enabled = !activeLinear,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(34.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
@@ -168,7 +152,7 @@ internal fun InteractiveToneCurvePanel(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(112.dp)
+                .height(176.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color(0xFF0B0D12))
                 .border(0.8.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(12.dp))
@@ -407,356 +391,14 @@ internal fun InteractiveToneCurvePanel(
 private fun CurveMiniChip(label: String, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .height(26.dp)
+            .height(34.dp)
             .clip(CircleShape)
             .background(Color(0xFF1D222B))
             .border(0.7.dp, Color.White.copy(alpha = 0.10f), CircleShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 11.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = Color.White.copy(alpha = 0.85f), fontSize = 11.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
-internal fun HslColorMixerPanel(
-    hsl: Map<HslBand, HslChannelShift>,
-    checkpoint: () -> Unit,
-    onChange: (Map<HslBand, HslChannelShift>) -> Unit
-) {
-    val haptic = LocalHapticFeedback.current
-    var selectedBand by remember { mutableStateOf(HslBand.BLUE) }
-    var selectedAxis by remember { mutableStateOf(HslAxis.SATURATION) }
-
-    val shift = hsl[selectedBand] ?: HslChannelShift()
-    val hasBandEdits = !shift.isZero
-    val hasAnyHsl = hsl.values.any { !it.isZero }
-
-    val activeValue = when (selectedAxis) {
-        HslAxis.HUE -> shift.hue
-        HslAxis.SATURATION -> shift.saturation
-        HslAxis.LUMINANCE -> shift.luminance
-    }
-
-    fun updateShift(newValue: Float) {
-        val nextShift = when (selectedAxis) {
-            HslAxis.HUE -> shift.copy(hue = newValue)
-            HslAxis.SATURATION -> shift.copy(saturation = newValue)
-            HslAxis.LUMINANCE -> shift.copy(luminance = newValue)
-        }
-        val nextMap = hsl.toMutableMap()
-        if (nextShift.isZero) nextMap.remove(selectedBand) else nextMap[selectedBand] = nextShift
-        onChange(nextMap)
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        // 8-color swatch row
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)
-        ) {
-            items(HslBand.entries) { band ->
-                val isSelected = band == selectedBand
-                val bandEdited = hsl[band]?.isZero == false
-                val swatch = Color(band.swatchArgb)
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable(role = Role.RadioButton) { selectedBand = band }
-                        .padding(horizontal = 2.dp, vertical = 2.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .border(
-                                width = if (isSelected) 2.2.dp else 1.dp,
-                                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.22f),
-                                shape = CircleShape
-                            )
-                            .padding(3.dp)
-                            .background(swatch, CircleShape)
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(4.dp)
-                            .background(if (bandEdited) EditorAccent else Color.Transparent, CircleShape)
-                    )
-                }
-            }
-        }
-
-        // Hue / Sat / Lum toggle + Reset
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            HslAxis.entries.forEach { axis ->
-                val isSelected = axis == selectedAxis
-                val axisEdited = when (axis) {
-                    HslAxis.HUE -> abs(shift.hue) > 0.002f
-                    HslAxis.SATURATION -> abs(shift.saturation) > 0.002f
-                    HslAxis.LUMINANCE -> abs(shift.luminance) > 0.002f
-                }
-                Row(
-                    modifier = Modifier
-                        .height(28.dp)
-                        .clip(CircleShape)
-                        .background(if (isSelected) Color(0xFF21413D) else Color(0xFF1A1F27), CircleShape)
-                        .border(
-                            0.8.dp,
-                            if (isSelected) EditorAccent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.08f),
-                            CircleShape
-                        )
-                        .clickable(role = Role.Tab) { selectedAxis = axis }
-                        .padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        axis.label,
-                        color = if (isSelected) EditorAccent else Color.White.copy(alpha = 0.8f),
-                        fontSize = 11.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                    )
-                    if (axisEdited) {
-                        Box(Modifier.size(4.dp).background(EditorAccent, CircleShape))
-                    }
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            if (hasBandEdits) {
-                CurveMiniChip("Reset ${selectedBand.label}") {
-                    checkpoint()
-                    onChange(hsl - selectedBand)
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                }
-            } else if (hasAnyHsl) {
-                CurveMiniChip("Reset all") {
-                    checkpoint()
-                    onChange(emptyMap())
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                }
-            }
-        }
-
-        PrecisionRulerDial(
-            label = "${selectedBand.label} ${selectedAxis.label}",
-            value = activeValue,
-            range = -1f..1f,
-            reset = 0f,
-            step = 0.01f,
-            valueFormatter = { v ->
-                if (selectedAxis == HslAxis.HUE) {
-                    val deg = (v * 36f).roundToInt()
-                    if (deg > 0) "+${deg}°" else "${deg}°"
-                } else {
-                    val p = (v * 100f).roundToInt()
-                    if (p > 0) "+$p" else "$p"
-                }
-            },
-            checkpoint = checkpoint,
-            onChange = ::updateShift
-        )
-    }
-}
-
-@Composable
-internal fun ColorGradingPanel(
-    grade: SplitToneGrade,
-    checkpoint: () -> Unit,
-    onChange: (SplitToneGrade) -> Unit
-) {
-    val haptic = LocalHapticFeedback.current
-    var zone by remember { mutableStateOf(GradeZone.SHADOWS) }
-    val latestGrade by rememberUpdatedState(grade)
-    val latestCheckpoint by rememberUpdatedState(checkpoint)
-    val latestOnChange by rememberUpdatedState(onChange)
-
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            GradeZone.entries.forEach { z ->
-                val isSelected = z == zone
-                val edited = when (z) {
-                    GradeZone.SHADOWS -> grade.shadowSat > 0.005f
-                    GradeZone.HIGHLIGHTS -> grade.highlightSat > 0.005f
-                    GradeZone.BALANCE -> abs(grade.balance) > 0.01f
-                }
-                Row(
-                    modifier = Modifier
-                        .height(28.dp)
-                        .clip(CircleShape)
-                        .background(if (isSelected) Color(0xFF21413D) else Color(0xFF1A1F27), CircleShape)
-                        .border(
-                            0.8.dp,
-                            if (isSelected) EditorAccent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.08f),
-                            CircleShape
-                        )
-                        .clickable(role = Role.Tab) { zone = z }
-                        .padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Text(
-                        z.label,
-                        color = if (isSelected) EditorAccent else Color.White.copy(alpha = 0.8f),
-                        fontSize = 11.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                    )
-                    if (edited) {
-                        Box(Modifier.size(4.dp).background(EditorAccent, CircleShape))
-                    }
-                }
-            }
-            Spacer(Modifier.weight(1f))
-            if (!grade.isZero || abs(grade.balance) > 0.01f) {
-                CurveMiniChip("Reset") {
-                    latestCheckpoint()
-                    latestOnChange(SplitToneGrade())
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                }
-            }
-        }
-
-        if (zone == GradeZone.BALANCE) {
-            PrecisionRulerDial(
-                label = "Shadow ↔ Highlight Balance",
-                value = grade.balance,
-                range = -1f..1f,
-                reset = 0f,
-                step = 0.02f,
-                checkpoint = checkpoint,
-                onChange = { onChange(grade.copy(balance = it)) }
-            )
-        } else {
-            val isShadow = zone == GradeZone.SHADOWS
-            val activeHue = if (isShadow) grade.shadowHue else grade.highlightHue
-            val activeSat = if (isShadow) grade.shadowSat else grade.highlightSat
-
-            HueSpectrumBar(
-                hueDeg = activeHue,
-                checkpoint = checkpoint,
-                onHueChange = { nextHue ->
-                    val cur = latestGrade
-                    val next = if (isShadow) {
-                        cur.copy(
-                            shadowHue = nextHue,
-                            shadowSat = if (cur.shadowSat < 0.01f) 0.25f else cur.shadowSat
-                        )
-                    } else {
-                        cur.copy(
-                            highlightHue = nextHue,
-                            highlightSat = if (cur.highlightSat < 0.01f) 0.25f else cur.highlightSat
-                        )
-                    }
-                    latestOnChange(next)
-                }
-            )
-
-            PrecisionRulerDial(
-                label = "${zone.label} Tint",
-                value = activeSat,
-                range = 0f..1f,
-                reset = 0f,
-                step = 0.01f,
-                valueFormatter = { "${(it * 100f).roundToInt()}%" },
-                checkpoint = checkpoint,
-                onChange = { sat ->
-                    onChange(if (isShadow) grade.copy(shadowSat = sat) else grade.copy(highlightSat = sat))
-                }
-            )
-        }
-    }
-}
-
-@Composable
-private fun HueSpectrumBar(
-    hueDeg: Float,
-    checkpoint: () -> Unit,
-    onHueChange: (Float) -> Unit
-) {
-    val latestCheckpoint by rememberUpdatedState(checkpoint)
-    val latestOnHueChange by rememberUpdatedState(onHueChange)
-    val spectrumColors = remember {
-        listOf(
-            Color(0xFFFF4D4D),
-            Color(0xFFFFB84D),
-            Color(0xFFE8FF4D),
-            Color(0xFF4DFF88),
-            Color(0xFF4DFFFF),
-            Color(0xFF4D88FF),
-            Color(0xFFB84DFF),
-            Color(0xFFFF4DB8),
-            Color(0xFFFF4D4D)
-        )
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .height(26.dp)
-                .clip(CircleShape)
-                .background(Brush.horizontalGradient(spectrumColors))
-                .border(0.8.dp, Color.White.copy(alpha = 0.25f), CircleShape)
-                .pointerInput(Unit) {
-                    detectTapGestures { pos ->
-                        latestCheckpoint()
-                        val hue = ((pos.x / size.width.coerceAtLeast(1)) * 360f).coerceIn(0f, 360f)
-                        latestOnHueChange(hue)
-                    }
-                }
-                .pointerInput(Unit) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { latestCheckpoint() },
-                        onHorizontalDrag = { change, _ ->
-                            change.consume()
-                            val hue = ((change.position.x / size.width.coerceAtLeast(1)) * 360f).coerceIn(0f, 360f)
-                            latestOnHueChange(hue)
-                        }
-                    )
-                }
-        ) {
-            Canvas(Modifier.fillMaxSize()) {
-                val frac = (hueDeg / 360f).coerceIn(0f, 1f)
-                val x = (frac * size.width).coerceIn(10.dp.toPx(), size.width - 10.dp.toPx())
-                drawCircle(
-                    color = Color.Black.copy(alpha = 0.45f),
-                    radius = 9.dp.toPx(),
-                    center = Offset(x, size.height * 0.5f)
-                )
-                drawCircle(
-                    color = Color.White,
-                    radius = 7.5.dp.toPx(),
-                    center = Offset(x, size.height * 0.5f),
-                    style = Stroke(width = 2.dp.toPx())
-                )
-            }
-        }
-        Text(
-            text = "${hueDeg.roundToInt()}°",
-            color = EditorMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.width(34.dp)
-        )
+        Text(label, color = Color.White.copy(alpha = 0.85f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
     }
 }

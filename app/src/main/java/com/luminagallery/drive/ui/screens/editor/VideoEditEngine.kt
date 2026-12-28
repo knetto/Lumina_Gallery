@@ -5,10 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RectF
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
+import android.provider.OpenableColumns
 import androidx.annotation.OptIn
 import androidx.core.net.toUri
 import androidx.media3.common.C
@@ -24,9 +26,11 @@ import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.ColorLut
 import androidx.media3.effect.FrameDropEffect
 import androidx.media3.effect.MatrixTransformation
+import androidx.media3.effect.OverlayEffect
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -61,6 +65,11 @@ import java.io.File
 import java.io.IOException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 internal data class VideoSource(
     val uri: Uri,
@@ -126,6 +135,56 @@ internal class VideoFrameTransform(private val edits: VideoEdits, private val ma
     }
 
     override fun getMatrix(presentationTimeUs: Long): Matrix = matrix
+}
+
+/**
+ * Darkening or lightening towards the edges, as see-through black or white. The same curve as on
+ * photos. Small, because a soft gradient can be stretched without anyone noticing.
+ */
+internal fun vignetteLayer(amount: Float, width: Int, height: Int): Bitmap? {
+    if (abs(amount) <= 0.005f || width <= 0 || height <= 0) return null
+    val scale = 192f / max(width, height)
+    val w = (width * scale).roundToInt().coerceAtLeast(2)
+    val h = (height * scale).roundToInt().coerceAtLeast(2)
+    val pixels = IntArray(w * h) { i ->
+        val nx = (i % w + 0.5f) / w * 2f - 1f
+        val ny = (i / w + 0.5f) / h * 2f - 1f
+        val t = ((hypot(nx, ny) - 0.55f) / 0.87f).coerceIn(0f, 1f)
+        val falloff = t * t * (3f - 2f * t)
+        val alpha = if (amount < 0f) min(0.85f, -amount * 0.72f * falloff) else amount * 0.55f * falloff
+        ((alpha * 255f).roundToInt() shl 24) or if (amount < 0f) 0 else 0xFFFFFF
+    }
+    return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+}
+
+/** Draws the vignette and everything drawn by hand over a finished frame. */
+internal fun paintVideoOverlay(canvas: Canvas, width: Int, height: Int, edits: VideoEdits, vignette: Float) {
+    vignetteLayer(vignette, width, height)?.let {
+        canvas.drawBitmap(it, null, RectF(0f, 0f, width.toFloat(), height.toFloat()), Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG))
+        it.recycle()
+    }
+    if (edits.markup.isEmpty()) return
+    val fullW = width / (edits.crop.right - edits.crop.left)
+    val fullH = height / (edits.crop.bottom - edits.crop.top)
+    canvas.save()
+    canvas.translate(-edits.crop.left * fullW, -edits.crop.top * fullH)
+    MarkupPainter.draw(canvas, edits.markup, fullW, fullH)
+    canvas.restore()
+}
+
+/** One picture on top of every frame. Painted once the real frame size is known, so it always fits. */
+@OptIn(UnstableApi::class)
+private class FrameOverlay(private val edits: VideoEdits, private val vignette: Float) : BitmapOverlay() {
+    private var picture: Bitmap? = null
+
+    override fun configure(videoSize: Size) {
+        super.configure(videoSize)
+        picture = Bitmap.createBitmap(videoSize.width, videoSize.height, Bitmap.Config.ARGB_8888).also {
+            paintVideoOverlay(Canvas(it), it.width, it.height, edits, vignette)
+        }
+    }
+
+    override fun getBitmap(presentationTimeUs: Long): Bitmap = checkNotNull(picture)
 }
 
 /** Preview renderers: HDR is shown as SDR like it will be saved, and a paused frame can be redrawn. */
@@ -285,6 +344,7 @@ internal class VideoEditEngine(
             frame.recycle()
             val finished = if (color.isNeutral) shaped else PhotoColorEngine.renderBitmap(shaped, color, owned = true).first
             try {
+                if (edits.markup.isNotEmpty()) paintVideoOverlay(Canvas(finished), finished.width, finished.height, edits, vignette = 0f)
                 val name = "${stem(source)}_frame_${System.currentTimeMillis() % 100000}.jpg"
                 saveBitmapToMediaStore(context, finished, name, OriginalExifSnapshot())
                 name
@@ -305,7 +365,7 @@ internal class VideoEditEngine(
         if (plan.copiesStream) {
             onProgress(null)
             val copied = trimmer.trimAndSaveCopy(
-                source.uri, source.name, edits.startMs, edits.endMs, keepAudio = edits.volume > 0.005f
+                source.uri, source.name, edits.kept.first().from, edits.kept.first().to, keepAudio = edits.volume > 0.005f
             )
             copied.onSuccess { return it }
             // Some codecs can't be copied into a new file. Encoding again still works for those.
@@ -335,30 +395,42 @@ internal class VideoEditEngine(
         file: File,
         onProgress: (Float?) -> Unit
     ) = withContext(Dispatchers.Main) {
-        val video = buildList<Effect> {
-            if (source.fps * edits.speed > 61f) add(FrameDropEffect.createDefaultFrameDropEffect(60f))
-            if (!color.isNeutral) add(LiveColorTable(color))
-            if (edits.hasGeometry || quality.shortSide != null) add(VideoFrameTransform(edits, quality.shortSide))
+        val painted = color.vignette != 0f || edits.markup.isNotEmpty()
+        val graded = !videoColor(color).isNeutral
+        val withSound = source.hasAudio && edits.volume > 0.005f
+        val items = edits.kept.map { span ->
+            // Built for every part, because an effect belongs to one run of the video pipeline.
+            val video = buildList<Effect> {
+                if (source.fps * edits.speed > 61f) add(FrameDropEffect.createDefaultFrameDropEffect(60f))
+                if (graded) add(LiveColorTable(color))
+                if (edits.hasGeometry || quality.shortSide != null || painted) add(VideoFrameTransform(edits, quality.shortSide))
+                if (painted) add(OverlayEffect(listOf(FrameOverlay(edits, color.vignette))))
+            }
+            val audio = buildList<AudioProcessor> { if (edits.hasSound) add(volumeOf(edits.volume)) }
+            EditedMediaItem.Builder(
+                MediaItem.Builder().setUri(source.uri).setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(span.from)
+                        .setEndPositionMs(if (span.to >= source.durationMs) C.TIME_END_OF_SOURCE else span.to)
+                        .build()
+                ).build()
+            )
+                .setRemoveAudio(!withSound)
+                .setEffects(Effects(audio, video))
+                .apply { if (edits.hasSpeed) setSpeed(SpeedParameters(ConstantSpeed(edits.speed), true)) }
+                .build()
         }
-        val audio = buildList<AudioProcessor> {
-            if (edits.hasSound) add(GainProcessor(DefaultGainProvider.Builder(edits.volume).build()))
+        val main = if (withSound) EditedMediaItemSequence.withAudioAndVideoFrom(items) else EditedMediaItemSequence.withVideoFrom(items)
+        val music = edits.music?.takeIf { edits.musicVolume > 0.005f }?.let { track ->
+            val item = EditedMediaItem.Builder(MediaItem.fromUri(track.uri)).setRemoveVideo(true)
+                .setEffects(Effects(listOf(volumeOf(edits.musicVolume)), emptyList())).build()
+            // Goes round until the video is over, and stops with it.
+            EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO)).addItem(item).setIsLooping(true).build()
         }
-        val item = EditedMediaItem.Builder(
-            MediaItem.Builder().setUri(source.uri).setClippingConfiguration(
-                MediaItem.ClippingConfiguration.Builder()
-                    .setStartPositionMs(edits.startMs)
-                    .setEndPositionMs(if (edits.endMs >= source.durationMs) C.TIME_END_OF_SOURCE else edits.endMs)
-                    .build()
-            ).build()
-        )
-            .setRemoveAudio(!source.hasAudio || edits.volume <= 0.005f)
-            .setEffects(Effects(audio, video))
-            .apply { if (edits.hasSpeed) setSpeed(SpeedParameters(ConstantSpeed(edits.speed), true)) }
-            .build()
-        val composition = Composition.Builder(EditedMediaItemSequence.Builder(item).build())
-            // Colour tables only exist for SDR. Without colour edits an HDR video stays HDR.
+        val composition = Composition.Builder(listOfNotNull(main, music))
+            // Colour tables and drawings only exist for SDR. Without them an HDR video stays HDR.
             .setHdrMode(
-                if (color.isNeutral || Build.VERSION.SDK_INT < 29) Composition.HDR_MODE_KEEP_HDR
+                if (!graded && !painted || Build.VERSION.SDK_INT < 29) Composition.HDR_MODE_KEEP_HDR
                 else Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
             )
             .build()
@@ -410,6 +482,24 @@ internal class VideoEditEngine(
         else -> "Couldn't save the video. Nothing was changed."
     }
 
+    private fun volumeOf(gain: Float) = GainProcessor(DefaultGainProvider.Builder(gain).build())
+
+    /** Checks that a picked file really is music this phone can read. */
+    suspend fun openMusic(uri: Uri): MusicTrack = withContext(Dispatchers.IO) {
+        val (duration, title) = withRetriever(uri) { r ->
+            if (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == null) throw IOException("There is no sound in this file")
+            (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) to
+                r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+        }
+        if (duration <= 0L) throw IOException("This sound file can't be used")
+        val file = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        }.getOrNull()
+        MusicTrack(uri.toString(), title?.takeIf { it.isNotBlank() } ?: file?.substringBeforeLast('.') ?: "Music", duration)
+    }
+
     private fun stem(source: VideoSource) = source.name.substringBeforeLast('.').take(70).ifBlank { "video" }
 
     private inline fun <T> withRetriever(uri: Uri, block: (MediaMetadataRetriever) -> T): T {
@@ -422,7 +512,7 @@ internal class VideoEditEngine(
         } catch (e: IOException) {
             throw e
         } catch (e: RuntimeException) {
-            throw IOException("This video can't be opened", e)
+            throw IOException("This file can't be opened", e)
         } finally {
             runCatching { retriever.release() }
         }

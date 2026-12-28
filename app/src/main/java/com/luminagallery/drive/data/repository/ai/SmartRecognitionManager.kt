@@ -4719,6 +4719,22 @@ class SmartRecognitionManager(
         }
     }
 
+    val isSubjectMaskAvailable: Boolean get() = studioMattingEngine.isAvailable || subjectSaliencyEngine.isAvailable
+
+    /** How much each spot belongs to the subject, for editing it apart from its background. */
+    internal suspend fun computeSubjectMaskForEditor(
+        bitmap: Bitmap
+    ): StudioMattingEngine.StudioMatteResult? = withContext(Dispatchers.IO) {
+        beginAiUsage()
+        try {
+            studioMattingEngine.extractStudioMatteInCrop(bitmap)
+                ?: subjectSaliencyEngine.computeSaliencyMap(bitmap)?.takeIf { !it.hasNoForegroundSubject }
+                    ?.let { StudioMattingEngine.StudioMatteResult(it.values, it.width, it.height) }
+        } finally {
+            endAiUsage()
+        }
+    }
+
     /** Computes a Depth Anything V2 3D depth map for interactive Portrait AI editing (bokeh + Color Pop). */
     internal suspend fun computeDepthMapForEditor(bitmap: Bitmap): DepthSubjectEngine.DepthMap? = withContext(Dispatchers.IO) {
         if (!depthSubjectEngine.isAvailable) return@withContext null
@@ -8817,7 +8833,8 @@ class SmartRecognitionManager(
         val jurySemanticVec: FloatArray? = null,
         val meshMouthCornerLift: Float = 0f,
         val horizEdgeAcuity: Float = 0f,
-        val vertEdgeAcuity: Float = 0f
+        val vertEdgeAcuity: Float = 0f,
+        val fromSmallScenicHeadRescue: Boolean = false
     ) {
         fun readableBackgroundMinSidePx(): Float =
             if (confirmedFace && (scrfdConfidence >= 0.78f || (scrfdConfidence >= 0.70f && rawFeatureNorm >= 21.0f))) {
@@ -10809,7 +10826,8 @@ class SmartRecognitionManager(
             scrfdConfidence = mergedScrfd,
             meshConfirmed = kept.meshConfirmed || dup.meshConfirmed,
             detectedByMlKit = kept.detectedByMlKit || dup.detectedByMlKit,
-            hasScrfdGeometry = base.hasScrfdGeometry
+            hasScrfdGeometry = base.hasScrfdGeometry,
+            fromSmallScenicHeadRescue = kept.fromSmallScenicHeadRescue && dup.fromSmallScenicHeadRescue
         )
     }
 
@@ -11338,14 +11356,23 @@ class SmartRecognitionManager(
         val missingChildBoxes = if (isPureAnimalOrDocScene) emptyList() else nearbyChildBoxes.filterNot { box ->
             preTileMerged.any { PersonMemoryEngine.computeIoU(it.toNormalizedBox(baseW, baseH), box) >= 0.20f }
         }
-        val hasUnmatchedScenePersons = sceneOverview != null &&
-            SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+        val allowSmallScenicHeadRescue = sceneOverview != null &&
+            (forceDeepRescue || sceneOverview.persons.size <= 5)
+        val preTileUnmatchedHeadTiles = if (sceneOverview != null) {
+            SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
                 persons = sceneOverview.persons,
                 existingFaceBoxes = preTileMerged.map { it.toNormalizedBox(baseW, baseH) },
                 imageWidth = baseBitmap.width,
                 imageHeight = baseBitmap.height,
-                maxTiles = 4
-            ).isNotEmpty()
+                maxTiles = if (forceDeepRescue) 8 else 6,
+                allowSmallScenicPersons = allowSmallScenicHeadRescue,
+                allowCrowdedRescan = forceDeepRescue
+            )
+        } else {
+            emptyList()
+        }
+        val hasUnmatchedScenePersons = preTileUnmatchedHeadTiles.isNotEmpty()
+        val hasSmallScenicUnmatchedPersons = preTileUnmatchedHeadTiles.any { it.isSmallScenicRescue }
         val hasBorderTouchingPerson = sceneOverview?.persons?.any {
             it.score >= 0.35f && (it.box.left <= 0.03f || it.box.right >= 0.97f)
         } == true
@@ -11381,7 +11408,11 @@ class SmartRecognitionManager(
                 item = item,
                 minRequiredLongEdge = maxOf(baseBitmap.width, baseBitmap.height) + 64,
                 allowAnyOnlineDrive = forceDeepRescue,
-                maxCachedDimension = if (denseSmallGroup) INTERACTIVE_RESCAN_MAX_DIM_PX else GROUP_HI_RES_SCAN_DIMENSION_PX
+                maxCachedDimension = if (forceDeepRescue || denseSmallGroup || hasSmallScenicUnmatchedPersons) {
+                    INTERACTIVE_RESCAN_MAX_DIM_PX
+                } else {
+                    GROUP_HI_RES_SCAN_DIMENSION_PX
+                }
             )
         } else {
             null
@@ -11790,21 +11821,28 @@ class SmartRecognitionManager(
         // detected face (or the empty side of a hugging couple box), upscales to >=420px, and runs
         // ML Kit + BlazeFace + shadow-lift rescue! Catches backlit beach faces & downward-looking people!
         if (sceneOverview != null && sceneOverview.persons.isNotEmpty()) {
-            val headTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTiles(
+            val headTiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
                 persons = sceneOverview.persons,
                 existingFaceBoxes = merged.map { it.toNormalizedBox(imgW, imgH) },
                 imageWidth = workBitmap.width,
                 imageHeight = workBitmap.height,
-                maxTiles = if (sceneOverview.persons.size >= 6) 12 else 6
+                maxTiles = if (forceDeepRescue) 10 else if (sceneOverview.persons.size >= 6) 12 else 6,
+                allowSmallScenicPersons = allowSmallScenicHeadRescue,
+                allowCrowdedRescan = forceDeepRescue
             )
             if (headTiles.isNotEmpty()) {
                 val headRescued = ArrayList<FaceEmbeddingEngine.DetectedFaceCandidate>(headTiles.size * 2)
-                for (hTile in headTiles) {
+                for (hSpec in headTiles) {
+                    val hTile = hSpec.tile
                     val rawHead = runCatching {
                         Bitmap.createBitmap(workBitmap, hTile.left, hTile.top, hTile.width, hTile.height)
                     }.getOrNull() ?: continue
                     val minSide = minOf(rawHead.width, rawHead.height)
-                    val up = if (minSide in 64 until 420) (440f / minSide.toFloat()).coerceIn(1.2f, 3.0f) else 1f
+                    val targetMinPx = if (hSpec.isSmallScenicRescue) 520f else 440f
+                    val maxUp = if (hSpec.isSmallScenicRescue) 4.0f else 3.0f
+                    val up = if (minSide in 48 until targetMinPx.toInt()) {
+                        (targetMinPx / minSide.toFloat()).coerceIn(1.2f, maxUp)
+                    } else 1f
                     val headBmp = if (up > 1.05f) {
                         runCatching {
                             Bitmap.createScaledBitmap(
@@ -11909,7 +11947,8 @@ class SmartRecognitionManager(
                                     nose = unscaled.nose?.let { FaceClusteringEngine.Point2D(it.x + hTile.left, it.y + hTile.top) },
                                     mouthLeft = unscaled.mouthLeft?.let { FaceClusteringEngine.Point2D(it.x + hTile.left, it.y + hTile.top) },
                                     mouthRight = unscaled.mouthRight?.let { FaceClusteringEngine.Point2D(it.x + hTile.left, it.y + hTile.top) },
-                                    mouthBottom = unscaled.mouthBottom?.let { FaceClusteringEngine.Point2D(it.x + hTile.left, it.y + hTile.top) }
+                                    mouthBottom = unscaled.mouthBottom?.let { FaceClusteringEngine.Point2D(it.x + hTile.left, it.y + hTile.top) },
+                                    fromSmallScenicHeadRescue = hSpec.isSmallScenicRescue
                                 )
                             )
                         }
@@ -13102,6 +13141,7 @@ class SmartRecognitionManager(
                 if (salienceResult.isNonCameraClutterPhoto && pf.positiveAnchor == null) return@map pf
                 val needsTorsoForMatching = pf.positiveAnchor != null ||
                     !pf.isBackgroundPasserby ||
+                    (pf.fromSmallScenicHeadRescue && isReadableSmallScenicRescueForKnownOrOutfit(pf)) ||
                     isReadableBackgroundPasserbyForKnownMatch(
                         box = pf.box,
                         sharpnessScore = pf.sharpnessScore,
@@ -13114,7 +13154,7 @@ class SmartRecognitionManager(
                 val cand = candidates.getOrNull(pf.faceIndex) ?: return@map pf
                 val matchedPerson = matchedPersonByFaceIdx[pf.faceIndex]?.person
                 val origSideProfile = gate1SideProfileByIdx[pf.faceIndex] ?: pf.isSideProfileOnly
-                val wantDeepBodyReId = shouldExtractDeepBodyReId(
+                val wantDeepBodyReId = (pf.fromSmallScenicHeadRescue || shouldExtractDeepBodyReId(
                     isVideo = item.isVideo,
                     mediaProvenance = effectiveMediaProvenance,
                     absEulerY = kotlin.math.abs(cand.eulerY),
@@ -13123,7 +13163,8 @@ class SmartRecognitionManager(
                     rawFeatureNorm = pf.rawFeatureNorm,
                     isSideProfileOnly = origSideProfile,
                     faceRelWidth = pf.box.width
-                ) && (personBodyReIdEngine.isAvailable || petVisualEngine.isDinoSmallInstalled)
+                )) && !item.isVideo && effectiveMediaProvenance != FaceClusteringEngine.MediaProvenance.NON_CAMERA_CLUTTER &&
+                    (personBodyReIdEngine.isAvailable || petVisualEngine.isDinoSmallInstalled)
                 val wantHeadAndShoulders = wantDeepBodyReId &&
                     matchedPerson != null &&
                     pf.box.width >= 0.055f &&
@@ -14593,7 +14634,8 @@ class SmartRecognitionManager(
                     jurySemanticVec = jurySemanticVec,
                     meshMouthCornerLift = meshMouthCornerLift,
                     horizEdgeAcuity = visualHorizEdgeAcuity,
-                    vertEdgeAcuity = visualVertEdgeAcuity
+                    vertEdgeAcuity = visualVertEdgeAcuity,
+                    fromSmallScenicHeadRescue = cand.fromSmallScenicHeadRescue
                 )
             )
     }
@@ -17330,21 +17372,56 @@ class SmartRecognitionManager(
                     isAnonymousCrowd = false
                 )
             }
+            val scenicInput = salienceInputs.firstOrNull { it.index == pf.faceIndex }
+            val scenicGaze = neuralGazeByFaceIdx[pf.faceIndex]?.first ?: scenicInput?.cameraEyeContactScore ?: -1f
+            val scenicKnownPrior = (scenicInput?.knownCompanionPrior ?: 0f) >= 0.70f
+            val scenicRescueForegroundQualified = pf.fromSmallScenicHeadRescue &&
+                qualifiesSmallScenicRescuedFaceAsForeground(
+                    confirmedFace = pf.confirmedFace,
+                    isUnclearBlurryOnly = pf.isUnclearBlurryOnly,
+                    isSideProfileOnly = pf.isSideProfileOnly,
+                    scrfdConfidence = pf.scrfdConfidence,
+                    juryRealHumanProb = pf.juryRealHumanProb,
+                    rawFeatureNorm = pf.rawFeatureNorm,
+                    absEulerY = pf.absEulerY,
+                    cameraEyeContactScore = scenicGaze,
+                    smilingProb = pf.smilingProb,
+                    scenePersonCount = scenePersonCount,
+                    isCrowdOrClutterOrPrint = isAnonymousCrowdSceneCue || isNonCameraClutterPhoto || isPrintedPortraitLayout || isStagePerformerSceneCue,
+                    isKnownOrCompanionPrior = scenicKnownPrior
+                )
+            val scenicRescueStrictBystander = pf.fromSmallScenicHeadRescue && !userExplicit && !scenicRescueForegroundQualified
+            if (scenicRescueForegroundQualified) {
+                adjustedSalienceByFaceIdx[pf.faceIndex]?.let { cur ->
+                    adjustedSalienceByFaceIdx[pf.faceIndex] = cur.copy(
+                        tier = FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT,
+                        isDistantBystander = false,
+                        isAnonymousCrowd = false
+                    )
+                }
+            } else if (scenicRescueStrictBystander) {
+                adjustedSalienceByFaceIdx[pf.faceIndex]?.let { cur ->
+                    adjustedSalienceByFaceIdx[pf.faceIndex] = cur.copy(
+                        tier = FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+                        isDistantBystander = true
+                    )
+                }
+            }
             val decision = adjustedSalienceByFaceIdx[pf.faceIndex]
-            val isVerifiedSeatedPeer = isFamilyDiningMember ||
+            val isVerifiedSeatedPeer = !scenicRescueStrictBystander && (isFamilyDiningMember ||
                 (decision?.isDistantBystander != true && pf.faceIndex in seatedPeerIds && pf.confirmedFace &&
                     pf.isFlagshipR50OrR100 && pf.scrfdConfidence >= 0.72f && pf.juryRealHumanProb >= 0.58f &&
-                    pf.minSidePx >= 34f)
+                    pf.minSidePx >= 34f))
             val recoverSeatedPeer = isVerifiedSeatedPeer &&
                 (decision?.tier == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY || pf.isSideProfileOnly)
-            val recoverCroppedDiningProfile = !srsStronglyVetoed && seatedPeerIds.size >= 3 && pf.isSideProfileOnly &&
+            val recoverCroppedDiningProfile = !scenicRescueStrictBystander && !srsStronglyVetoed && seatedPeerIds.size >= 3 && pf.isSideProfileOnly &&
                 !pf.isUnclearBlurryOnly && pf.confirmedFace && pf.isFlagshipR50OrR100 && pf.absEulerY <= 62f &&
                 pf.box.width >= 0.12f && (pf.box.left <= 0.02f || pf.box.right >= 0.98f) &&
                 pf.matchedPersonHeight >= 0.50f && pf.yoloPersonScore >= 0.70f && pf.scrfdConfidence >= 0.72f &&
                 pf.juryRealHumanProb >= 0.30f && pf.rawFeatureNorm >= 22f && pf.edgeAcuityScore >= 28f &&
                 pf.aiSubjectSaliency >= 0.75f && pf.aiDepthScore >= 0.65f
             val isPasserby = !userExplicit &&
-                (isNonCameraClutterPhoto || (!isVerifiedSeatedPeer && !recoverCroppedDiningProfile &&
+                (scenicRescueStrictBystander || isNonCameraClutterPhoto || (!scenicRescueForegroundQualified && !isVerifiedSeatedPeer && !recoverCroppedDiningProfile &&
                     decision?.tier == FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY))
             val promoteThreeQuarter = pf.isSideProfileOnly &&
                 FaceClusteringEngine.shouldPromoteCorroboratedThreeQuarterFace(
@@ -17512,12 +17589,12 @@ class SmartRecognitionManager(
                 recoverDiningProfile || recoverVerifiedPeer || showGroupProfile || showForegroundProfile ||
                 (borderClippedSelfieCompanion && !borderClippedLinkable) || probablePeer || compactPeer
             pf.copy(
-                isViewerOnlyRecovery = !secureGroupMember && !borderClippedLinkable && (pf.isViewerOnlyRecovery || showGroupProfile ||
+                isViewerOnlyRecovery = !scenicRescueStrictBystander && !secureGroupMember && !borderClippedLinkable && (pf.isViewerOnlyRecovery || showGroupProfile ||
                     showForegroundProfile || borderClippedSelfieCompanion || probablePeer || compactPeer ||
                     (isFamilyDiningMember && pf.isSideProfileOnly)),
-                isForegroundProfileRecovery = pf.isForegroundProfileRecovery || showForegroundProfile || borderClippedSelfieCompanion,
-                isBackgroundPasserby = isPasserby && !recoverVerifiedPeer && !showForegroundProfile &&
-                    !borderClippedSelfieCompanion && !probablePeer,
+                isForegroundProfileRecovery = !scenicRescueStrictBystander && (pf.isForegroundProfileRecovery || showForegroundProfile || borderClippedSelfieCompanion),
+                isBackgroundPasserby = scenicRescueStrictBystander || (isPasserby && !recoverVerifiedPeer && !showForegroundProfile &&
+                    !borderClippedSelfieCompanion && !probablePeer),
                 isSideProfileOnly = pf.isSideProfileOnly && !secureGroupMember && !promoteThreeQuarter &&
                     !recoverGroupProfile && !recoverDiningProfile && !isFamilyDiningMember && !borderClippedLinkable,
                 isUnclearBlurryOnly = (pf.isUnclearBlurryOnly && !recoverDiningShadow && !showForegroundProfile &&
@@ -17891,14 +17968,16 @@ class SmartRecognitionManager(
             // Skip matching tiny or blurry background crowd specks whose identity cannot be read
             // reliably; crisp, readable background faces STILL link to known people at high match!
             val matchableFaces = waveFaces.filter { pf ->
-                !pf.isDepictedIdentityOnly && (!pf.isBackgroundPasserby || isReadableBackgroundPasserbyForKnownMatch(
-                    box = pf.box,
-                    sharpnessScore = pf.sharpnessScore,
-                    edgeAcuityScore = pf.edgeAcuityScore,
-                    verifiedFaceMinSidePx = pf.readableBackgroundMinSidePx(),
-                    rawFeatureNorm = pf.rawFeatureNorm,
-                    meanLuma = pf.meanLuma
-                ))
+                !pf.isDepictedIdentityOnly && (!pf.isBackgroundPasserby ||
+                    (pf.fromSmallScenicHeadRescue && isReadableSmallScenicRescueForKnownOrOutfit(pf)) ||
+                    isReadableBackgroundPasserbyForKnownMatch(
+                        box = pf.box,
+                        sharpnessScore = pf.sharpnessScore,
+                        edgeAcuityScore = pf.edgeAcuityScore,
+                        verifiedFaceMinSidePx = pf.readableBackgroundMinSidePx(),
+                        rawFeatureNorm = pf.rawFeatureNorm,
+                        meanLuma = pf.meanLuma
+                    ))
             }
             if (matchableFaces.isEmpty()) return
             val humanCandidates = clusters.values
@@ -18046,14 +18125,14 @@ class SmartRecognitionManager(
                             }
                         }
                     } else null
-                } ?: if (pf.isMaskedOrHeavilyOccluded &&
+                } ?: if ((pf.isMaskedOrHeavilyOccluded || pf.fromSmallScenicHeadRescue) &&
                     !pf.ageBand.isYouth &&
                     pf.torsoDescriptor != null &&
                     FaceClusteringEngine.isDeepTorsoDescriptor(pf.torsoDescriptor)
                 ) {
-                    // Same-outing masked-face outfit linking: links ONLY to an already-existing
-                    // recurring/named person via strong deep body ("DVT1"/OSNet >= 0.80) + rival
-                    // margin (>= 0.09) + compatible upper-face (>= 0.28), strictly no-drift!
+                    // Same-outing masked-face & distant-scenic recognized-outfit linking: links ONLY
+                    // to an already-existing recurring/named person via strong deep body ("DVT1"/OSNet
+                    // >= 0.80) + rival margin (>= 0.09) + compatible face (>= 0.28), strictly no-drift!
                     FaceClusteringEngine.findBestMatchingSameOutingMaskedPerson(
                         faceEmbedding = pf.embedding,
                         faceTorsoDescriptor = pf.torsoDescriptor,
@@ -35162,10 +35241,11 @@ class SmartRecognitionManager(
                 (allowAnyOnlineDrive || networkMonitor.networkState.value.isUnmeteredWifi)
             ) {
                 fun fetchGroupUrl(link: String): Bitmap? {
-                    val hiResUrl = DriveConstants.resizeThumbnailLink(link, "=s1600")
-                    return fetchDriveScanBitmap(hiResUrl, skipAuth = false, maxDimPx = GROUP_HI_RES_SCAN_DIMENSION_PX)
+                    val sizeParam = if (allowAnyOnlineDrive && maxCachedDimension >= INTERACTIVE_RESCAN_MAX_DIM_PX) "=s2048" else "=s1600"
+                    val hiResUrl = DriveConstants.resizeThumbnailLink(link, sizeParam)
+                    return fetchDriveScanBitmap(hiResUrl, skipAuth = false, maxDimPx = maxCachedDimension)
                         ?: if (DriveThumbnailFetcher.isGoogleUserContentUrl(hiResUrl)) {
-                            fetchDriveScanBitmap(hiResUrl, skipAuth = true, maxDimPx = GROUP_HI_RES_SCAN_DIMENSION_PX)
+                            fetchDriveScanBitmap(hiResUrl, skipAuth = true, maxDimPx = maxCachedDimension)
                         } else {
                             null
                         }
@@ -38120,6 +38200,52 @@ class SmartRecognitionManager(
             }
 
             return SalientSoftGroupBlurRescueTier.NONE
+        }
+
+        private fun isReadableSmallScenicRescueForKnownOrOutfit(pf: PreparedPhotoFace): Boolean =
+            pf.confirmedFace &&
+                pf.box.isValidBox &&
+                pf.box.width >= 0.015f &&
+                pf.box.height >= 0.015f &&
+                pf.rawFeatureNorm >= 17.0f &&
+                pf.readableBackgroundMinSidePx() >= 18f &&
+                pf.sharpnessScore >= 4.5f
+
+        /**
+         * Strict subject gate for faces rescued exclusively by the relaxed small-scenic head-zoom
+         * pass (e.g. distant family posing in a canyon behind a foreground photographer).
+         *
+         * Prevents random passersby from entering People or Viewer unlinked boxes:
+         *  - Allows foreground promotion ONLY in non-crowd scenes (`<= 5` YOLO persons) when the
+         *    distant person is crisp, facing the camera (`|yaw| <= 22°`), and either looking
+         *    directly into the camera (`cameraEyeContactScore >= 0.52` or smiling at camera) OR
+         *    already matches a strong known-person/companion prior.
+         *  - Otherwise forces `isBackgroundPasserby = true`, so averted/walking passersby can ONLY
+         *    appear if they match an existing known person or recognized same-outing outfit!
+         */
+        internal fun qualifiesSmallScenicRescuedFaceAsForeground(
+            confirmedFace: Boolean,
+            isUnclearBlurryOnly: Boolean,
+            isSideProfileOnly: Boolean,
+            scrfdConfidence: Float,
+            juryRealHumanProb: Float,
+            rawFeatureNorm: Float,
+            absEulerY: Float,
+            cameraEyeContactScore: Float,
+            smilingProb: Float,
+            scenePersonCount: Int,
+            isCrowdOrClutterOrPrint: Boolean,
+            isKnownOrCompanionPrior: Boolean
+        ): Boolean {
+            if (isCrowdOrClutterOrPrint || scenePersonCount > 5) return false
+            if (!confirmedFace || isUnclearBlurryOnly || isSideProfileOnly) return false
+            if (scrfdConfidence < 0.72f || juryRealHumanProb < 0.65f || rawFeatureNorm < 17.5f) return false
+            if (absEulerY > 22f) return false
+            val looksIntoCamera = cameraEyeContactScore >= 0.52f ||
+                (smilingProb >= 0.45f && (cameraEyeContactScore < 0f || cameraEyeContactScore >= 0.42f))
+            val knownFacingCamera = isKnownOrCompanionPrior &&
+                (cameraEyeContactScore < 0f || cameraEyeContactScore >= 0.35f)
+            return looksIntoCamera || knownFacingCamera
         }
 
         internal fun isReadableBackgroundPasserbyForKnownMatch(

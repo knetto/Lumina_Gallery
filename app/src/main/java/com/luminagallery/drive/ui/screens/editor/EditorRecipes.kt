@@ -95,7 +95,9 @@ internal data class PhotoEditRecipe(
     val dehaze: Float = 0f,        // -1f..1f
     val vignette: Float = 0f,      // -1f..1f
     val grain: Float = 0f,         // 0f..1f
-    val fade: Float = 0f           // 0f..1f
+    val fade: Float = 0f,          // 0f..1f
+    val texture: Float = 0f,       // -1f..1f
+    val denoise: Float = 0f        // 0f..1f
 ) {
     val hasLightEdits: Boolean
         get() = abs(exposure) > 0.002f || abs(contrast) > 0.002f ||
@@ -118,10 +120,12 @@ internal data class PhotoEditRecipe(
     val hasDetailEdits: Boolean
         get() = abs(clarity) > 0.002f || sharpen > 0.002f ||
             abs(dehaze) > 0.002f || abs(vignette) > 0.002f ||
-            grain > 0.002f || fade > 0.002f
+            grain > 0.002f || fade > 0.002f ||
+            abs(texture) > 0.002f || denoise > 0.002f
 
     val hasSpatialEdits: Boolean
-        get() = abs(clarity) > 0.002f || sharpen > 0.002f || abs(dehaze) > 0.002f
+        get() = abs(clarity) > 0.002f || sharpen > 0.002f || abs(dehaze) > 0.002f ||
+            abs(texture) > 0.002f || denoise > 0.002f
 
     val isNeutral: Boolean
         get() = !hasLightEdits && !hasColorEdits && !hasHslEdits &&
@@ -192,6 +196,31 @@ internal val BUILT_IN_LOOKS: List<LookPreset> = listOf(
             vibrance = 0.12f,
             clarity = -0.14f
         )
+    ),
+    LookPreset(
+        id = "clean",
+        label = "Clean",
+        category = "Natural",
+        recipe = PhotoEditRecipe(exposure = 0.10f, contrast = 0.08f, highlights = -0.20f, shadows = 0.20f, whites = 0.10f, vibrance = 0.12f, texture = 0.10f)
+    ),
+    // Portrait
+    LookPreset(
+        id = "glow",
+        label = "Glow",
+        category = "Portrait",
+        recipe = PhotoEditRecipe(exposure = 0.12f, contrast = -0.06f, highlights = -0.18f, shadows = 0.16f, temperature = 0.08f, vibrance = 0.08f, clarity = -0.22f, texture = -0.18f, hsl = mapOf(HslBand.ORANGE to HslChannelShift(0.02f, -0.06f, 0.16f), HslBand.RED to HslChannelShift(0.04f, -0.08f, 0.08f)))
+    ),
+    LookPreset(
+        id = "peach",
+        label = "Peach",
+        category = "Portrait",
+        recipe = PhotoEditRecipe(exposure = 0.08f, shadows = 0.18f, highlights = -0.16f, temperature = 0.14f, tint = 0.08f, vibrance = 0.10f, hsl = mapOf(HslBand.ORANGE to HslChannelShift(-0.1f, -0.04f, 0.12f), HslBand.YELLOW to HslChannelShift(-0.18f, -0.14f, 0.06f)), grade = SplitToneGrade(20f, 0.1f, 30f, 0.12f, 0.2f))
+    ),
+    LookPreset(
+        id = "studio",
+        label = "Studio",
+        category = "Portrait",
+        recipe = PhotoEditRecipe(contrast = 0.16f, highlights = -0.12f, whites = 0.10f, blacks = -0.10f, vibrance = 0.06f, texture = -0.10f, sharpen = 0.16f, vignette = -0.16f, hsl = mapOf(HslBand.ORANGE to HslChannelShift(0f, -0.06f, 0.1f)))
     ),
     // Film
     LookPreset(
@@ -327,6 +356,49 @@ internal val BUILT_IN_LOOKS: List<LookPreset> = listOf(
             grain = 0.22f
         )
     ),
+    LookPreset(
+        id = "fresh_400",
+        label = "Fresh 400",
+        category = "Film",
+        recipe = PhotoEditRecipe(exposure = 0.14f, contrast = 0.06f, highlights = -0.20f, shadows = 0.18f, temperature = -0.06f, vibrance = 0.12f, hsl = mapOf(HslBand.GREEN to HslChannelShift(0.16f, -0.1f, 0.1f), HslBand.AQUA to HslChannelShift(-0.1f, -0.06f, 0.08f), HslBand.BLUE to HslChannelShift(-0.14f, -0.08f, 0.12f)), grade = SplitToneGrade(170f, 0.08f, 52f, 0.06f, 0.1f), grain = 0.12f)
+    ),
+    LookPreset(
+        id = "nineties",
+        label = "90s",
+        category = "Film",
+        recipe = PhotoEditRecipe(contrast = 0.10f, highlights = -0.10f, saturation = 0.06f, temperature = 0.10f, grade = SplitToneGrade(262f, 0.16f, 46f, 0.14f, 0f), fade = 0.22f, vignette = -0.14f, grain = 0.26f)
+    ),
+    LookPreset(
+        id = "instant",
+        label = "Instant",
+        category = "Film",
+        recipe = PhotoEditRecipe(exposure = 0.10f, contrast = -0.08f, highlights = -0.22f, saturation = -0.12f, grade = SplitToneGrade(200f, 0.18f, 48f, 0.18f, 0.1f), fade = 0.34f, vignette = -0.18f, grain = 0.12f)
+    ),
+    // Cinema
+    LookPreset(
+        id = "teal_orange",
+        label = "Teal & Orange",
+        category = "Cinema",
+        recipe = PhotoEditRecipe(contrast = 0.18f, highlights = -0.16f, shadows = 0.08f, vibrance = 0.12f, hsl = mapOf(HslBand.ORANGE to HslChannelShift(-0.04f, 0.16f, 0.04f), HslBand.AQUA to HslChannelShift(0f, 0.16f, -0.06f), HslBand.BLUE to HslChannelShift(-0.3f, 0.04f, -0.08f), HslBand.GREEN to HslChannelShift(0.24f, -0.24f, -0.06f)), grade = SplitToneGrade(188f, 0.24f, 34f, 0.18f, 0f), clarity = 0.10f)
+    ),
+    LookPreset(
+        id = "blockbuster",
+        label = "Blockbuster",
+        category = "Cinema",
+        recipe = PhotoEditRecipe(exposure = -0.06f, contrast = 0.28f, highlights = -0.22f, blacks = -0.16f, saturation = -0.16f, grade = SplitToneGrade(210f, 0.22f, 40f, 0.12f, -0.1f), clarity = 0.18f, vignette = -0.26f)
+    ),
+    LookPreset(
+        id = "neon",
+        label = "Neon",
+        category = "Cinema",
+        recipe = PhotoEditRecipe(contrast = 0.22f, highlights = -0.10f, temperature = -0.16f, tint = 0.18f, vibrance = 0.30f, hsl = mapOf(HslBand.MAGENTA to HslChannelShift(0f, 0.3f, 0.06f), HslBand.BLUE to HslChannelShift(0.08f, 0.24f, 0f), HslBand.PURPLE to HslChannelShift(0.06f, 0.24f, 0.04f)), grade = SplitToneGrade(268f, 0.24f, 318f, 0.14f, 0f))
+    ),
+    LookPreset(
+        id = "day_night",
+        label = "Moonlight",
+        category = "Cinema",
+        recipe = PhotoEditRecipe(exposure = -0.42f, contrast = 0.14f, highlights = -0.30f, temperature = -0.44f, saturation = -0.22f, grade = SplitToneGrade(222f, 0.3f, 206f, 0.12f, -0.1f), vignette = -0.28f)
+    ),
     // Mood
     LookPreset(
         id = "golden",
@@ -403,7 +475,56 @@ internal val BUILT_IN_LOOKS: List<LookPreset> = listOf(
             vignette = -0.20f
         )
     ),
+    LookPreset(
+        id = "sunset",
+        label = "Sunset",
+        category = "Mood",
+        recipe = PhotoEditRecipe(exposure = 0.04f, contrast = 0.10f, highlights = -0.26f, shadows = 0.12f, temperature = 0.28f, tint = 0.12f, vibrance = 0.22f, grade = SplitToneGrade(292f, 0.14f, 26f, 0.22f, 0.1f))
+    ),
+    LookPreset(
+        id = "pastel",
+        label = "Pastel",
+        category = "Mood",
+        recipe = PhotoEditRecipe(exposure = 0.20f, contrast = -0.22f, highlights = -0.18f, shadows = 0.26f, vibrance = 0.10f, saturation = -0.14f, clarity = -0.12f, grade = SplitToneGrade(216f, 0.1f, 336f, 0.1f, 0f), fade = 0.20f)
+    ),
+    LookPreset(
+        id = "autumn",
+        label = "Autumn",
+        category = "Mood",
+        recipe = PhotoEditRecipe(contrast = 0.12f, highlights = -0.20f, temperature = 0.18f, vibrance = 0.10f, hsl = mapOf(HslBand.GREEN to HslChannelShift(-0.6f, -0.12f, -0.06f), HslBand.YELLOW to HslChannelShift(-0.42f, 0.1f, -0.04f), HslBand.ORANGE to HslChannelShift(-0.1f, 0.16f, 0f)), grade = SplitToneGrade(24f, 0.1f, 42f, 0.12f, 0f))
+    ),
+    // Food & travel
+    LookPreset(
+        id = "tasty",
+        label = "Tasty",
+        category = "Food & travel",
+        recipe = PhotoEditRecipe(exposure = 0.12f, contrast = 0.14f, highlights = -0.14f, shadows = 0.14f, temperature = 0.10f, vibrance = 0.26f, hsl = mapOf(HslBand.RED to HslChannelShift(0f, 0.14f, 0.04f), HslBand.ORANGE to HslChannelShift(0f, 0.12f, 0.06f), HslBand.YELLOW to HslChannelShift(-0.06f, 0.1f, 0.04f)), texture = 0.20f, sharpen = 0.14f)
+    ),
+    LookPreset(
+        id = "beach",
+        label = "Beach",
+        category = "Food & travel",
+        recipe = PhotoEditRecipe(exposure = 0.16f, contrast = 0.08f, highlights = -0.24f, shadows = 0.16f, temperature = 0.06f, vibrance = 0.22f, hsl = mapOf(HslBand.AQUA to HslChannelShift(-0.1f, 0.24f, 0.08f), HslBand.BLUE to HslChannelShift(-0.16f, 0.14f, 0.04f)))
+    ),
+    LookPreset(
+        id = "alpine",
+        label = "Alpine",
+        category = "Food & travel",
+        recipe = PhotoEditRecipe(contrast = 0.16f, highlights = -0.30f, shadows = 0.14f, temperature = -0.08f, vibrance = 0.24f, hsl = mapOf(HslBand.BLUE to HslChannelShift(0f, 0.16f, -0.18f), HslBand.GREEN to HslChannelShift(0.06f, 0.1f, -0.06f)), clarity = 0.20f, dehaze = 0.22f)
+    ),
     // Mono
+    LookPreset(
+        id = "soft_mono",
+        label = "Soft Mono",
+        category = "Mono",
+        recipe = PhotoEditRecipe(exposure = 0.08f, contrast = -0.04f, highlights = -0.18f, shadows = 0.20f, saturation = -1f, clarity = -0.14f, fade = 0.12f)
+    ),
+    LookPreset(
+        id = "sepia",
+        label = "Sepia",
+        category = "Mono",
+        recipe = PhotoEditRecipe(contrast = 0.08f, saturation = -1f, grade = SplitToneGrade(32f, 0.26f, 42f, 0.24f, 0f), fade = 0.10f, vignette = -0.14f)
+    ),
     LookPreset(
         id = "silver_bw",
         label = "Silver B&W",
@@ -503,7 +624,9 @@ internal fun PhotoEditRecipe.combineWithLook(look: PhotoEditRecipe, strength: Fl
         dehaze = (dehaze + look.dehaze * s).coerceIn(-1f, 1f),
         vignette = (vignette + look.vignette * s).coerceIn(-1f, 1f),
         grain = (grain + look.grain * s).coerceIn(0f, 1f),
-        fade = (fade + look.fade * s).coerceIn(0f, 1f)
+        fade = (fade + look.fade * s).coerceIn(0f, 1f),
+        texture = (texture + look.texture * s).coerceIn(-1f, 1f),
+        denoise = (denoise + look.denoise * s).coerceIn(0f, 1f)
     )
 }
 

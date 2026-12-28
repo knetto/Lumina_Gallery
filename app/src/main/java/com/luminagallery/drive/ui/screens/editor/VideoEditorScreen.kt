@@ -2,19 +2,21 @@ package com.luminagallery.drive.ui.screens.editor
 
 import android.graphics.Bitmap
 import android.view.TextureView
+import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -33,9 +35,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -52,6 +54,9 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -69,37 +74,25 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private enum class VideoTab(val label: String, val icon: ImageVector) {
     CLIP("Clip", Icons.Rounded.ContentCut),
     ADJUST("Adjust", Icons.Rounded.Tune),
     LOOKS("Looks", Icons.Rounded.Palette),
-    CROP("Crop", Icons.Rounded.Crop)
+    CROP("Crop", Icons.Rounded.Crop),
+    SOUND("Sound", Icons.Rounded.MusicNote),
+    MARKUP("Markup", Icons.Rounded.Draw)
 }
 
-internal enum class VideoTone(
-    val label: String,
-    val icon: ImageVector,
-    val get: (PhotoEditRecipe) -> Float,
-    val set: (PhotoEditRecipe, Float) -> PhotoEditRecipe,
-    val limit: Float = 1f,
-    val oneSided: Boolean = false
-) {
-    EXPOSURE("Exposure", Icons.Rounded.Exposure, { it.exposure }, { r, v -> r.copy(exposure = v) }, limit = 2f),
-    CONTRAST("Contrast", Icons.Rounded.Contrast, { it.contrast }, { r, v -> r.copy(contrast = v) }),
-    HIGHLIGHTS("Highlights", Icons.Rounded.Brightness7, { it.highlights }, { r, v -> r.copy(highlights = v) }),
-    SHADOWS("Shadows", Icons.Rounded.Brightness4, { it.shadows }, { r, v -> r.copy(shadows = v) }),
-    WHITES("Whites", Icons.Rounded.BrightnessHigh, { it.whites }, { r, v -> r.copy(whites = v) }),
-    BLACKS("Blacks", Icons.Rounded.Brightness2, { it.blacks }, { r, v -> r.copy(blacks = v) }),
-    WARMTH("Warmth", Icons.Rounded.WbSunny, { it.temperature }, { r, v -> r.copy(temperature = v) }),
-    TINT("Tint", Icons.Rounded.Tonality, { it.tint }, { r, v -> r.copy(tint = v) }),
-    VIBRANCE("Vibrance", Icons.Rounded.AutoFixHigh, { it.vibrance }, { r, v -> r.copy(vibrance = v) }),
-    SATURATION("Saturation", Icons.Rounded.InvertColors, { it.saturation }, { r, v -> r.copy(saturation = v) }),
-    FADE("Fade", Icons.Rounded.Gradient, { it.fade }, { r, v -> r.copy(fade = v) }, oneSided = true)
-}
+/** What can be changed on moving pictures: everything that works pixel by pixel, and the vignette laid on top. */
+private val VIDEO_GROUPS = AdjustGroup.entries - AdjustGroup.DETAIL
+private val VIDEO_TONES = Tone.entries.filter { it.perPixel || it == Tone.VIGNETTE }
 
 private const val FILM_FRAMES = 12
 
@@ -136,11 +129,13 @@ fun VideoEditorScreen(
         }
     }
     val customJson by container.preferencesManager.customEditorPresetsJsonFlow.collectAsStateWithLifecycle(initialValue = "")
+    val favorites by container.preferencesManager.favoriteEditorLooksFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val scope = rememberCoroutineScope()
     val looks = remember(customJson) {
         val saved = decodeCustomPresetsJson(customJson).map { LookPreset(it.id, it.name, "Saved", it.recipe, isCustom = true) }
         // A look that only touches grain or sharpness would do nothing on a video.
         (listOf(BUILT_IN_LOOKS.first()) + saved + BUILT_IN_LOOKS.drop(1))
-            .filter { it.id == VideoEdits.ORIGINAL_LOOK || !videoColor(it.recipe).isNeutral }
+            .filter { it.id == VideoEdits.ORIGINAL_LOOK || !videoColor(it.recipe).isNeutral || it.recipe.vignette != 0f }
     }
 
     when (val state = load) {
@@ -164,6 +159,9 @@ fun VideoEditorScreen(
                 frames = frames,
                 looks = looks,
                 private = private,
+                favorites = favorites,
+                onFavorite = { id -> scope.launch { container.preferencesManager.toggleFavoriteEditorLook(id) } },
+                onMusic = engine::openMusic,
                 onPhoto = { at, edits, color -> engine.savePhoto(state.source, at, edits, color) },
                 onSave = { edits, color, quality, plan, progress -> engine.save(state.source, edits, color, quality, plan, progress) },
                 onGalleryChanged = { container.localMediaRepository.notifyPermissionChanged() },
@@ -211,7 +209,10 @@ internal fun VideoEditorContent(
     onSave: suspend (VideoEdits, PhotoEditRecipe, VideoQuality, VideoSavePlan, (Float?) -> Unit) -> String,
     onGalleryChanged: () -> Unit,
     onSavedAndClose: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    favorites: List<String> = emptyList(),
+    onFavorite: (String) -> Unit = {},
+    onMusic: suspend (Uri) -> MusicTrack = { throw IOException("Music isn't available here") }
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -224,7 +225,10 @@ internal fun VideoEditorContent(
     var undo by remember(source) { mutableStateOf<List<VideoEdits>>(emptyList()) }
     var redo by remember(source) { mutableStateOf<List<VideoEdits>>(emptyList()) }
     var tab by remember { mutableStateOf(VideoTab.CLIP) }
-    var tone by remember { mutableStateOf(VideoTone.EXPOSURE) }
+    var group by remember { mutableStateOf(AdjustGroup.LIGHT) }
+    var dockOpen by remember { mutableStateOf(true) }
+    var cropTouch by remember { mutableStateOf(CropTouch.NONE) }
+    val markupState = remember { MarkupState() }
     var dialing by remember { mutableStateOf(false) }
     var aligning by remember { mutableStateOf(false) }
     var comparing by remember { mutableStateOf(false) }
@@ -235,7 +239,8 @@ internal fun VideoEditorContent(
     var job by remember { mutableStateOf<Job?>(null) }
 
     val color = remember(edits.recipe, edits.lookId, edits.lookStrength, looks) { edits.color(looks) }
-    val changed = !color.isNeutral || edits.hasGeometry || edits.hasSpeed || edits.hasSound || edits.isTrimmed(source.durationMs)
+    val changed = !color.isNeutral || edits.hasGeometry || edits.hasSpeed || edits.hasSound || edits.isTrimmed(source.durationMs) ||
+        edits.music != null || edits.markup.isNotEmpty()
     val tick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
 
     fun checkpoint() {
@@ -293,6 +298,7 @@ internal fun VideoEditorContent(
     BackHandler {
         when {
             busy != null -> job?.cancel()
+            tab == VideoTab.MARKUP && edits.markup.any { it.id == markupState.selected } -> markupState.selected = null
             else -> close()
         }
     }
@@ -303,7 +309,8 @@ internal fun VideoEditorContent(
     }
 
     // Keep the player in step with the edits.
-    LaunchedEffect(preview, edits.startMs, edits.endMs) { preview?.setClip(edits.startMs, edits.endMs) }
+    LaunchedEffect(preview, edits.kept) { preview?.setKept(edits.kept) }
+    LaunchedEffect(preview, edits.music, edits.musicVolume, edits.speed) { preview?.setMusic(edits.music, edits.musicVolume) }
     LaunchedEffect(preview, edits.volume, edits.speed) { preview?.setSound(edits.volume, edits.speed) }
     val shownColor by rememberUpdatedState(if (comparing) PhotoEditRecipe() else color)
     LaunchedEffect(preview, preview?.player) {
@@ -339,9 +346,11 @@ internal fun VideoEditorContent(
     }
     val chrome by animateFloatAsState(if (dialing) 0f else 1f, tween(if (dialing) 120 else 240), label = "videoChrome")
 
+    // The caption editor brings its own buttons.
+    val notTyping by animateFloatAsState(if (markupState.typing != null) 0f else 1f, tween(160), label = "notTyping")
     val topBar: @Composable () -> Unit = {
         Row(
-            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 6.dp, vertical = 4.dp).graphicsLayer { alpha = chrome },
+            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 6.dp, vertical = 4.dp).graphicsLayer { alpha = chrome * notTyping },
             verticalAlignment = Alignment.CenterVertically
         ) {
             EditorAction(Icons.Rounded.Close, "Close editor", onClick = ::close)
@@ -375,22 +384,45 @@ internal fun VideoEditorContent(
         }
     }
 
+    val pickMusic = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) scope.launch {
+            try {
+                val track = onMusic(uri)
+                change(edits.copy(music = track))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                snackbar.showSnackbar(e.message ?: "This sound file can't be used")
+            }
+        }
+    }
+
     val canvas: @Composable (Modifier) -> Unit = { area ->
         VideoCanvas(
             area = area, source = source, preview = preview,
-            edits = if (comparing) edits.copy(crop = CropRectNorm(), straighten = 0f) else edits,
+            edits = if (comparing) edits.copy(crop = CropRectNorm(), straighten = 0f, markup = emptyList()) else edits,
+            vignette = if (comparing) 0f else color.vignette,
             cropping = tab == VideoTab.CROP && !comparing,
-            instant = dialing, aligning = aligning,
-            onCropStart = ::checkpoint,
-            onCrop = { edits = edits.copy(crop = it) }
+            instant = dialing, aligning = aligning, touch = cropTouch,
+            onCropStart = ::checkpoint, onTouch = { cropTouch = it },
+            onCrop = { edits = edits.copy(crop = it) },
+            markup = markupState, drawing = tab == VideoTab.MARKUP && !comparing,
+            onMarkup = { change(edits.copy(markup = it)) }
         )
     }
 
     val timeline: @Composable () -> Unit = {
         Column(Modifier.graphicsLayer { alpha = chrome }) {
             var resume by remember { mutableStateOf(false) }
-            VideoTimeline(
-                frames = frames, durationMs = source.durationMs, startMs = edits.startMs, endMs = edits.endMs,
+            if (tab != VideoTab.CLIP) VideoScrubber(
+                parts = edits.parts, positionMs = { preview?.positionMs ?: edits.startMs },
+                playing = preview?.playing == true, enabled = busy == null,
+                onPlay = { preview?.toggle(); tick() },
+                onGrab = { resume = preview?.playing == true; preview?.pause() },
+                onMove = { preview?.seek(it) },
+                onRelease = { if (resume) preview?.play() }
+            ) else VideoTimeline(
+                frames = frames, durationMs = source.durationMs, startMs = edits.startMs, endMs = edits.endMs, parts = edits.parts,
                 positionMs = { preview?.positionMs ?: edits.startMs },
                 playing = preview?.playing == true, enabled = busy == null,
                 onPlay = { preview?.toggle(); tick() },
@@ -417,10 +449,15 @@ internal fun VideoEditorContent(
 
     val dock: @Composable (Modifier, androidx.compose.ui.unit.Dp) -> Unit = { area, limit ->
         Column(
-            area.clip(EditorDockShape).background(EditorPanelBg).border(1.dp, EditorHairline, EditorDockShape).navigationBarsPadding()
+            area.graphicsLayer { alpha = notTyping }.clip(EditorDockShape).background(EditorPanelBg).border(1.dp, EditorHairline, EditorDockShape).navigationBarsPadding()
         ) {
+            Box(Modifier.graphicsLayer { alpha = chrome }) { DockGrip(dockOpen) { dockOpen = it } }
             timeline()
-            AnimatedContent(
+            AnimatedVisibility(
+                dockOpen, enter = expandVertically(editorSpring(), expandFrom = Alignment.Top) + fadeIn(tween(180)),
+                exit = shrinkVertically(editorSpring(), shrinkTowards = Alignment.Top) + fadeOut(tween(100)),
+                modifier = Modifier.weight(1f, fill = false)
+            ) { AnimatedContent(
                 tab,
                 transitionSpec = {
                     (fadeIn(tween(200, delayMillis = 60)) + slideInVertically(editorSpring()) { it / 10 })
@@ -430,53 +467,68 @@ internal fun VideoEditorContent(
                 contentAlignment = Alignment.BottomCenter, label = "videoDock"
             ) { page ->
                 Column(
-                    Modifier.fillMaxWidth().heightIn(max = limit).verticalScroll(rememberScrollState()).padding(top = 6.dp, bottom = 4.dp),
+                    Modifier.fillMaxWidth().heightIn(max = if (page == VideoTab.ADJUST) limit - 38.dp else limit).verticalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     when (page) {
-                        VideoTab.CLIP -> ClipPage(source, edits, ::checkpoint, { edits = it }, ::change)
+                        VideoTab.CLIP -> ClipPage(source, edits, { preview?.positionMs ?: edits.startMs }, ::change)
+                        VideoTab.SOUND -> SoundPage(
+                            source, edits, ::checkpoint, { edits = it }, ::change, onPick = { runCatching { pickMusic.launch("audio/*") } }
+                        )
                         VideoTab.ADJUST -> {
-                            val value = tone.get(edits.recipe)
-                            PrecisionRulerDial(
-                                label = tone.label, value = value,
-                                range = if (tone.oneSided) 0f..tone.limit else -tone.limit..tone.limit,
-                                step = if (tone.limit > 1f) 0.05f else 0.01f,
-                                valueFormatter = { v ->
-                                    if (tone == VideoTone.EXPOSURE) String.format(java.util.Locale.US, if (abs(v) < 0.005f) "0.00 EV" else "%+.2f EV", v)
-                                    else (v * 100f).roundToInt().let { if (it > 0 && !tone.oneSided) "+$it" else "$it" }
-                                },
-                                checkpoint = ::checkpoint,
-                                onDragStateChange = { dialing = it }
-                            ) { edits = edits.copy(recipe = tone.set(edits.recipe, it)) }
-                            LazyRow(contentPadding = PaddingValues(horizontal = 10.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                item {
-                                    val auto = automatic
-                                    val on = auto != null && edits.recipe == auto
-                                    RingToolButton(
-                                        "Auto", Icons.Rounded.AutoAwesome, on, if (on) 1f else 0f,
-                                        onSelect = { if (auto != null) change(edits.copy(recipe = if (on) PhotoEditRecipe() else auto)) },
-                                        onReset = { change(edits.copy(recipe = PhotoEditRecipe())) }
-                                    )
-                                }
-                                items(VideoTone.entries) { t ->
-                                    RingToolButton(
-                                        t.label, t.icon, t == tone, t.get(edits.recipe) / t.limit,
-                                        onSelect = { tone = t },
-                                        onReset = { change(edits.copy(recipe = t.set(edits.recipe, 0f))) }
-                                    )
-                                }
-                            }
+                            val auto = automatic
+                            val on = auto != null && edits.recipe == auto
+                            AdjustPanel(
+                                recipe = edits.recipe, tones = VIDEO_TONES, groups = VIDEO_GROUPS,
+                                group = group,
+                                autoOn = on, onAuto = { if (auto != null) change(edits.copy(recipe = if (on) PhotoEditRecipe() else auto)) },
+                                histogram = null, checkpoint = ::checkpoint, onDialing = { dialing = it },
+                                onChange = { edits = edits.copy(recipe = it) }
+                            )
                         }
-                        VideoTab.LOOKS -> LooksPage(edits, looks, lookThumbs, sample, chrome, ::checkpoint, { dialing = it }, { edits = it }, ::change)
-                        VideoTab.CROP -> CropPage(source, edits, ::checkpoint, { dialing = it; aligning = it }, { edits = it }, ::change)
+                        VideoTab.LOOKS -> LooksPanel(
+                            looks = looks, thumbs = lookThumbs, fallback = sample, activeId = edits.lookId, strength = edits.lookStrength,
+                            favorites = favorites, checkpoint = ::checkpoint, onDialing = { dialing = it }, onFavorite = onFavorite,
+                            onStrength = { edits = edits.copy(lookStrength = it) }, onDelete = null
+                        ) { look ->
+                            change(edits.copy(lookId = look.id, lookStrength = if (edits.lookStrength <= 0.01f) 1f else edits.lookStrength))
+                        }
+                        VideoTab.CROP -> CropPanel(
+                            angle = { edits.straighten }, kinds = listOf(AngleKind.STRAIGHTEN),
+                            onAngle = { _, value -> edits = edits.copy(straighten = value) },
+                            aspect = edits.aspect, landscape = edits.landscape,
+                            onAspect = { aspect, landscape ->
+                                val full = VideoGeometry.oriented(source.size, edits)
+                                val crop = cropForAspect(aspect, landscape, full.width.toFloat() / full.height)
+                                change(edits.copy(aspect = aspect, landscape = landscape, crop = crop ?: edits.crop))
+                            },
+                            edited = edits.hasGeometry, mirrored = edits.mirrored, checkpoint = ::checkpoint,
+                            onDialing = { dialing = it; aligning = it }, onAuto = null,
+                            onLeft = { change(edits.turnedCounterclockwise()) }, onRight = { change(edits.turnedClockwise()) },
+                            onMirror = { change(edits.flipped()) }, onFlip = null,
+                            onReset = { change(edits.unshaped(source.size.width > source.size.height)) }
+                        )
+                        VideoTab.MARKUP -> Column(
+                            Modifier.fillMaxWidth().animateContentSize(editorSpring()), verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            MarkupPanel(edits.markup, markupState, offerBlur = false, checkpoint = ::checkpoint) { edits = edits.copy(markup = it) }
+                        }
                     }
                 }
+            } }
+            AnimatedVisibility(
+                tab == VideoTab.ADJUST && dockOpen, Modifier.graphicsLayer { alpha = chrome },
+                enter = expandVertically(editorSpring()) + fadeIn(tween(180)), exit = shrinkVertically(editorSpring()) + fadeOut(tween(100))
+            ) {
+                AdjustTabs(VIDEO_GROUPS, group, edits.recipe) { group = it }
             }
             EditorTabBar(
                 tabs = VideoTab.entries.map { t ->
                     DockTab(
                         t, t.label, t.icon, edited = when (t) {
-                            VideoTab.CLIP -> edits.isTrimmed(source.durationMs) || edits.hasSpeed || edits.hasSound
+                            VideoTab.CLIP -> edits.isTrimmed(source.durationMs) || edits.hasSpeed
+                            VideoTab.SOUND -> edits.hasSound || edits.music != null
+                            VideoTab.MARKUP -> edits.markup.isNotEmpty()
                             VideoTab.ADJUST -> !edits.recipe.isNeutral
                             VideoTab.LOOKS -> edits.lookId != VideoEdits.ORIGINAL_LOOK
                             VideoTab.CROP -> edits.hasGeometry
@@ -485,7 +537,9 @@ internal fun VideoEditorContent(
                 },
                 selected = tab, modifier = Modifier.graphicsLayer { alpha = chrome }
             ) {
-                if (it != tab) tick()
+                tick()
+                dockOpen = it != tab || !dockOpen
+                markupState.selected = null
                 tab = it
             }
         }
@@ -494,7 +548,7 @@ internal fun VideoEditorContent(
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val wide = maxWidth > maxHeight * 1.15f && maxWidth >= 600.dp
-            val limit = if (wide) maxHeight * 0.5f else maxHeight * 0.36f
+            val limit = if (wide) maxHeight * 0.5f else maxHeight * 0.4f
             Column(Modifier.fillMaxSize()) {
                 topBar()
                 if (wide) {
@@ -510,8 +564,13 @@ internal fun VideoEditorContent(
                 }
             }
         }
+        CaptionEditor(markupState) { label, id ->
+            val next = edits.markup.withCaption(label, id)
+            change(edits.copy(markup = next))
+            markupState.selected = (id ?: next.lastOrNull()?.id).takeIf { label.text.isNotBlank() }
+        }
         busy?.let { title -> EditorBusyOverlay(title, progress) { job?.cancel() } }
-        LuminaSnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 240.dp))
+        LuminaSnackbarHost(snackbar, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 60.dp))
     }
 
     if (showSave) {
@@ -580,30 +639,47 @@ private fun VideoCanvas(
     source: VideoSource,
     preview: VideoPreview?,
     edits: VideoEdits,
+    vignette: Float,
     cropping: Boolean,
     instant: Boolean,
     aligning: Boolean,
+    touch: CropTouch,
     onCropStart: () -> Unit,
-    onCrop: (CropRectNorm) -> Unit
+    onTouch: (CropTouch) -> Unit,
+    onCrop: (CropRectNorm) -> Unit,
+    markup: MarkupState,
+    drawing: Boolean,
+    onMarkup: (List<MarkupItem>) -> Unit
 ) {
     val density = LocalDensity.current
     BoxWithConstraints(area.padding(horizontal = 8.dp, vertical = 4.dp)) {
-        // Room for the crop handles to be grabbed at the very edge.
-        val margin = with(density) { if (cropping) 14.dp.toPx() else 0f }
         val viewW = constraints.maxWidth.toFloat()
         val viewH = constraints.maxHeight.toFloat()
-        val place = VideoGeometry.placement(
-            source.size, edits, (viewW - 2 * margin).coerceAtLeast(1f), (viewH - 2 * margin).coerceAtLeast(1f), whole = cropping
+        val full = VideoGeometry.oriented(source.size, edits)
+        val ratio = full.width.toFloat() / full.height
+        val view = rememberPictureView(
+            PictureView(edits.crop, if (cropping) with(density) { CROP_MARGIN.toPx() } else 0f), touch, edits.turns to edits.mirrored
         )
-        val spec = if (instant) snap<Float>() else editorSpring()
-        val scale by animateFloatAsState(place.scale, spec, label = "scale")
-        val degrees by animateFloatAsState(place.degrees, spec, label = "degrees")
-        val turn by animateFloatAsState(place.turnDegrees, spec, label = "turn")
-        val mirror by animateFloatAsState(place.mirror, spec, label = "mirror")
-        val shiftX by animateFloatAsState(place.shiftX, spec, label = "shiftX")
-        val shiftY by animateFloatAsState(place.shiftY, spec, label = "shiftY")
-        val width by animateFloatAsState(place.width, spec, label = "width")
-        val height by animateFloatAsState(place.height, spec, label = "height")
+        val place = VideoGeometry.placement(
+            source.size, edits.copy(crop = view.part),
+            (viewW - 2 * view.margin).coerceAtLeast(1f), (viewH - 2 * view.margin).coerceAtLeast(1f), whole = false
+        )
+        val picture = view.rect(viewW, viewH, ratio)
+        val visible = if (cropping) picture else edits.crop.inside(picture)
+
+        val degrees by animateFloatAsState(place.degrees, if (instant) snap() else editorSpring(), label = "degrees")
+        val turn by animateFloatAsState(place.turnDegrees, editorSpring(), label = "turn")
+        val mirror by animateFloatAsState(place.mirror, editorSpring(), label = "mirror")
+        // How much of a quarter turn is still to go. The video starts from the size it just had.
+        val left = place.turnDegrees - turn
+        val turned = (abs(left) / 90f).coerceIn(0f, 1f)
+        val before = if (visible.width > 1f && visible.height > 1f) min(viewW / visible.height, viewH / visible.width) else 1f
+        val settle = 1f + (before - 1f) * turned
+        val away = Math.toRadians(-left.toDouble())
+        val shiftX = ((place.shiftX * cos(away) - place.shiftY * sin(away)) * settle).toFloat()
+        val shiftY = ((place.shiftX * sin(away) + place.shiftY * cos(away)) * settle).toFloat()
+        val width = visible.width + (visible.height * before - visible.width) * turned
+        val height = visible.height + (visible.width * before - visible.height) * turned
 
         // The video surface keeps one size. Resizing it on every animation frame would make it flicker.
         val base = remember(source) {
@@ -616,17 +692,20 @@ private fun VideoCanvas(
                     contentDescription = "Video preview"
                     if (!cropping) onClick("Play or pause") { preview?.toggle(); true }
                 }
-                .pointerInput(cropping, preview) {
-                    if (cropping) return@pointerInput
+                .pointerInput(cropping, drawing, preview) {
+                    if (cropping || drawing) return@pointerInput
                     awaitEachGesture {
                         awaitFirstDown()
                         if (waitForUpOrCancellation() != null) preview?.toggle()
                     }
                 }
                 .drawWithContent {
-                    val left = (size.width - width) / 2f
-                    val top = (size.height - height) / 2f
-                    clipRect(left, top, left + width, top + height) { this@drawWithContent.drawContent() }
+                    if (cropping) this@drawWithContent.drawContent()
+                    else {
+                        val x = (size.width - width) / 2f
+                        val y = (size.height - height) / 2f
+                        clipRect(x, y, x + width, y + height) { this@drawWithContent.drawContent() }
+                    }
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -639,7 +718,7 @@ private fun VideoCanvas(
                 }
             ) {
                 val inner = Modifier.fillMaxSize().graphicsLayer {
-                    val zoom = scale * source.size.width / base.width
+                    val zoom = place.scale * settle * source.size.width / base.width
                     rotationZ = turn
                     scaleX = zoom
                     scaleY = zoom
@@ -655,19 +734,30 @@ private fun VideoCanvas(
             }
         }
 
-        if (cropping && viewW > 40f && viewH > 40f) {
-            val left = (viewW - place.width) / 2f
-            val top = (viewH - place.height) / 2f
-            val full = VideoGeometry.oriented(source.size, edits)
-            CropOverlay(
-                imgRect = Rect(left, top, left + place.width, top + place.height),
-                crop = edits.crop, imageWidth = full.width, imageHeight = full.height,
-                aspect = edits.aspect, landscape = edits.landscape, aligning = aligning,
-                onDragStart = onCropStart, onCrop = onCrop
+        if (turned < 0.02f && visible.width > 1f) {
+            val shade = remember(vignette, full, edits.crop) {
+                vignetteLayer(
+                    vignette, ((edits.crop.right - edits.crop.left) * full.width).roundToInt(), ((edits.crop.bottom - edits.crop.top) * full.height).roundToInt()
+                )?.asImageBitmap()
+            }
+            if (shade != null) Canvas(Modifier.fillMaxSize()) {
+                val area = edits.crop.inside(picture)
+                drawImage(
+                    shade, dstOffset = IntOffset(area.left.roundToInt(), area.top.roundToInt()),
+                    dstSize = IntSize(area.width.roundToInt(), area.height.roundToInt())
+                )
+            }
+            if (edits.markup.isNotEmpty() || drawing) MarkupLayer(
+                edits.markup, markup, picture, visible, zoom = 1f, blurred = null, editable = drawing, onCommit = onMarkup
             )
         }
+        if (cropping && viewW > 40f && viewH > 40f) CropOverlay(
+            picture = picture, crop = edits.crop, imageWidth = full.width, imageHeight = full.height,
+            aspect = edits.aspect, landscape = edits.landscape, aligning = aligning,
+            onStart = onCropStart, onTouch = onTouch, onCrop = onCrop
+        )
         AnimatedVisibility(
-            preview?.playing != true && !cropping && !instant,
+            preview?.playing != true && !cropping && !instant && !drawing,
             Modifier.align(Alignment.Center), enter = fadeIn() + scaleIn(initialScale = 0.7f), exit = fadeOut() + scaleOut(targetScale = 1.2f)
         ) {
             Box(Modifier.size(64.dp).background(Color.Black.copy(alpha = 0.42f), CircleShape), contentAlignment = Alignment.Center) {
@@ -681,10 +771,33 @@ private fun VideoCanvas(
 private fun ClipPage(
     source: VideoSource,
     edits: VideoEdits,
-    checkpoint: () -> Unit,
-    onEdit: (VideoEdits) -> Unit,
+    positionMs: () -> Long,
     onChange: (VideoEdits) -> Unit
 ) {
+    var splitHelp by remember(edits) { mutableStateOf(false) }
+    // Changes only when the playhead enters another part, not on every frame.
+    val here by remember(edits) { derivedStateOf { edits.partAt(positionMs()) } }
+    val part = here
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+        val slot = Modifier.weight(1f)
+        ActionTile("Split", Icons.Rounded.ContentCut, slot, description = "Split here") {
+            val at = positionMs()
+            if (edits.canSplitAt(at)) onChange(edits.splitAt(at)) else splitHelp = true
+        }
+        if (part != null && !part.kept) {
+            ActionTile("Bring back", Icons.Rounded.RestoreFromTrash, slot, active = true, description = "Bring this part back") { onChange(edits.withPart(part, true)) }
+        } else {
+            ActionTile(
+                "Remove part", Icons.Rounded.DeleteOutline, slot, enabled = part != null && edits.parts.count { it.kept } > 1,
+                description = "Remove this part"
+            ) { if (part != null) onChange(edits.withPart(part, false)) }
+        }
+        ActionTile(
+            "Whole video", Icons.Rounded.Refresh, slot, enabled = edits.isTrimmed(source.durationMs) || edits.splits.isNotEmpty(),
+            description = "Use the whole video"
+        ) { onChange(edits.copy(startMs = 0L, endMs = source.durationMs, splits = emptyList(), removed = emptySet())) }
+    }
+    Text("Speed", color = EditorMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.fillMaxWidth().padding(start = 18.dp, top = 2.dp))
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp).selectableGroup(),
         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -706,116 +819,68 @@ private fun ClipPage(
             }
         }
     }
-    if (source.hasAudio) {
-        Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-            val muted = edits.volume <= 0.005f
-            EditorAction(
-                if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                if (muted) "Turn sound on" else "Mute", tint = if (muted) EditorAccent else null
-            ) { onChange(edits.copy(volume = if (muted) 1f else 0f)) }
-            Box(Modifier.weight(1f)) {
-                EditorSlider("Volume", edits.volume, 0f..1f, reset = 1f, compact = true, checkpoint = checkpoint) { onEdit(edits.copy(volume = it)) }
-            }
-        }
-    }
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 18.dp).heightIn(min = 44.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        val hint = when {
+    Text(
+        when {
+            splitHelp -> "First slide the white line to where you want to cut."
             edits.hasSpeed -> "Plays for ${formatClipTime(edits.outputMs)} after the speed change"
             edits.isTrimmed(source.durationMs) -> "Keeps ${formatClipTime(edits.clipMs)} of ${formatClipTime(source.durationMs)}"
-            else -> "Drag the ends to trim. Hold still for exact cuts."
-        }
-        Text(hint, color = EditorMuted, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.weight(1f))
-        if (edits.isTrimmed(source.durationMs)) {
-            EditorChip("Whole video") { onChange(edits.copy(startMs = 0L, endMs = source.durationMs)) }
-        }
-    }
+            edits.splits.isNotEmpty() -> "Tap a part in the strip, then remove it."
+            else -> "Drag the ends to trim. Split to cut out a piece."
+        },
+        color = if (splitHelp) EditorAccent else EditorMuted, fontSize = 12.sp, lineHeight = 16.sp, textAlign = TextAlign.Center,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp)
+    )
 }
 
 @Composable
-private fun LooksPage(
-    edits: VideoEdits,
-    looks: List<LookPreset>,
-    thumbs: Map<String, Bitmap>,
-    sample: Bitmap?,
-    chrome: Float,
-    checkpoint: () -> Unit,
-    onDialing: (Boolean) -> Unit,
-    onEdit: (VideoEdits) -> Unit,
-    onChange: (VideoEdits) -> Unit
-) {
-    val active = looks.firstOrNull { it.id == edits.lookId } ?: looks.first()
-    if (active.id != VideoEdits.ORIGINAL_LOOK) {
-        PrecisionRulerDial(
-            label = active.label, value = edits.lookStrength, range = 0f..1f, reset = 1f,
-            valueFormatter = { "${(it * 100f).roundToInt()}%" }, checkpoint = checkpoint, onDragStateChange = onDialing
-        ) { onEdit(edits.copy(lookStrength = it)) }
-    }
-    var picked by remember { mutableStateOf("All") }
-    val groups = remember(looks) { listOf("All") + looks.drop(1).map { it.category }.distinct() }
-    val group = picked.takeIf { it in groups } ?: "All"
-    Box(Modifier.graphicsLayer { alpha = chrome }) {
-        SubCategoryPillBar(
-            items = groups.map { it to (it != "All" && active.id != VideoEdits.ORIGINAL_LOOK && active.category == it) },
-            selected = group, labelOf = { it }, onSelect = { picked = it }
-        )
-    }
-    LazyRow(contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        items(looks.filter { it.id == VideoEdits.ORIGINAL_LOOK || group == "All" || it.category == group }, key = { it.id }) { look ->
-            LookCard(look, thumbs[look.id] ?: sample, active.id == look.id, Modifier.animateItem()) {
-                if (active.id != look.id) onChange(
-                    edits.copy(lookId = look.id, lookStrength = if (edits.lookStrength <= 0.01f) 1f else edits.lookStrength)
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun CropPage(
+private fun SoundPage(
     source: VideoSource,
     edits: VideoEdits,
     checkpoint: () -> Unit,
-    onDialing: (Boolean) -> Unit,
     onEdit: (VideoEdits) -> Unit,
-    onChange: (VideoEdits) -> Unit
+    onChange: (VideoEdits) -> Unit,
+    onPick: () -> Unit
 ) {
-    fun shape(aspect: CropAspect, landscape: Boolean) {
-        val full = VideoGeometry.oriented(source.size, edits)
-        val crop = cropForAspect(aspect, landscape, full.width.toFloat() / full.height)
-        onChange(edits.copy(aspect = aspect, landscape = landscape, crop = crop ?: edits.crop))
+    @Composable
+    fun level(label: String, value: Float, reset: Float, set: (Float) -> VideoEdits) {
+        Row(Modifier.fillMaxWidth().padding(start = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            val muted = value <= 0.005f
+            EditorAction(
+                if (muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                if (muted) "Turn ${label.lowercase()} sound on" else "Mute ${label.lowercase()}", tint = if (muted) EditorAccent else null
+            ) { onChange(set(if (muted) reset else 0f)) }
+            ToneSlider(
+                label, value, 0f..1f, Modifier.weight(1f), reset = reset, display = { "${plainPercent(it)}%" }, checkpoint = checkpoint
+            ) { onEdit(set(it)) }
+        }
     }
-    PrecisionRulerDial(
-        label = "Straighten", value = edits.straighten, range = -45f..45f, step = 0.1f,
-        valueFormatter = { String.format(java.util.Locale.US, "%+.1f°", it) },
-        checkpoint = checkpoint, onDragStateChange = onDialing
-    ) { onEdit(edits.copy(straighten = it)) }
-    Row(
-        Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
-    ) {
-        EditorChip("Rotate", icon = Icons.Rounded.Rotate90DegreesCw) { onChange(edits.turnedClockwise()) }
-        EditorChip("Mirror", edits.mirrored, Icons.Rounded.Flip) { onChange(edits.flipped()) }
-        EditorAction(Icons.Rounded.Refresh, "Reset crop and rotation", edits.hasGeometry) {
-            onChange(
-                edits.copy(
-                    turns = 0, mirrored = false, straighten = 0f, crop = CropRectNorm(), aspect = CropAspect.FREE,
-                    landscape = source.size.width > source.size.height
+    if (source.hasAudio) level("Video", edits.volume, 1f) { edits.copy(volume = it) }
+    else Text("This video has no sound of its own.", color = EditorMuted, fontSize = 13.sp, modifier = Modifier.padding(8.dp))
+    val music = edits.music
+    if (music == null) {
+        EditorPrimaryButton("Add music", Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp), Icons.Rounded.MusicNote, onClick = onPick)
+        Text(
+            "Pick a song or recording from this phone. It repeats until the video ends.", color = EditorMuted, fontSize = 12.sp,
+            lineHeight = 16.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp)
+        )
+    } else {
+        level("Music", edits.musicVolume, 0.7f) { edits.copy(musicVolume = it) }
+        val shape = RoundedCornerShape(18.dp)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp).clip(shape).background(EditorCardBg).border(1.dp, EditorHairline, shape)
+                .padding(start = 14.dp, top = 4.dp, bottom = 4.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(Icons.Rounded.MusicNote, null, tint = EditorAccent, modifier = Modifier.size(20.dp))
+            Column(Modifier.weight(1f)) {
+                Text(music.name, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    formatClipTime(music.durationMs) + if (music.durationMs < edits.outputMs) " · repeats" else "",
+                    color = EditorMuted, fontSize = 12.sp
                 )
-            )
-        }
-    }
-    LazyRow(
-        Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (edits.aspect != CropAspect.FREE && edits.aspect != CropAspect.SQUARE) item {
-            EditorChip(if (edits.landscape) "Landscape" else "Portrait", true, Icons.Rounded.SwapHoriz) { shape(edits.aspect, !edits.landscape) }
-        }
-        items(CropAspect.entries) { aspect ->
-            EditorChip(aspect.displayLabel(edits.landscape), edits.aspect == aspect) { shape(aspect, edits.landscape) }
+            }
+            EditorAction(Icons.Rounded.SwapHoriz, "Choose other music", onClick = onPick)
+            EditorAction(Icons.Rounded.Close, "Remove music") { onChange(edits.copy(music = null)) }
         }
     }
 }

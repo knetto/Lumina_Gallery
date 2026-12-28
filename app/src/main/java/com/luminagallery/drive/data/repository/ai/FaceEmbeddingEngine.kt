@@ -313,7 +313,8 @@ class FaceEmbeddingEngine(private val context: Context) {
         val hasScrfdGeometry: Boolean = scrfdConfidence != null,
         val unclippedWidthPx: Float = 0f,
         val clippedEdge: Int = 0, // 0=NONE, 1=LEFT, 2=RIGHT, 3=TOP
-        val visibleWidthFrac: Float = 1f
+        val visibleWidthFrac: Float = 1f,
+        val fromSmallScenicHeadRescue: Boolean = false
     ) {
         val width: Float get() = (right - left).coerceAtLeast(0f)
         val height: Float get() = (bottom - top).coerceAtLeast(0f)

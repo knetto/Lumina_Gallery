@@ -412,6 +412,19 @@ class PreferencesManager(private val context: Context) {
         }
     }
 
+    /** Looks the user marked with a heart, newest last. */
+    val favoriteEditorLooksFlow: Flow<List<String>> =
+        context.galleryDataStore.data.map { prefs ->
+            prefs[KEY_FAVORITE_EDITOR_LOOKS].orEmpty().split(',').filter { it.isNotBlank() }
+        }
+
+    suspend fun toggleFavoriteEditorLook(id: String) {
+        context.galleryDataStore.edit { prefs ->
+            val now = prefs[KEY_FAVORITE_EDITOR_LOOKS].orEmpty().split(',').filter { it.isNotBlank() }
+            prefs[KEY_FAVORITE_EDITOR_LOOKS] = (if (id in now) now - id else now + id).joinToString(",")
+        }
+    }
+
     val customEditorPresetsJsonFlow: Flow<String> =
         context.galleryDataStore.data.map { it[KEY_CUSTOM_EDITOR_PRESETS_JSON].orEmpty() }
 
@@ -499,6 +512,7 @@ class PreferencesManager(private val context: Context) {
         private val KEY_PENDING_LOCAL_CLOUD_RULES = stringPreferencesKey("pending_local_cloud_rules")
         private val KEY_CLOUD_PROFILE_DIRTY = booleanPreferencesKey("cloud_profile_dirty")
         private val KEY_COPIED_EDITOR_RECIPE_JSON = stringPreferencesKey("copied_editor_recipe_json")
+        private val KEY_FAVORITE_EDITOR_LOOKS = stringPreferencesKey("favorite_editor_looks")
         private val KEY_CUSTOM_EDITOR_PRESETS_JSON = stringPreferencesKey("custom_editor_presets_json")
     }
 }

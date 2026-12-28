@@ -28,8 +28,12 @@ internal class VideoPreview(private val context: Context, private val source: Vi
     var problem by mutableStateOf<String?>(null)
         private set
 
-    private var startMs = 0L
-    private var endMs = source.durationMs
+    private var kept = listOf(Span(0L, source.durationMs))
+    private val startMs: Long get() = kept.first().from
+    private val endMs: Long get() = kept.last().to
+    private var musicPlayer: ExoPlayer? = null
+    private var music: MusicTrack? = null
+    private var musicVolume = 1f
     private var speed = 1f
     private var volume = 1f
     private var wantedMs: Long? = null
@@ -49,6 +53,8 @@ internal class VideoPreview(private val context: Context, private val source: Vi
         next.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
+                musicPlayer?.playWhenReady = isPlaying
+                if (isPlaying) alignMusic()
             }
 
             override fun onRenderedFirstFrame() {
@@ -89,9 +95,33 @@ internal class VideoPreview(private val context: Context, private val source: Vi
         player = next
     }
 
-    fun setClip(start: Long, end: Long) {
-        startMs = start
-        endMs = end
+    fun setKept(spans: List<Span>) {
+        if (spans.isNotEmpty()) kept = spans
+    }
+
+    fun setMusic(track: MusicTrack?, volume: Float) {
+        musicVolume = volume
+        if (track != music) {
+            music = track
+            musicPlayer?.release()
+            musicPlayer = track?.let {
+                ExoPlayer.Builder(context).build().apply {
+                    setMediaItem(MediaItem.fromUri(it.uri))
+                    repeatMode = Player.REPEAT_MODE_ONE
+                    prepare()
+                }
+            }
+            alignMusic()
+            musicPlayer?.playWhenReady = playing
+        }
+        musicPlayer?.volume = volume
+    }
+
+    /** Puts the music where it will be at this moment of the finished video. */
+    private fun alignMusic() {
+        val track = music ?: return
+        val at = (kept.sumOf { (minOf(positionMs, it.to) - it.from).coerceAtLeast(0L) } / speed).toLong()
+        musicPlayer?.seekTo(at % track.durationMs.coerceAtLeast(1L))
     }
 
     fun setSound(volume: Float, speed: Float) {
@@ -129,7 +159,17 @@ internal class VideoPreview(private val context: Context, private val source: Vi
         val p = player ?: return
         if (wantedMs != null) return
         val now = p.currentPosition
-        if (now >= endMs && p.playbackState != Player.STATE_BUFFERING) seekNow(startMs) else positionMs = now
+        if (p.playbackState == Player.STATE_BUFFERING) return
+        val here = kept.firstOrNull { now < it.to }
+        when {
+            here == null -> {
+                seekNow(startMs)
+                alignMusic()
+            }
+            // Jump over what was cut out. The music simply plays on, as it will in the saved video.
+            now < here.from - 40L -> seekNow(here.from)
+            else -> positionMs = now
+        }
     }
 
     /** Shows new colours on a paused frame. A playing video picks them up by itself. */
@@ -141,5 +181,7 @@ internal class VideoPreview(private val context: Context, private val source: Vi
         released = true
         player?.release()
         player = null
+        musicPlayer?.release()
+        musicPlayer = null
     }
 }

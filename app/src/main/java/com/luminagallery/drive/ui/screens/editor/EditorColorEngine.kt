@@ -353,7 +353,8 @@ internal object PhotoColorEngine {
         width: Int,
         height: Int,
         recipe: PhotoEditRecipe,
-        showClippingOverlay: Boolean = false
+        showClippingOverlay: Boolean = false,
+        frame: CropRectNorm = CropRectNorm()
     ) {
         val total = min(pixels.size, width * height)
         if (total <= 0) return
@@ -608,14 +609,15 @@ internal object PhotoColorEngine {
             }
         }
 
-        // Stage C: Spatial Detail (Clarity local contrast + Luminance Sharpen)
-        if (abs(recipe.clarity) > 0.005f || recipe.sharpen > 0.005f) {
-            applySpatialDetail(pixels, width, height, recipe.clarity, recipe.sharpen)
+        // Stage C: Noise first, so the detail steps after it don't sharpen the noise
+        if (recipe.denoise > 0.005f) applyDenoise(pixels, width, height, recipe.denoise)
+        if (abs(recipe.clarity) > 0.005f || recipe.sharpen > 0.005f || abs(recipe.texture) > 0.005f) {
+            applySpatialDetail(pixels, width, height, recipe.clarity, recipe.sharpen, recipe.texture)
         }
 
         // Stage D: Optical Vignette & Deterministic Film Grain
         if (abs(recipe.vignette) > 0.005f || recipe.grain > 0.005f) {
-            applyVignetteAndGrain(pixels, width, height, recipe.vignette, recipe.grain)
+            applyVignetteAndGrain(pixels, width, height, recipe.vignette, recipe.grain, frame)
         }
 
         // Stage E: Preview Clipping Warnings (never enabled during export)
@@ -741,77 +743,130 @@ internal object PhotoColorEngine {
         }
     }
 
+    /**
+     * Runs [work] on bands of rows with [reach] extra rows above and below, so a full-size photo
+     * never needs whole-frame scratch arrays. [work] gets the untouched band and writes its middle.
+     */
+    private inline fun inBands(
+        pixels: IntArray, width: Int, height: Int, reach: Int,
+        work: (band: IntArray, rows: Int, from: Int, to: Int, offset: Int) -> Unit
+    ) {
+        val step = max(256, reach * 2)
+        var above = IntArray(0)
+        var top = 0
+        while (top < height) {
+            val end = min(height, top + step)
+            val head = above.size / width
+            val tail = min(reach, height - end)
+            val band = IntArray((head + end - top + tail) * width)
+            above.copyInto(band)
+            pixels.copyInto(band, above.size, top * width, (end + tail) * width)
+            // The rows above were already changed, so their originals travel along.
+            val keep = min(reach, end)
+            above = band.copyOfRange((head + end - top - keep).coerceAtLeast(0) * width, (head + end - top) * width)
+            work(band, head + end - top + tail, head, head + end - top, (top - head) * width)
+            top = end
+        }
+    }
+
+    private fun lumaOf(band: IntArray): FloatArray = FloatArray(band.size) { i ->
+        val c = band[i]
+        (0.2126f * ((c ushr 16) and 255) + 0.7152f * ((c ushr 8) and 255) + 0.0722f * (c and 255)) / 255f
+    }
+
     private fun applySpatialDetail(
         pixels: IntArray,
         width: Int,
         height: Int,
         clarity: Float,
-        sharpen: Float
+        sharpen: Float,
+        texture: Float
     ) {
-        val total = width * height
-        if (total <= 4 || width < 3 || height < 3) return
-        val luma = FloatArray(total) { i ->
-            val c = pixels[i]
-            val r = (c ushr 16) and 255
-            val g = (c ushr 8) and 255
-            val b = c and 255
-            (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-        }
-
-        val tmp = FloatArray(total)
-        val hasClarity = abs(clarity) > 0.005f
-        val hasSharpen = sharpen > 0.005f
-
-        val clarityBlur = if (hasClarity) {
-            val radius = (min(width, height) * 0.022f).roundToInt().coerceIn(3, 72)
-            FloatArray(total).also { boxBlurSeparable(luma, tmp, it, width, height, radius) }
-        } else null
-
-        val sharpenBlur = if (hasSharpen) {
-            val radius = (min(width, height) / 720f).roundToInt().coerceIn(1, 3)
-            FloatArray(total).also { boxBlurSeparable(luma, tmp, it, width, height, radius) }
-        } else null
-
+        if (width < 3 || height < 3 || width * height <= 4) return
+        val side = min(width, height)
+        val clarityRadius = if (abs(clarity) > 0.005f) (side * 0.022f).roundToInt().coerceIn(3, 72) else 0
+        val textureRadius = if (abs(texture) > 0.005f) (side * 0.0045f).roundToInt().coerceIn(2, 14) else 0
+        val sharpenRadius = if (sharpen > 0.005f) (side / 720f).roundToInt().coerceIn(1, 3) else 0
         val clarityScale = clarity.coerceIn(-1f, 1f) * 0.90f
+        val textureScale = texture.coerceIn(-1f, 1f) * if (texture > 0f) 1.15f else 0.80f
         val sharpenScale = sharpen.coerceIn(0f, 1f) * 1.45f
 
-        for (i in 0 until total) {
-            val l = luma[i]
-            var delta = 0f
-            if (clarityBlur != null) {
+        inBands(pixels, width, height, maxOf(clarityRadius, textureRadius, sharpenRadius)) { band, rows, from, to, offset ->
+            val luma = lumaOf(band)
+            val tmp = FloatArray(band.size)
+            fun blur(radius: Int) =
+                if (radius == 0) null else FloatArray(band.size).also { boxBlurSeparable(luma, tmp, it, width, rows, radius) }
+            val clarityBlur = blur(clarityRadius)
+            val textureBlur = blur(textureRadius)
+            val sharpenBlur = blur(sharpenRadius)
+
+            for (i in from * width until to * width) {
+                val l = luma[i]
                 val midWeight = (4f * l * (1f - l)).coerceIn(0f, 1f)
-                delta += (l - clarityBlur[i]) * clarityScale * midWeight
-            }
-            if (sharpenBlur != null) {
-                val edge = l - sharpenBlur[i]
-                if (abs(edge) > 0.007f) {
-                    val softEdge = if (edge > 0f) edge - 0.007f else edge + 0.007f
-                    delta += softEdge * sharpenScale
+                var delta = 0f
+                if (clarityBlur != null) delta += (l - clarityBlur[i]) * clarityScale * midWeight
+                if (textureBlur != null) {
+                    // Strong edges are left alone: this is about skin, fabric and leaves, not outlines.
+                    val d = l - textureBlur[i]
+                    delta += d * textureScale * midWeight / (1f + (d * 9f) * (d * 9f))
+                }
+                if (sharpenBlur != null) {
+                    val edge = l - sharpenBlur[i]
+                    if (abs(edge) > 0.007f) {
+                        val softEdge = if (edge > 0f) edge - 0.007f else edge + 0.007f
+                        delta += softEdge * sharpenScale
+                    }
+                }
+                if (abs(delta) < 0.001f) continue
+
+                val orig = band[i]
+                val a = orig and -0x1000000
+                val r = ((orig ushr 16) and 255).toFloat()
+                val g = ((orig ushr 8) and 255).toFloat()
+                val b = (orig and 255).toFloat()
+                pixels[offset + i] = if (l > 0.05f) {
+                    val ratio = ((l + delta) / l).coerceIn(0.25f, 2.5f)
+                    a or (clampByte(r * ratio) shl 16) or (clampByte(g * ratio) shl 8) or clampByte(b * ratio)
+                } else {
+                    val shift = delta * 255f
+                    a or (clampByte(r + shift) shl 16) or (clampByte(g + shift) shl 8) or clampByte(b + shift)
                 }
             }
-            if (abs(delta) < 0.001f) continue
+        }
+    }
 
-            val orig = pixels[i]
-            val a = orig and -0x1000000
-            val r = ((orig ushr 16) and 255).toFloat()
-            val g = ((orig ushr 8) and 255).toFloat()
-            val b = (orig and 255).toFloat()
-
-            val nr: Int
-            val ng: Int
-            val nb: Int
-            if (l > 0.05f) {
-                val ratio = ((l + delta) / l).coerceIn(0.25f, 2.5f)
-                nr = clampByte(r * ratio)
-                ng = clampByte(g * ratio)
-                nb = clampByte(b * ratio)
-            } else {
-                val shift = delta * 255f
-                nr = clampByte(r + shift)
-                ng = clampByte(g + shift)
-                nb = clampByte(b + shift)
+    /**
+     * Smooths grain and colour speckles but keeps edges: the further a pixel is from its
+     * surroundings, the less it is touched. Colour noise is smoothed wider than brightness.
+     */
+    private fun applyDenoise(pixels: IntArray, width: Int, height: Int, amount: Float) {
+        if (width < 5 || height < 5) return
+        val strength = amount.coerceIn(0f, 1f)
+        val scale = (min(width, height) / 1400f).coerceIn(1f, 3f)
+        val fine = scale.roundToInt().coerceAtLeast(1)
+        val wide = (scale * 3f).roundToInt()
+        val limit = 0.018f + 0.055f * strength
+        inBands(pixels, width, height, wide) { band, rows, from, to, offset ->
+            val luma = lumaOf(band)
+            val tmp = FloatArray(band.size)
+            val smooth = FloatArray(band.size).also { boxBlurSeparable(luma, tmp, it, width, rows, fine) }
+            val red = FloatArray(band.size) { ((band[it] ushr 16) and 255) / 255f - luma[it] }
+            val blue = FloatArray(band.size) { (band[it] and 255) / 255f - luma[it] }
+            val redSmooth = FloatArray(band.size).also { boxBlurSeparable(red, tmp, it, width, rows, wide) }
+            val blueSmooth = FloatArray(band.size).also { boxBlurSeparable(blue, tmp, it, width, rows, wide) }
+            for (i in from * width until to * width) {
+                val d = (smooth[i] - luma[i]) / limit
+                val l = luma[i] + (smooth[i] - luma[i]) * strength / (1f + d * d * d * d)
+                val dr = redSmooth[i] - red[i]
+                val db = blueSmooth[i] - blue[i]
+                val far = (abs(dr) + abs(db)) / (limit * 3f)
+                val mix = strength / (1f + far * far)
+                val cr = red[i] + dr * mix
+                val cb = blue[i] + db * mix
+                val g = l - (0.2126f * cr + 0.0722f * cb) / 0.7152f
+                pixels[offset + i] = (band[i] and -0x1000000) or (clampByte((l + cr) * 255f) shl 16) or
+                    (clampByte(g * 255f) shl 8) or clampByte((l + cb) * 255f)
             }
-            pixels[i] = a or (nr shl 16) or (ng shl 8) or nb
         }
     }
 
@@ -861,18 +916,22 @@ internal object PhotoColorEngine {
         width: Int,
         height: Int,
         vignette: Float,
-        grain: Float
+        grain: Float,
+        frame: CropRectNorm
     ) {
         val hasVignette = abs(vignette) > 0.005f
         val hasGrain = grain > 0.005f
-        val halfW = (width * 0.5f).coerceAtLeast(1f)
-        val halfH = (height * 0.5f).coerceAtLeast(1f)
+        // Around the kept part, so cropping doesn't cut the darker edges off.
+        val halfW = (width * (frame.right - frame.left) * 0.5f).coerceAtLeast(1f)
+        val halfH = (height * (frame.bottom - frame.top) * 0.5f).coerceAtLeast(1f)
+        val midX = width * (frame.left + frame.right) * 0.5f
+        val midY = height * (frame.top + frame.bottom) * 0.5f
         val cell = max(1, (min(width, height) / 900f).roundToInt())
         val grainStrength = grain.coerceIn(0f, 1f) * 34f
         val vigStrength = vignette.coerceIn(-1f, 1f)
 
         for (y in 0 until height) {
-            val ny = (y - halfH) / halfH
+            val ny = (y - midY) / halfH
             val ny2 = ny * ny
             val rowOff = y * width
             val gy = y / cell
@@ -884,7 +943,7 @@ internal object PhotoColorEngine {
                 var b = (c and 255).toFloat()
 
                 if (hasVignette) {
-                    val nx = (x - halfW) / halfW
+                    val nx = (x - midX) / halfW
                     val dist = sqrt(nx * nx + ny2)
                     val falloff = smoothstep(0.55f, 1.42f, dist)
                     if (vigStrength < 0f) {
@@ -922,7 +981,8 @@ internal object PhotoColorEngine {
         source: Bitmap,
         recipe: PhotoEditRecipe,
         owned: Boolean = false,
-        showClippingOverlay: Boolean = false
+        showClippingOverlay: Boolean = false,
+        frame: CropRectNorm = CropRectNorm()
     ): Pair<Bitmap, ImageHistogram> {
         val ctx = currentCoroutineContext()
         val w = source.width
@@ -932,7 +992,7 @@ internal object PhotoColorEngine {
         ctx.ensureActive()
 
         if (!recipe.isNeutral) {
-            applyToPixels(pixels, w, h, recipe, showClippingOverlay = false)
+            applyToPixels(pixels, w, h, recipe, showClippingOverlay = false, frame = frame)
             ctx.ensureActive()
         }
 

@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -48,6 +49,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -80,6 +82,7 @@ internal fun VideoTimeline(
     durationMs: Long,
     startMs: Long,
     endMs: Long,
+    parts: List<VideoPart>,
     positionMs: () -> Long,
     playing: Boolean,
     enabled: Boolean,
@@ -103,20 +106,7 @@ internal fun VideoTimeline(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Box(
-            Modifier.size(48.dp).clip(CircleShape)
-                .oneUiClickable(enabled = enabled, pressedScale = 0.85f, onClick = onPlay)
-                .semantics { contentDescription = if (playing) "Pause" else "Play" },
-            contentAlignment = Alignment.Center
-        ) {
-            AnimatedContent(
-                playing,
-                transitionSpec = { (fadeIn() + scaleIn(initialScale = 0.6f)).togetherWith(fadeOut() + scaleOut(targetScale = 0.6f)) },
-                label = "play"
-            ) { on ->
-                Icon(if (on) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp))
-            }
-        }
+        PlayButton(playing, enabled, 48.dp, onPlay)
         BoxWithConstraints(Modifier.weight(1f).height(52.dp)) {
             val inset = with(density) { HANDLE.toPx() }
             val track = (constraints.maxWidth - 2 * inset).coerceAtLeast(1f)
@@ -199,6 +189,31 @@ internal fun VideoTimeline(
                 drawRect(dim, Offset(inset, pad), Size((left - inset).coerceAtLeast(0f), size.height - 2 * pad))
                 drawRect(dim, Offset(right, pad), Size((size.width - inset - right).coerceAtLeast(0f), size.height - 2 * pad))
 
+                if (parts.size > 1) {
+                    val here = parts.lastOrNull { positionMs() >= it.span.from }
+                    parts.forEachIndexed { i, part ->
+                        val a = xOf(part.span.from)
+                        val b = xOf(part.span.to)
+                        if (!part.kept) {
+                            drawRect(EditorPanelBg.copy(alpha = 0.78f), Offset(a, pad), Size(b - a, size.height - 2 * pad))
+                            clipRect(a, pad, b, size.height - pad) {
+                                var x = a - size.height
+                                while (x < b) {
+                                    drawLine(Color(0xFFFF7A7A).copy(alpha = 0.5f), Offset(x, size.height), Offset(x + size.height, 0f), 1.5.dp.toPx())
+                                    x += 9.dp.toPx()
+                                }
+                            }
+                        }
+                        // The part that Remove is about to act on.
+                        if (part == here) drawRect(
+                            Color.White.copy(alpha = 0.95f), Offset(a + 1.dp.toPx(), pad + 1.dp.toPx()),
+                            Size((b - a - 2.dp.toPx()).coerceAtLeast(1f), size.height - 2 * pad - 2.dp.toPx()),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx())
+                        )
+                        if (i > 0) drawLine(EditorPanelBg, Offset(a, pad), Offset(a, size.height - pad), 3.dp.toPx())
+                    }
+                }
+
                 val trimmed = startMs > 0L || endMs < durationMs
                 val color = if (trimmed || glow > 0f) EditorAccent else Color.White
                 val frame = Path().apply {
@@ -229,10 +244,99 @@ internal fun VideoTimeline(
         // The only text that changes every frame, so only this one is redrawn.
         TimelineClock(positionMs, startMs)
         Text(
-            if (fine) "Fine" else formatClipTime(endMs - startMs),
-            color = if (fine || startMs > 0L || endMs < durationMs) EditorAccent else EditorMuted,
+            if (fine) "Fine" else formatClipTime(parts.filter { it.kept }.sumOf { it.span.length }),
+            color = if (fine || startMs > 0L || endMs < durationMs || parts.any { !it.kept }) EditorAccent else EditorMuted,
             fontSize = 11.sp, fontWeight = FontWeight.SemiBold
         )
+    }
+}
+
+@Composable
+private fun PlayButton(playing: Boolean, enabled: Boolean, size: Dp, onPlay: () -> Unit) {
+    Box(
+        Modifier.size(size).clip(CircleShape)
+            .oneUiClickable(enabled = enabled, pressedScale = 0.85f, onClick = onPlay)
+            .semantics { contentDescription = if (playing) "Pause" else "Play" },
+        contentAlignment = Alignment.Center
+    ) {
+        AnimatedContent(
+            playing,
+            transitionSpec = { (fadeIn() + scaleIn(initialScale = 0.6f)).togetherWith(fadeOut() + scaleOut(targetScale = 0.6f)) },
+            label = "play"
+        ) { on ->
+            Icon(if (on) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp))
+        }
+    }
+}
+
+/** Play and a thin bar, for the pages where the video itself matters more than its length. */
+@Composable
+internal fun VideoScrubber(
+    parts: List<VideoPart>,
+    positionMs: () -> Long,
+    playing: Boolean,
+    enabled: Boolean,
+    onPlay: () -> Unit,
+    onGrab: () -> Unit,
+    onMove: (Long) -> Unit,
+    onRelease: () -> Unit
+) {
+    val start = parts.firstOrNull()?.span?.from ?: 0L
+    val end = parts.lastOrNull()?.span?.to ?: 1L
+    val length = (end - start).coerceAtLeast(1L)
+    val grab by rememberUpdatedState(onGrab)
+    val move by rememberUpdatedState(onMove)
+    val release by rememberUpdatedState(onRelease)
+    var held by remember { mutableStateOf(false) }
+    val thick by animateFloatAsState(if (held) 7f else 4f, label = "scrub")
+    Row(
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp).height(42.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        PlayButton(playing, enabled, 42.dp, onPlay)
+        Canvas(
+            Modifier.weight(1f).fillMaxHeight()
+                .semantics {
+                    contentDescription = "Position in the video"
+                    progressBarRangeInfo = ProgressBarRangeInfo((positionMs() - start).toFloat(), 0f..length.toFloat())
+                    setProgress { move(start + it.roundToLong().coerceIn(0L, length)); true }
+                }
+                .pointerInput(start, end, enabled) {
+                    if (!enabled) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        down.consume()
+                        fun report(x: Float) = move(start + (x / size.width * length).roundToLong().coerceIn(0L, length))
+                        held = true
+                        grab()
+                        report(down.position.x)
+                        try {
+                            while (true) {
+                                val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) break
+                                change.consume()
+                                report(change.position.x)
+                            }
+                        } finally {
+                            held = false
+                            release()
+                        }
+                    }
+                }
+        ) {
+            val y = size.height / 2f
+            fun xOf(ms: Long) = (ms - start).toFloat() / length * size.width
+            parts.forEach { part ->
+                drawLine(
+                    Color.White.copy(alpha = if (part.kept) 0.2f else 0.06f), Offset(xOf(part.span.from), y), Offset(xOf(part.span.to), y),
+                    thick.dp.toPx(), if (parts.size == 1) StrokeCap.Round else StrokeCap.Butt
+                )
+            }
+            val x = xOf(positionMs().coerceIn(start, end))
+            drawLine(EditorAccent, Offset(0f, y), Offset(x, y), thick.dp.toPx(), StrokeCap.Round)
+            drawCircle(Color.White, (if (held) 8 else 6).dp.toPx(), Offset(x, y))
+        }
+        TimelineClock(positionMs, start)
     }
 }
 

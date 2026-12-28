@@ -14,6 +14,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import com.luminagallery.drive.AppContainer
@@ -74,29 +77,58 @@ class EditorScreensTest {
             private = false,
             onPhoto = { _, _, _ -> "frame.jpg" },
             onSave = { e, _, _, plan, _ -> saved = e to plan; "beach_edited.mp4" },
-            onGalleryChanged = {}, onSavedAndClose = {}, onDismiss = {}
+            onGalleryChanged = {}, onSavedAndClose = {}, onDismiss = {}, favorites = listOf(BUILT_IN_LOOKS[3].id)
         )
     }
+
+    private fun tab(name: String) = rule.onNode(hasText(name) and SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab) and hasAnySibling(hasText("Crop") or hasText("Looks"))).performClick()
+
+    private fun slide(label: String, value: Float) {
+        rule.onNode(hasContentDescription(label) and hasSetProgress()).performScrollTo()
+            .performSemanticsAction(SemanticsActions.SetProgress) { it(value) }
+        rule.waitForIdle()
+    }
+
+    private fun hasSetProgress() = SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress)
 
     @Test
     fun videoPages() {
         video()
         shot("video_clip")
         rule.onNodeWithContentDescription("Save a copy").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Split here").performClick()
+        rule.waitForIdle()
+        shot("video_split_hint")
         rule.onNodeWithContentDescription("Speed 2×").performClick()
-        shot("video_clip_speed")
-        rule.onNodeWithText("Adjust").performClick()
+        tab("Sound")
+        shot("video_sound")
+        tab("Adjust")
+        slide("Exposure", 0.6f)
         shot("video_adjust")
-        rule.onNodeWithText("Looks").performClick()
-        rule.waitUntil(20_000) { rule.onAllNodesWithText(BUILT_IN_LOOKS[1].label).fetchSemanticsNodes().isNotEmpty() }
-        rule.onNodeWithText(BUILT_IN_LOOKS[1].label).performClick()
+        rule.onNodeWithText("Effects").performClick()
+        slide("Vignette", -0.9f)
+        shot("video_effects")
+        tab("Looks")
+        rule.onAllNodesWithText(BUILT_IN_LOOKS[1].label).onFirst().performClick()
         shot("video_looks")
-        rule.onNodeWithText("Crop").performClick()
-        rule.onNodeWithText("Rotate").performClick()
+        tab("Crop")
+        rule.onNodeWithContentDescription("Rotate right").performClick()
         shot("video_crop")
-        rule.onNodeWithText("Clip").performClick()
+        tab("Markup")
+        rule.onNodeWithContentDescription("Drawing area").performTouchInput { swipe(center - androidx.compose.ui.geometry.Offset(200f, 100f), center, 200) }
+        rule.onNodeWithText("Emoji").performClick()
+        rule.onNodeWithText("😂").performClick()
+        shot("video_markup")
+        tab("Clip")
         rule.onNodeWithContentDescription("Undo").performClick()
-        shot("video_after")
+        rule.onNodeWithContentDescription("Save a copy").performClick()
+        rule.onNodeWithText("Save copy").performClick()
+        rule.waitUntil(5_000) { saved != null }
+        val made = saved!!.first
+        assertEquals(1, made.markup.size)
+        assertEquals(1, made.quarterTurns)
+        assertEquals(-0.9f, made.recipe.vignette, 1e-3f)
+        assertTrue(!saved!!.second.copiesStream)
     }
 
     @Test
@@ -112,6 +144,19 @@ class EditorScreensTest {
         rule.waitUntil(5_000) { saved != null }
         assertEquals(5_000L, saved!!.first.startMs)
         assertTrue(saved!!.second.copiesStream)
+    }
+
+    @Test
+    fun aCutOutPieceIsVisibleInTheStrip() {
+        var edits = VideoEdits(endMs = 24_000L).splitAt(8_000L).splitAt(15_000L)
+        edits = edits.withPart(edits.partAt(10_000L)!!, keep = false)
+        show {
+            androidx.compose.foundation.layout.Column {
+                VideoTimeline(List(12) { photo }, 24_000L, 0L, 24_000L, edits.parts, { 18_000L }, false, true, {}, {}, { _, _ -> }, {})
+                VideoScrubber(edits.parts, { 18_000L }, false, true, {}, {}, {}, {})
+            }
+        }
+        shot("video_cut_strip")
     }
 
     @Test
@@ -138,8 +183,10 @@ class EditorScreensTest {
     fun videoSmallPhone() {
         video()
         shot("video_small")
-        rule.onNodeWithText("Crop").performClick()
+        tab("Crop")
         shot("video_small_crop")
+        tab("Markup")
+        shot("video_small_markup")
     }
 
     // Photo
@@ -160,11 +207,17 @@ class EditorScreensTest {
     fun photoPages() {
         photoEditor()
         shot("photo_magic")
-        for (tab in listOf("Adjust", "Looks", "Crop", "Markup")) {
-            rule.onNodeWithText(tab).performClick()
-            shot("photo_${tab.lowercase()}")
+        tab("Adjust")
+        slide("Exposure", 0.5f)
+        slide("Shadows", -0.4f)
+        shot("photo_adjust")
+        for (group in listOf("Color", "Effects", "Detail", "Mixer", "Curve", "Toning")) {
+            rule.onNodeWithText(group).performClick()
+            shot("photo_adjust_${group.lowercase()}")
         }
-        rule.onNodeWithText("Magic").performClick()
+        tab("Adjust")
+        shot("photo_tools_hidden")
+        tab("Magic")
         rule.onNodeWithText("Erase").performClick()
         shot("photo_erase")
         rule.onNodeWithContentDescription("Back to all tools").performClick()
@@ -172,18 +225,88 @@ class EditorScreensTest {
     }
 
     @Test
+    fun photoLooks() {
+        photoEditor()
+        tab("Looks")
+        shot("photo_looks")
+        rule.onAllNodesWithText(BUILT_IN_LOOKS[1].label).onFirst().performClick()
+        rule.onNodeWithContentDescription("Add ${BUILT_IN_LOOKS[1].label} to favorites").performClick()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText(FAVORITE_LOOKS).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("Film").performClick()
+        shot("photo_looks_film")
+        rule.onNodeWithContentDescription("Show all looks").performClick()
+        shot("photo_looks_grid")
+    }
+
+    @Test
+    fun photoCrop() {
+        photoEditor()
+        tab("Crop")
+        shot("photo_crop")
+        rule.onNodeWithText("1:1").performClick()
+        rule.onNodeWithContentDescription("Crop frame").performTouchInput {
+            pinch(center - androidx.compose.ui.geometry.Offset(60f, 0f), center - androidx.compose.ui.geometry.Offset(200f, 0f),
+                center + androidx.compose.ui.geometry.Offset(60f, 0f), center + androidx.compose.ui.geometry.Offset(200f, 0f))
+        }
+        slide("Straighten", 8f)
+        shot("photo_crop_square")
+        tab("Adjust")
+        shot("photo_cropped")
+        tab("Crop")
+        rule.onNodeWithContentDescription("Rotate right").performClick()
+        shot("photo_crop_turned")
+        rule.onNodeWithContentDescription("Reset crop").performClick()
+        shot("photo_crop_reset")
+    }
+
+    @Test
+    fun photoMarkup() {
+        photoEditor()
+        tab("Markup")
+        val area = rule.onNodeWithContentDescription("Drawing area")
+        fun at(x: Float, y: Float) = androidx.compose.ui.geometry.Offset(x, y)
+        area.performTouchInput { swipe(center + at(-300f, 120f), center + at(-60f, 220f), 200) }
+        shot("photo_markup")
+        rule.onNodeWithText("Shapes").performClick()
+        shot("photo_markup_shapes")
+        rule.onNodeWithContentDescription("Yellow").performClick()
+        area.performTouchInput { swipe(center + at(300f, 200f), center + at(120f, -40f), 200) }
+        shot("photo_markup_arrow")
+        rule.onNodeWithText("Done").performClick()
+        rule.onNodeWithText("Text").performClick()
+        shot("photo_markup_typing")
+        rule.onNodeWithContentDescription("Caption").performTextInput("Hello summer in the mountains")
+        shot("photo_markup_typed")
+        rule.onNodeWithText("Done").performClick()
+        shot("photo_markup_text")
+        rule.onNodeWithText("Delete").performClick()
+        rule.onNodeWithText("Blur").performClick()
+        area.performTouchInput { swipe(center + at(180f, -160f), center + at(320f, -160f), 200) }
+        shot("photo_markup_blur")
+        rule.onNodeWithText("Eraser").performClick()
+        area.performTouchInput { swipe(center + at(-180f, 40f), center + at(-180f, 300f), 300) }
+        shot("photo_markup_erased")
+    }
+
+    @Test
     @Config(qualifiers = "w320dp-h568dp-320dpi", fontScale = 1.3f)
     fun photoSmallPhone() {
         photoEditor()
         shot("photo_small")
-        rule.onNodeWithText("Adjust").performClick()
-        shot("photo_small_adjust")
+        for (name in listOf("Adjust", "Looks", "Crop", "Markup")) {
+            tab(name)
+            shot("photo_small_${name.lowercase()}")
+        }
     }
 
     @Test
     @Config(qualifiers = "w852dp-h393dp-land-420dpi")
     fun photoLandscape() {
         photoEditor()
+        tab("Adjust")
         shot("photo_landscape")
+        rule.onNodeWithText("Markup").assertIsDisplayed()
+        tab("Crop")
+        shot("photo_landscape_crop")
     }
 }

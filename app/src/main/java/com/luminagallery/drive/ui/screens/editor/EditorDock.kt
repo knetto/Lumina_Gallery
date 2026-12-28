@@ -28,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -94,7 +93,8 @@ internal fun <T> EditorTabBar(tabs: List<DockTab<T>>, selected: T, modifier: Mod
                         }
                     }
                     Text(
-                        tab.label, color = ink, fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1,
+                        tab.label, color = ink, lineHeight = 15.sp, maxLines = 1,
+                        fontSize = (11f / maxOf(1f, LocalDensity.current.fontScale / 1.1f)).sp,
                         overflow = TextOverflow.Ellipsis,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
                     )
@@ -249,41 +249,5 @@ internal fun EditorBusyOverlay(title: String, progress: Float? = null, onCancel:
             Text(title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
             if (onCancel != null) EditorChip("Cancel", onClick = onCancel)
         }
-    }
-}
-
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-@Composable
-internal fun LookCard(
-    preset: LookPreset,
-    thumbnail: android.graphics.Bitmap?,
-    selected: Boolean,
-    modifier: Modifier = Modifier,
-    onLongClick: (() -> Unit)? = null,
-    onClick: () -> Unit
-) {
-    val round by animateDpAsState(if (selected) 22.dp else 16.dp, editorSpring<Dp>(), label = "lookCorner")
-    val ring by animateColorAsState(if (selected) EditorAccent else EditorHairline, label = "lookRing")
-    val shape = RoundedCornerShape(round)
-    Column(
-        modifier.oneUiClickable(pressedScale = 0.93f, onLongClick = onLongClick, onClick = onClick)
-            .semantics { role = Role.Button; stateDescription = if (selected) "Selected" else "Not selected" },
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
-    ) {
-        Box(Modifier.size(68.dp, 82.dp).clip(shape).background(EditorCardBg).border(if (selected) 2.5.dp else 1.dp, ring, shape)) {
-            thumbnail?.let {
-                androidx.compose.foundation.Image(
-                    it.asImageBitmap(), preset.label, Modifier.fillMaxSize(),
-                    contentScale = androidx.compose.ui.layout.ContentScale.Crop
-                )
-            }
-            if (preset.isCustom) Box(Modifier.align(Alignment.TopEnd).padding(7.dp).size(6.dp).background(EditorAccent, CircleShape))
-        }
-        Text(
-            preset.label, color = if (selected) EditorAccent else EditorMuted, fontSize = 11.sp, maxLines = 1,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 72.dp)
-        )
     }
 }
