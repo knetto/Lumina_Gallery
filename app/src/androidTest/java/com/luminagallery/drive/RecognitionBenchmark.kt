@@ -93,6 +93,7 @@ class RecognitionBenchmark : Instrumentation() {
                 "semanticCache" -> runBlocking { checkSemanticCacheWrites() }
                 "confirmation" -> runBlocking { checkConfirmationLearning() }
                 "recovery" -> runBlocking { checkRetroactiveRecovery() }
+                "paradeScenario" -> runBlocking { runParadeScenario() }
                 "faceScanMigration" -> runBlocking { checkFaceScanMigration() }
                 else -> runBlocking { scanFixtures() }
             }
@@ -720,4 +721,200 @@ class RecognitionBenchmark : Instrumentation() {
                 Continuation::class.java
             ).apply { isAccessible = true }.invoke(manager, true, continuation)
         }
+
+    private suspend fun runParadeScenario(): Int {
+        val app = targetContext.applicationContext as LuminaApplication
+        val root = File(app.cacheDir, "shared_media/recognition-benchmark")
+        val workDir = Files.createTempDirectory(root.toPath(), "parade-").toFile()
+        val realModels = File(app.noBackupFilesDir, "models")
+        if (useDownloadedModels && realModels.isDirectory) {
+            runCatching { Files.createSymbolicLink(File(workDir, "models").toPath(), realModels.toPath()) }
+        }
+        val isolated = object : ContextWrapper(app) {
+            override fun getNoBackupFilesDir() = workDir
+            override fun getSharedPreferences(name: String, mode: Int) =
+                app.getSharedPreferences("recognition-benchmark-parade-$name", Context.MODE_PRIVATE)
+        }
+        val db = Room.inMemoryDatabaseBuilder(app, GalleryDatabase::class.java).build()
+        val c = app.container
+        val manager = SmartRecognitionManager(
+            isolated, db, c.localMediaRepository, c.offlineMediaManager,
+            c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor
+        )
+        fun makeItem(file: File, epochMs: Long) = MediaItem(
+            id = "parade-${file.name}",
+            parentId = "parade-album",
+            name = file.name,
+            mimeType = "image/jpeg",
+            mediaType = MediaType.PHOTO,
+            sizeBytes = file.length(),
+            createdTimeEpochMs = epochMs,
+            monthYearLabel = "Nov 2022",
+            fullDateLabel = "Nov 26, 2022",
+            thumbnailLink = null,
+            width = null,
+            height = null,
+            rotation = null,
+            durationMillis = null,
+            exif = ExifMetadata(null, null, null, null, null, null, null, null),
+            isLocal = true,
+            localContentUri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file).toString(),
+            relativePath = "DCIM/Camera/"
+        )
+        try {
+            val baseEpoch = 1669453800000L // 2022-11-26 10:10:00
+            val dao = db.smartRecognitionDao()
+            // 1) Seed Named "Sinterklaas" via real tap-scan + linkScannedFaceToPerson on 01_sinterklaas_closeup.jpg
+            val sintSeedFile = File(root, "01_sinterklaas_closeup.jpg")
+            require(sintSeedFile.isFile) { "Missing 01_sinterklaas_closeup.jpg" }
+            val sintSeedItem = makeItem(sintSeedFile, baseEpoch)
+            val sintTap = checkNotNull(
+                manager.rescanFaceOrPetRegion(sintSeedItem, tapNormX = 0.55f, tapNormY = 0.37f, allowManualBoxLink = false)
+            ) { "Failed to tap-seed Sinterklaas on 01_sinterklaas_closeup.jpg" }
+            val sintPersonId = checkNotNull(
+                manager.linkScannedFaceToPerson(sintSeedItem, sintTap, targetPersonId = null, newName = "Sinterklaas")
+            ) { "Failed to link Sinterklaas seed" }
+            val sintEmb = sintTap.embedding
+            val sintTorso = if (sintTap.torsoBlob.isNotEmpty()) FaceClusteringEngine.decodeTorsoDescriptor(sintTap.torsoBlob) else null
+            // Probe exact tap face + torso cosine similarities from 01_sinterklaas_closeup to the other 4 Sinterklaas photos!
+            val probeTaps = listOf(
+                Triple("04_sinterklaas_center.jpg", 0.57f, 0.43f),
+                Triple("orig_20221126_101215.jpg", 0.255f, 0.475f),
+                Triple("orig_20221126_100759.jpg", 0.28f, 0.51f),
+                Triple("sinterklaas_boat_h037.jpg", 0.24f, 0.56f)
+            )
+            val probeSummary = ArrayList<String>()
+            for ((pfName, px, py) in probeTaps) {
+                val pf = File(root, pfName)
+                if (!pf.isFile) continue
+                val pt = manager.rescanFaceOrPetRegion(makeItem(pf, baseEpoch + 60_000L), tapNormX = px, tapNormY = py, allowManualBoxLink = false)
+                val pEmb = pt?.embedding
+                val pTorso = pt?.torsoBlob?.takeIf { it.isNotEmpty() }?.let { FaceClusteringEngine.decodeTorsoDescriptor(it) }
+                val fSim = if (sintEmb != null && pEmb != null && sintEmb.size == pEmb.size) {
+                    FaceClusteringEngine.cosineSimilarity(sintEmb, pEmb)
+                } else -1f
+                val bSim = if (sintTorso != null && pTorso != null && sintTorso.size == pTorso.size) {
+                    FaceClusteringEngine.computeTorsoSimilarity(sintTorso, pTorso)
+                } else -1f
+                val topRank = pt?.rankedMatches?.firstOrNull()?.let { "${it.displayTitle}:${"%.3f".format(Locale.US, it.similarity)}" } ?: "none"
+                probeSummary.add("$pfName:found=${pt?.foundByDetector},fSim=${"%.3f".format(Locale.US, fSim)},bSim=${"%.3f".format(Locale.US, bSim)},top=$topRank")
+            }
+            Log.i("ParadeProbe", probeSummary.joinToString(" | "))
+            // Also run rescanPhotoDeep on 01_sinterklaas_closeup.jpg so Sinterklaas gets a real deep torsoBlob in DB
+            manager.rescanPhotoDeep(sintSeedItem)
+
+            // 2) Seed an UNNAMED 2-photo same-parade cluster (45s span) for the red-purple hair lady
+            //    from orig_20221126_101215.jpg, reproducing her appearing in two parade shots on the phone!
+            val brickFile = File(root, "orig_20221126_101215.jpg")
+            require(brickFile.isFile) { "Missing orig_20221126_101215.jpg" }
+            val ladyTap = checkNotNull(
+                manager.rescanFaceOrPetRegion(makeItem(brickFile, baseEpoch - 60_000L), tapNormX = 0.80f, tapNormY = 0.25f, allowManualBoxLink = false)
+            ) { "Failed to tap-seed red-hair lady" }
+            val ladyEmbBytes = FaceClusteringEngine.encodeEmbedding(checkNotNull(ladyTap.embedding))
+            val ladyPid = "person_unnamed_redhair_parade"
+            dao.upsertPerson(
+                PersonClusterEntity(
+                    personId = ladyPid,
+                    name = "",
+                    isHidden = false,
+                    isFavorite = false,
+                    coverFaceId = "redhair_seed_1",
+                    coverPhotoId = "parade-seed-redhair-1",
+                    coverCropPath = ladyTap.cropPath,
+                    centroidBlob = ladyEmbBytes,
+                    sampleCount = 2,
+                    updatedAtEpochMs = baseEpoch,
+                    memoryId = null,
+                    entityKind = PersonClusterEntity.KIND_HUMAN,
+                    ageBand = PersonClusterEntity.AGE_STANDARD,
+                    minPhotoEpochMs = baseEpoch - 45_000L,
+                    maxPhotoEpochMs = baseEpoch,
+                    prototypesBlob = ByteArray(0),
+                    embeddingModelVersion = 3
+                )
+            )
+            dao.upsertFaces(
+                listOf(
+                    DetectedFaceEntity(
+                        faceId = "redhair_seed_1",
+                        itemId = "parade-seed-redhair-1",
+                        personId = ladyPid,
+                        embeddingBlob = ladyEmbBytes,
+                        bboxLeft = ladyTap.box.left,
+                        bboxTop = ladyTap.box.top,
+                        bboxRight = ladyTap.box.right,
+                        bboxBottom = ladyTap.box.bottom,
+                        qualityScore = 0.80f,
+                        cropPath = ladyTap.cropPath,
+                        detectedAtEpochMs = baseEpoch - 45_000L,
+                        photoEpochMs = baseEpoch - 45_000L
+                    ),
+                    DetectedFaceEntity(
+                        faceId = "redhair_seed_2",
+                        itemId = "parade-seed-redhair-2",
+                        personId = ladyPid,
+                        embeddingBlob = ladyEmbBytes,
+                        bboxLeft = ladyTap.box.left,
+                        bboxTop = ladyTap.box.top,
+                        bboxRight = ladyTap.box.right,
+                        bboxBottom = ladyTap.box.bottom,
+                        qualityScore = 0.80f,
+                        cropPath = ladyTap.cropPath,
+                        detectedAtEpochMs = baseEpoch,
+                        photoEpochMs = baseEpoch
+                    )
+                )
+            )
+
+            // 3) Now run rescanPhotoDeep on all target parade & boat photos and record every detected face!
+            val targets = listOf(
+                "orig_20221126_101215.jpg" to (baseEpoch + 135_000L),
+                "04_sinterklaas_center.jpg" to (baseEpoch + 60_000L),
+                "03_parade_branches.jpg" to (baseEpoch + 95_000L),
+                "orig_20221126_100759.jpg" to (baseEpoch - 121_000L),
+                "sinterklaas_boat_h037.jpg" to (baseEpoch - 150_000L)
+            )
+            File(root, resultsName).bufferedWriter().use { out ->
+                for ((fname, ep) in targets) {
+                    val f = File(root, fname)
+                    if (!f.isFile) continue
+                    val item = makeItem(f, ep)
+                    val trace = if (enableTrace) ArrayList<String>(48) else null
+                    manager.diagnosticTraceSink = trace?.let { list -> { line -> list.add(line) } }
+                    try {
+                        manager.rescanPhotoDeep(item)
+                    } finally {
+                        manager.diagnosticTraceSink = null
+                    }
+                    val faces = manager.getActiveFacesForPhotos(listOf(item.id))
+                    val subs = JSONArray()
+                    for (face in faces) {
+                        val p = face.personId?.let { dao.getPersonById(it) }
+                        subs.put(
+                            JSONObject()
+                                .put("faceId", face.faceId)
+                                .put("personId", face.personId ?: JSONObject.NULL)
+                                .put("personName", p?.name ?: JSONObject.NULL)
+                                .put("isSint", face.personId == sintPersonId)
+                                .put("isRedHair", face.personId == ladyPid)
+                                .put("box", JSONArray(listOf(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)))
+                        )
+                    }
+                    val row = JSONObject()
+                        .put("file", fname)
+                        .put("sintPersonId", sintPersonId)
+                        .put("subjects", subs)
+                    if (trace != null) row.put("trace", JSONArray(trace))
+                    out.appendLine(row.toString())
+                    out.flush()
+                }
+            }
+            return targets.size
+        } finally {
+            manager.releaseHeavyAiModelsIfIdle()
+            db.close()
+            runCatching { Files.deleteIfExists(File(workDir, "models").toPath()) }
+            workDir.deleteRecursively()
+        }
+    }
 }

@@ -11,6 +11,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoScen
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.Point2D
 import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
+import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -653,6 +654,95 @@ class CrowdAndForegroundIsolationTest {
         assertEquals(
             FaceSalienceTier.PRIMARY_SUBJECT,
             FaceClusteringEngine.classifyFaceSalienceDetailed(listOf(closeFrontSinger)).getValue(0).tier
+        )
+    }
+
+    @Test
+    fun scenario14_anonymousCrowdBackgroundMemoryBlocksUnnamedSameOutingButAllowsNamedAndMultiDay() {
+        val vec = arcVec(0 to 1f)
+        val t0 = 1_700_000_000_000L
+        val sameParadeUnnamed = ClusterCandidate(
+            personId = "p_redhair_parade",
+            centroid = vec,
+            sampleCount = 2,
+            isNamed = false,
+            isFavorite = false,
+            isUserMerged = false,
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 45_000L
+        )
+        val namedPerson = sameParadeUnnamed.copy(personId = "p_named", isNamed = true)
+        val favoritePerson = sameParadeUnnamed.copy(personId = "p_fav", isFavorite = true)
+        val multiDayUnnamed = sameParadeUnnamed.copy(
+            personId = "p_multiday",
+            maxPhotoEpochMs = t0 + 10L * 3_600_000L
+        )
+        val recurring4Shots = sameParadeUnnamed.copy(personId = "p_four", sampleCount = 4)
+
+        // Anonymous crowd background memory (`_bg_crowd_`) NEVER re-attaches into an unnamed same-outing cluster
+        assertFalse(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("img1_bg_crowd_1", sameParadeUnnamed))
+        // Named, favorited, multi-day (>=6h), and >=4-photo people STILL promote cleanly
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("img1_bg_crowd_1", namedPerson))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("img1_bg_crowd_1", favoritePerson))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("img1_bg_crowd_1", multiDayUnnamed))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("img1_bg_crowd_1", recurring4Shots))
+        // Normal non-crowd background sightings (`_bg`) stay untouched
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("img1_bg1", sameParadeUnnamed))
+
+        // Crowd discovery must also reject 2 same-parade sightings (<6h) while allowing multi-day sightings
+        val s1 = FaceClusteringEngine.BackgroundMemorySighting(
+            "p1_bg_crowd_0", "p1", vec, 0.2f, 0.2f, 0.3f, 0.3f, 0.8f, photoEpochMs = t0
+        )
+        val s2SameParade = s1.copy(bgFaceId = "p2_bg_crowd_0", itemId = "p2", photoEpochMs = t0 + 120_000L)
+        val s2NextDay = s1.copy(bgFaceId = "p3_bg_crowd_0", itemId = "p3", photoEpochMs = t0 + 24L * 3_600_000L)
+        assertFalse(SmartRecognitionManager.isAnonymousCrowdDiscoveryAllowed(listOf(s1, s2SameParade)))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdDiscoveryAllowed(listOf(s1, s2NextDay)))
+    }
+
+    @Test
+    fun scenario15_quantizedYoloPersonAndEdgeNeighborStillGenerateCenterHeadTile() {
+        // 1. FP16/INT8 quantized YOLO score 0.3984375f (< 0.40f) for a tall standing person must still get a head tile
+        val quantizedStanding = SemanticSegmentationEngine.ScenePerson(
+            box = FaceBox(0.06f, 0.34f, 0.48f, 0.99f),
+            score = 0.3984375f
+        )
+        val pietInFront = FaceBox(0.368f, 0.696f, 0.451f, 0.775f)
+        val tiles1 = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = listOf(quantizedStanding),
+            existingFaceBoxes = listOf(pietInFront),
+            imageWidth = 1920,
+            imageHeight = 2560,
+            maxTiles = 10
+        )
+        assertTrue("Expected head tile for 0.3984 quantized tall standing person", tiles1.isNotEmpty())
+
+        // 2. Wide standing person box whose only matched face is a neighbor on the far right edge (>0.72)
+        //    must still get a centered head tile so the main person inside isn't skipped
+        val wideCostumed = SemanticSegmentationEngine.ScenePerson(
+            box = FaceBox(0.33f, 0.21f, 0.95f, 0.94f),
+            score = 0.50f
+        )
+        val rightEdgeNeighbor = SemanticSegmentationEngine.ScenePerson(
+            box = FaceBox(0.91f, 0.45f, 0.99f, 0.88f),
+            score = 0.3984375f
+        )
+        val neighborFace = FaceBox(0.94f, 0.49f, 0.998f, 0.61f)
+        val tiles2 = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = listOf(wideCostumed, rightEdgeNeighbor),
+            existingFaceBoxes = listOf(neighborFace),
+            imageWidth = 768,
+            imageHeight = 1024,
+            maxTiles = 10
+        )
+        assertTrue(
+            "Expected center head tile covering x=0.58, y=0.43 inside wide standing person",
+            tiles2.any { t ->
+                val l = t.tile.left / 768f
+                val r = (t.tile.left + t.tile.width) / 768f
+                val top = t.tile.top / 1024f
+                val b = (t.tile.top + t.tile.height) / 1024f
+                0.58f in l..r && 0.43f in top..b
+            }
         )
     }
 }

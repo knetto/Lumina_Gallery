@@ -3210,7 +3210,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     val isDisembodiedSmallFragment = p.box.height < 0.14f && p.score < 0.60f
                     val touchesBorder = p.box.left <= 0.035f || p.box.right >= 0.965f
                     val isStandardSalient = !isDisembodiedSmallFragment &&
-                        p.score >= 0.40f &&
+                        p.score >= 0.38f &&
                         (minorDim >= 0.055f ||
                             (touchesBorder && p.box.height >= 0.20f && p.score >= 0.45f && minorDim >= 0.035f) ||
                             (p.box.height >= 0.22f && p.score >= 0.50f && minorDim >= 0.038f)) &&
@@ -3285,12 +3285,17 @@ class SemanticSegmentationEngine(private val context: Context) {
                     isShortHeadOnlyPerson -> (pb.bottom + ph * 0.08f).coerceAtMost(1f)
                     else -> min(
                         (pb.bottom + ph * 0.06f).coerceAtMost(1f),
-                        (pb.top + max(ph * 0.46f, pw * 0.92f)).coerceAtMost(1f)
+                        (pb.top + max(ph * 0.46f, min(pw * 0.92f, ph * 0.54f))).coerceAtMost(1f)
                     )
+                }
+                val matchMaxY = if (!isHorizontalPerson && !isShortHeadOnlyPerson) {
+                    min(headB, pb.top + ph * 0.46f) + ph * 0.04f
+                } else {
+                    headB + ph * 0.06f
                 }
                 val matchingFaces = existingFaceBoxes.filter { fb ->
                     fb.centerX in (pb.left - pw * 0.06f)..(pb.right + pw * 0.06f) &&
-                        fb.centerY in headT..(headB + ph * 0.06f)
+                        fb.centerY in headT..matchMaxY
                 }
                 val needsOuterBorderHalfFaceTile =
                     (touchesOuterLeft && matchingFaces.none { it.left <= 0.05f }) ||
@@ -3341,6 +3346,20 @@ class SemanticSegmentationEngine(private val context: Context) {
                             bNorm = headB
                         )
                     }
+                } else if (matchingFaces.size >= 2 && pw >= 0.30f && ph >= 0.45f && !isHorizontalPerson && (
+                    matchingFaces.all { (it.centerX - pb.left) / pw.coerceAtLeast(1e-4f) > 0.72f } ||
+                        matchingFaces.all { (it.centerX - pb.left) / pw.coerceAtLeast(1e-4f) < 0.28f }
+                    )
+                ) {
+                    // Wide standing person box whose matched faces all sit on one far outer edge
+                    // (e.g. bystanders behind the subject's shoulder): still scan the center head!
+                    addTile(
+                        lNorm = pb.left + pw * 0.06f,
+                        tNorm = headT,
+                        rNorm = pb.right - pw * 0.06f,
+                        bNorm = headB,
+                        isSmallScenic = isSmallScenic
+                    )
                 }
             }
             return tiles

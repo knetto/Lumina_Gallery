@@ -4468,15 +4468,18 @@ object FaceClusteringEngine {
                 f.box.width >= 0.025f
         }
         val hasIntentionalHeroSubjectInCrowd = prominentFullBodySubjectCount >= 2 || faces.any {
+            val nearFrontDepthPlane = maxPhotoDepth <= 0f || it.aiDepthScore < 0f ||
+                (maxPhotoDepth - it.aiDepthScore) <= 0.38f
             it.isFrontCameraSelfie ||
                 it.inCameraSubjectArea ||
                 (it.absEulerY <= 24f && abs(it.eulerX) <= 22f &&
                     it.aiSubjectSaliency >= 0.58f &&
-                    (it.aiDepthScore < 0f || it.aiDepthScore >= 0.55f) &&
+                    (it.aiDepthScore < 0f || (it.aiDepthScore >= 0.55f && nearFrontDepthPlane)) &&
                     it.box.width >= 0.095f) ||
                 (it.absEulerY <= 18f && abs(it.eulerX) <= 22f &&
                     it.aiSubjectSaliency >= 0.78f &&
                     it.aiDepthScore >= 0.50f &&
+                    nearFrontDepthPlane &&
                     it.matchedPersonHeight >= 0.44f &&
                     it.yoloPersonScore >= 0.85f &&
                     it.box.width >= 0.060f)
@@ -4988,6 +4991,8 @@ object FaceClusteringEngine {
                 f.aiDepthScore >= 0.55f &&
                 (maxPhotoDepth <= 0f || (maxPhotoDepth - f.aiDepthScore) <= 0.22f) &&
                 faces.any { p -> p.index != f.index && p.aiSubjectSaliency >= 0.58f && p.aiDepthScore >= 0.60f }
+            val nearFrontPlaneInCrowd = maxPhotoDepth <= 0f || f.aiDepthScore < 0f ||
+                (maxPhotoDepth - f.aiDepthScore) <= 0.38f
             val intentionalForegroundInCrowd = f.inCameraSubjectArea ||
                 f.isFrontCameraSelfie ||
                 heldForegroundChildInCrowd ||
@@ -5000,6 +5005,7 @@ object FaceClusteringEngine {
                     f.yoloPersonScore >= 0.85f &&
                     f.aiSubjectSaliency >= 0.78f &&
                     f.aiDepthScore >= 0.52f &&
+                    nearFrontPlaneInCrowd &&
                     relW >= 0.032f &&
                     f.absEulerY <= 36f &&
                     (f.sharpnessScore <= 0f || f.sharpnessScore >= 8f)) ||
@@ -5008,14 +5014,15 @@ object FaceClusteringEngine {
                     abs(f.eulerX) <= 22f &&
                     (f.sharpnessScore <= 0f || f.sharpnessScore >= 11f) &&
                     (f.aiSubjectSaliency < 0f || f.aiSubjectSaliency >= 0.58f) &&
-                    (f.aiDepthScore < 0f || f.aiDepthScore >= 0.55f) && (
+                    (f.aiDepthScore < 0f || (f.aiDepthScore >= 0.55f && nearFrontPlaneInCrowd)) && (
                         relW >= 0.095f ||
                             (relW >= 0.072f && f.box.centerX in 0.20f..0.80f && f.absEulerY <= 22f &&
                                 f.aiSubjectSaliency >= 0.72f &&
-                                (f.aiDepthScore < 0f || f.aiDepthScore >= 0.60f) &&
+                                (f.aiDepthScore < 0f || (f.aiDepthScore >= 0.60f && nearFrontPlaneInCrowd)) &&
                                 (f.matchedPersonHeight <= 0f || f.matchedPersonHeight >= 0.34f)) ||
                             (relW >= 0.068f && f.box.centerX in 0.20f..0.80f && f.absEulerY <= 22f &&
-                                f.matchedPersonHeight >= 0.38f && f.aiSubjectSaliency >= 0.72f && f.aiDepthScore >= 0.62f) ||
+                                f.matchedPersonHeight >= 0.38f && f.aiSubjectSaliency >= 0.72f &&
+                                f.aiDepthScore >= 0.62f && nearFrontPlaneInCrowd) ||
                             (relW >= 0.058f && f.matchedPersonHeight >= 0.34f &&
                                 (f.index in fFormationMemberIds || f.index in foregroundAnchorIds ||
                                     faces.count { p -> p.box.width >= 0.058f && p.aiSubjectSaliency >= 0.58f } >= 2))
