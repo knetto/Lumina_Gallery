@@ -483,6 +483,32 @@ class RecognitionBenchmark : Instrumentation() {
                         exif = ExifMetadata(null, null, null, null, null, null, null, null), isLocal = true,
                         localContentUri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file).toString(),
                         relativePath = relativePath)
+                    if (mode == "tapFace") {
+                        val tapTrace = if (enableTrace) ArrayList<String>(32) else null
+                        manager.diagnosticTraceSink = tapTrace?.let { list -> { line -> list.add(line) } }
+                        val res = try {
+                            manager.rescanFaceOrPetRegion(
+                                item = item,
+                                tapNormX = tapXArg,
+                                tapNormY = tapYArg,
+                                allowManualBoxLink = false
+                            )
+                        } finally {
+                            manager.diagnosticTraceSink = null
+                        }
+                        val rowObj = JSONObject()
+                            .put("file", file.name)
+                            .put("tapX", tapXArg.toDouble())
+                            .put("tapY", tapYArg.toDouble())
+                            .put("found", res?.foundByDetector == true)
+                            .put("kind", res?.entityKind ?: JSONObject.NULL)
+                            .put("status", res?.statusLabel ?: JSONObject.NULL)
+                            .put("box", res?.box?.let { b -> JSONArray(listOf(b.left, b.top, b.right, b.bottom)) } ?: JSONObject.NULL)
+                        if (tapTrace != null) rowObj.put("trace", JSONArray(tapTrace))
+                        out.appendLine(rowObj.toString())
+                        out.flush()
+                        continue
+                    }
                     if (mode == "cutout") {
                         val t0 = System.currentTimeMillis()
                         val lifted = manager.liftSubjectAtPoint(item, tapNormX = tapXArg, tapNormY = tapYArg)

@@ -542,6 +542,39 @@ class LookalikePromptGuardTest {
                 hasKnownPersonInPhoto = true
             )
         )
+        // Boat filming man in STANDARD_OR_CROWD (`relW = 0.035`, `scenePersonCount = 4`) must NEVER
+        // render a useless "Tap to tag" unlinked box even if SRS roleProb is high — stays silently
+        // in background_face_memory instead!
+        assertFalse(
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = FaceClusteringEngine.PhotoSceneType.STANDARD_OR_CROWD,
+                isViewerOnlyRecovery = false,
+                isBackgroundPasserby = false,
+                confirmedFace = true,
+                isSideProfileOnly = false,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = 0.54f,
+                aiDepthScore = 0.32f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isManualUserRescan = true,
+                yoloPersonScore = 0.84f,
+                relWidth = 0.035f,
+                absEulerY = 8.6f,
+                isDegradedNoDrift = true,
+                rawFeatureNorm = 23.1f,
+                isPosedGroupMember = false,
+                scrfdConfidence = 0.90f,
+                juryRealHumanProb = 0.96f,
+                roleProb = 0.85f,
+                scenePersonCount = 4,
+                isAnonymousCrowdSceneCue = false
+            )
+        )
     }
 
     @Test
