@@ -713,6 +713,8 @@ object QwenRoleReasonerCore {
         val minWidth = .35f * faces.maxOf { it.relW }
         val disputed = faces.filter {
             !it.beforePrimary && it.gate == VlmFaceGate.CONFIDENT_B.name &&
+                it.bgFaceId?.contains("_bg_crowd_") != true &&
+                it.bgFaceId?.contains("_bg_masked_") != true &&
                 (scores[it.faceIndex] ?: Float.NaN) in DEFAULT_TAU_RESCUE..1f
         }.sortedBy { it.left }.mapIndexed { i, face -> face.copy(somNumber = i + 1) }
         if (disputed.none { it.relW >= minWidth }) return null
@@ -843,7 +845,11 @@ object QwenRoleReasonerCore {
         if (face.gate != VlmFaceGate.UNCERTAIN.name || probability !in 0f..1f) return VlmRoleDecision.KEEP
         val isUnknownOneTimeFace = galleryPrior == null ||
             (!galleryPrior.isNamedOrFavorite && galleryPrior.knownPhotoCount < 2)
-        if (!face.beforePrimary && isUnknownOneTimeFace && (hasDominantPetOrNonFace || isCrowdOrPosterScene)) {
+        val isPass1AnonymousCrowdOrMaskedBg = face.bgFaceId?.contains("_bg_crowd_") == true ||
+            face.bgFaceId?.contains("_bg_masked_") == true
+        if (!face.beforePrimary && isUnknownOneTimeFace &&
+            (hasDominantPetOrNonFace || isCrowdOrPosterScene || isPass1AnonymousCrowdOrMaskedBg)
+        ) {
             return VlmRoleDecision.KEEP
         }
         if (face.secondLook || seededFromLibrary || allFaces.isEmpty() || face.aiSaliency < 0f || face.aiDepth < 0f) {

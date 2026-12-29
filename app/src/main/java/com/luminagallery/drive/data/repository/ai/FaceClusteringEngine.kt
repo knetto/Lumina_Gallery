@@ -4084,6 +4084,33 @@ object FaceClusteringEngine {
             }
         }
         val hasSalientNonFaceSubjectElsewhere = maxMaskFgFraction >= 0.04f && maxPhotoSaliency in 0f..0.30f
+        val sceneForegroundDepth = faces.mapNotNull { f ->
+            f.sceneForegroundDepth.takeIf { it >= 0f }
+        }.maxOrNull() ?: -1f
+        val dominantFgObjArea = faces.maxOfOrNull { it.dominantForegroundObjectArea } ?: 0f
+        val dominantFgObjDepth = faces.mapNotNull { f -> f.dominantForegroundObjectDepth.takeIf { it >= 0f } }.maxOrNull() ?: -1f
+        val isDominantObjectWithPeekingSpectators = dominantFgObjArea >= 0.12f &&
+            dominantFgObjDepth >= 0.55f &&
+            maxRelWidth < 0.068f &&
+            faces.isNotEmpty() &&
+            faces.all { f ->
+                (f.aiDepthScore in 0f..(dominantFgObjDepth - 0.16f)) ||
+                    (f.faceOnlySaliency in 0f..0.32f) ||
+                    (f.aiSubjectSaliency in 0f..0.28f)
+            }
+        // When EVERY face in a photo is tiny (< 4.8% width) with near-zero saliency (<= 0.10)
+        // behind a salient foreground non-face subject (e.g. an exhibition vehicle, statue, or
+        // dominant foreground object at depth >= 0.50), spatially clustered spectators peering
+        // over that object must never hijack posed/body-backed group detection!
+        val isZeroSaliencyBackgroundStripBehindForeground = faces.isNotEmpty() &&
+            maxRelWidth < 0.048f &&
+            maxPhotoSaliency in 0f..0.10f &&
+            (isDominantObjectWithPeekingSpectators || (
+                maxPhotoDepth in 0f..0.28f &&
+                    (sceneForegroundDepth >= 0.50f ||
+                        dominantFgObjDepth >= 0.50f ||
+                        maxMaskFgFraction >= 0.08f)
+                ))
         // Multi-row posed group photo detector (e.g., school class, sports team, 4:3 or 16:9 family
         // reunion on steps): distinguished from 1-2 foreground subjects in front of a street/tourist
         // crowd by having >= 4 substantial camera-facing faces, >= 60-65% camera-facing peers, and
@@ -4209,6 +4236,7 @@ object FaceClusteringEngine {
         val isBodyBackedGroupPhoto = faces.size in 5..64 &&
             !anyHasNoForegroundSubject &&
             !crowdBlocksWeakGroup &&
+            !isZeroSaliencyBackgroundStripBehindForeground &&
             faces.none { it.isStagePerformerSceneCue } &&
             maxGeomScale >= 0.040f &&
             bodyBackedClearGroupCount >= 5 &&
@@ -4218,10 +4246,12 @@ object FaceClusteringEngine {
             similarScaleCount.toFloat() / faces.size.toFloat() >= 0.60f
         // Coherent row/grid posed group (e.g. 10-person wedding family, basketball team, 14-person
         // hotel steps photo, 40-person school/wedding portrait) — resilient when U2-Net-P highlights
-        // an altar/table instead of faces, while still rejecting zero-subject street crowds!
+        // an altar/table instead of faces, while still rejecting zero-subject street crowds and
+        // tiny far-plane spectator strips behind a foreground vehicle/exhibit!
         val isCoherentClusteredPosedGroup = faces.size in 5..64 &&
             !anyHasNoForegroundSubject &&
             !crowdBlocksWeakGroup &&
+            !isZeroSaliencyBackgroundStripBehindForeground &&
             faces.none { it.isStagePerformerSceneCue } &&
             maxGeomScale >= 0.036f &&
             wideSubstantialCount >= 4 &&
@@ -4530,7 +4560,8 @@ object FaceClusteringEngine {
             !hasIntentionalHeroSubjectInCrowd &&
             faces.any { it.aiDepthScore >= 0.75f } &&
             faces.count { it.aiDepthScore in 0f..0.44f } * 2 >= faces.size
-        val effectiveCrowdBlocksWeakGroup = crowdBlocksWeakGroup || isDepthSplitStreetCrowd
+        val effectiveCrowdBlocksWeakGroup = crowdBlocksWeakGroup || isDepthSplitStreetCrowd ||
+            isZeroSaliencyBackgroundStripBehindForeground
         val isCoherentGroupScene = isPosedMultiRowGroupPhoto ||
             isUniformSoleSubjectProfileRow ||
             isSalientCompactSoleSubjectGroup ||
@@ -4602,9 +4633,6 @@ object FaceClusteringEngine {
         val isAnonymousCrowdScene = !isCoherentGroupScene && !anyFrontSelfie &&
             (sparseCrowdOfBacks || unposedDenseCrowd || siglipConfirmedCrowd)
 
-        val sceneForegroundDepth = faces.mapNotNull { f ->
-            f.sceneForegroundDepth.takeIf { it >= 0f }
-        }.maxOrNull() ?: -1f
         fun isDepthContradictedSaliencyBleed(f: FaceSalienceInput): Boolean =
             !isCoherentGroupScene &&
                 !f.inCameraSubjectArea &&
@@ -4617,17 +4645,6 @@ object FaceClusteringEngine {
         val isCompactSalientForegroundNonFaceScene = maxMaskFgFraction >= 0.03f &&
             maxPhotoSaliency in 0f..0.16f &&
             sceneForegroundDepth >= 0.55f
-        val dominantFgObjArea = faces.maxOfOrNull { it.dominantForegroundObjectArea } ?: 0f
-        val dominantFgObjDepth = faces.mapNotNull { f -> f.dominantForegroundObjectDepth.takeIf { it >= 0f } }.maxOrNull() ?: -1f
-        val isDominantObjectWithPeekingSpectators = dominantFgObjArea >= 0.12f &&
-            dominantFgObjDepth >= 0.55f &&
-            maxRelWidth < 0.068f &&
-            faces.isNotEmpty() &&
-            faces.all { f ->
-                (f.aiDepthScore in 0f..(dominantFgObjDepth - 0.16f)) ||
-                    (f.faceOnlySaliency in 0f..0.32f) ||
-                    (f.aiSubjectSaliency in 0f..0.28f)
-            }
         val isNonFaceMainSubjectScene = !isCoherentGroupScene && (
             isDominantObjectWithPeekingSpectators || (
                 (maxMaskFgFraction >= 0.05f || isCompactSalientForegroundNonFaceScene) &&
@@ -15981,6 +15998,34 @@ object FaceClusteringEngine {
                 if (targetEval.rawSim < infantCrossFloor) continue
             }
             if (targetEval.wasNegativeVeto) continue
+
+            // Guard unclustered background / `_bg_masked_` prompts against single-prototype noise
+            // flukes (e.g. a blurred edge fragment hitting 1 noisy prototype at ~0.42 while having
+            // orthogonal/negative ~0.00 cosine similarity to a multi-photo person's centroid).
+            if (isHuman && isUnclusteredBystander && target.sampleCount >= 2 && target.centroid.size == dim) {
+                val targetCentroidSim = cosineSimilarity(face.embedding, target.centroid)
+                var agreeingProtoCount = 0
+                for (p in target.prototypes) {
+                    if (p.embedding.size == dim && cosineSimilarity(face.embedding, p.embedding) >= 0.36f) {
+                        agreeingProtoCount++
+                    }
+                }
+                var agreeingMemberCount = 0
+                for (m in target.memberReviewEmbeddings) {
+                    if (m.size == dim && cosineSimilarity(face.embedding, m) >= 0.38f) {
+                        agreeingMemberCount++
+                    }
+                }
+                val hasMultiRefConsensus = agreeingProtoCount >= 2 || agreeingMemberCount >= 2
+                val isMaskedOrTinyBg = face.faceId.contains("_bg_masked_") ||
+                    face.qualityScore < 0.45f ||
+                    (faceBox.width > 0f && faceBox.width < 0.040f)
+                if (isMaskedOrTinyBg) {
+                    if (targetCentroidSim < 0.16f && !(targetCentroidSim >= 0.10f && hasMultiRefConsensus)) continue
+                } else {
+                    if (targetCentroidSim < 0.12f && !hasMultiRefConsensus) continue
+                }
+            }
 
             val (effectiveRaw, bestMemberSim, _) = if (isHuman) {
                 computeMemberMatchRaw(face.embedding, target, targetEval.rawSim)

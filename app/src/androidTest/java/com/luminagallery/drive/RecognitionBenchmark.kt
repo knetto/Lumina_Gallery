@@ -465,6 +465,9 @@ class RecognitionBenchmark : Instrumentation() {
         }
         val db = Room.inMemoryDatabaseBuilder(app, GalleryDatabase::class.java).build()
         val c = app.container
+        // Prevent any scheduled app background scan from competing for RAM with benchmark models.
+        runCatching { c.smartRecognitionManager.pauseLibraryScan() }
+        runCatching { androidx.work.WorkManager.getInstance(app).cancelAllWork() }
         val manager = SmartRecognitionManager(isolated, db, c.localMediaRepository, c.offlineMediaManager,
             c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor)
         var knownPrintReference: PersonClusterEntity? = null
@@ -671,7 +674,20 @@ class RecognitionBenchmark : Instrumentation() {
                             listOf(it.bboxLeft, it.bboxTop, it.bboxRight, it.bboxBottom)
                         }))
                     }
-                    if (traceLines != null) rowObj.put("trace", JSONArray(traceLines))
+                    if (traceLines != null) {
+                        rowObj.put("trace", JSONArray(traceLines))
+                        val bgRows = db.smartRecognitionDao().getBackgroundFaceMemoriesForItem(item.id)
+                        val bgArr = JSONArray()
+                        for (bg in bgRows) {
+                            bgArr.put(
+                                JSONObject()
+                                    .put("bgFaceId", bg.bgFaceId)
+                                    .put("quality", bg.qualityScore.toDouble())
+                                    .put("box", JSONArray(listOf(bg.bboxLeft, bg.bboxTop, bg.bboxRight, bg.bboxBottom)))
+                            )
+                        }
+                        rowObj.put("bgMemories", bgArr)
+                    }
                     out.appendLine(rowObj.toString())
                     out.flush()
                   } catch (t: Throwable) {

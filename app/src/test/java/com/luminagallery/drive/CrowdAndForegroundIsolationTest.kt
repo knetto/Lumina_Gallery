@@ -1435,4 +1435,319 @@ class CrowdAndForegroundIsolationTest {
         assertEquals(setOf("boat_100759", "parade_101215"), plan.photosToRecheck.map { it.first.id }.toSet())
         assertEquals(1, plan.upToDateCount)
     }
+
+    @Test
+    fun scenario30_legoCarZeroSaliencyBackgroundStripBlocksPosedGroupHijack() {
+        // Reproduces IMG_20181022_102214.jpg: 13 tiny (2.0–3.1% width) spatially clustered expo
+        // spectators peering over a giant foreground Lego Bugatti (zero U2-Net saliency, far depth).
+        // Must classify as NON_FACE_MAIN_SUBJECT with ALL 13 faces as BACKGROUND_PASSERBY (never
+        // hijacking `isCoherentClusteredPosedGroup`)!
+        val spectators = (0 until 13).map { i ->
+            val left = 0.08f + (i % 7) * 0.11f
+            val top = if (i < 7) 0.08f else 0.15f
+            val w = 0.020f + (i % 4) * 0.0035f
+            val h = w * 1.35f
+            FaceSalienceInput(
+                index = i,
+                box = FaceBox(left, top, left + w, top + h),
+                sharpnessScore = 20f,
+                edgeAcuityScore = 30f,
+                absEulerY = (i % 3) * 8f,
+                aiSubjectSaliency = 0.001f,
+                faceOnlySaliency = 0.001f,
+                maskForegroundFraction = 0.42f,
+                aiDepthScore = 0.02f + (i % 5) * 0.03f,
+                sceneForegroundDepth = 0.85f,
+                dominantForegroundObjectArea = 0.48f,
+                dominantForegroundObjectDepth = 0.86f,
+                scenePersonCount = 17,
+                matchedPersonHeight = 0.14f,
+                yoloPersonScore = 0.55f,
+                rawFeatureNorm = 23.0f
+            )
+        }
+        val decisions = FaceClusteringEngine.classifyFaceSalienceDetailed(spectators)
+        assertEquals(13, decisions.size)
+        for (i in 0 until 13) {
+            val dec = decisions[i]!!
+            assertEquals("Spectator $i must be NON_FACE_MAIN_SUBJECT", PhotoSceneType.NON_FACE_MAIN_SUBJECT, dec.sceneType)
+            assertEquals("Spectator $i must be BACKGROUND_PASSERBY", FaceSalienceTier.BACKGROUND_PASSERBY, dec.tier)
+            assertFalse("Spectator $i must NOT be flagged isPosedGroupMember", dec.isPosedGroupMember)
+        }
+
+        // Control: a genuine dark-room/altar posed group with larger foreground-depth faces (relW=0.055,
+        // dep=0.55) MUST still classify as COHERENT_GROUP / PRIMARY_SUBJECT even if saliency is low!
+        val posedGroup = (0 until 8).map { i ->
+            val left = 0.10f + i * 0.10f
+            FaceSalienceInput(
+                index = i,
+                box = FaceBox(left, 0.32f, left + 0.055f, 0.40f),
+                sharpnessScore = 22f,
+                edgeAcuityScore = 32f,
+                absEulerY = 8f,
+                aiSubjectSaliency = 0.05f,
+                maskForegroundFraction = 0.20f,
+                aiDepthScore = 0.55f,
+                sceneForegroundDepth = 0.65f,
+                scenePersonCount = 8,
+                matchedPersonHeight = 0.45f,
+                yoloPersonScore = 0.85f,
+                rawFeatureNorm = 22.0f
+            )
+        }
+        val groupDecisions = FaceClusteringEngine.classifyFaceSalienceDetailed(posedGroup)
+        assertEquals(PhotoSceneType.COHERENT_GROUP, groupDecisions[0]?.sceneType)
+        assertTrue(groupDecisions.values.all { it.tier == FaceSalienceTier.PRIMARY_SUBJECT })
+    }
+
+    @Test
+    fun scenario31_unclusteredBackgroundMaskedPromptRejectsSingleNoisyPrototypeFluke() {
+        val t0 = 1_540_196_534_000L
+        val coreVec = arcVec(0 to 1.0f)
+        val noisyProtoVec = arcVec(1 to 1.0f)
+        val jesse = ClusterCandidate(
+            personId = "p_jesse",
+            centroid = coreVec,
+            sampleCount = 8,
+            isNamed = true,
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            ageBand = FaceAgeBand.STANDARD,
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(coreVec, FaceAgeBand.STANDARD, t0, t0, sampleCount = 7),
+                FaceClusteringEngine.FacePrototype(noisyProtoVec, FaceAgeBand.STANDARD, t0, t0, sampleCount = 1)
+            ),
+            photoIds = setOf("j1", "j2", "j3", "j4", "j5", "j6", "j7", "j8")
+        )
+
+        // Exact IMG_20181022_102214.jpg false non-face blob: centroidSim = -0.0020, bestProtoSim = 0.4175
+        val fakeBlobEmb = arcVec(
+            0 to -0.0020f,
+            1 to 0.4175f,
+            2 to sqrt(1f - 0.0020f * 0.0020f - 0.4175f * 0.4175f)
+        )
+        val fakeMaskedCandidate = FaceClusteringEngine.RetroactiveFaceCandidate(
+            faceId = "local_5780_bg_masked_18",
+            itemId = "local_5780",
+            sourcePersonId = "",
+            embedding = fakeBlobEmb,
+            qualityScore = 0.4047f,
+            ageBand = FaceAgeBand.STANDARD,
+            photoEpochMs = t0,
+            bboxLeft = 0.034f,
+            bboxTop = 0.146f,
+            bboxRight = 0.059f,
+            bboxBottom = 0.190f
+        )
+        val blocked = FaceClusteringEngine.findBorderlineMatchesForPerson(
+            target = jesse,
+            allClusters = listOf(jesse),
+            candidateFaces = listOf(fakeMaskedCandidate)
+        )
+        assertTrue(
+            "Single noisy prototype fluke (centroidSim=-0.002, protoSim=0.4175) must NEVER prompt",
+            blocked.isEmpty()
+        )
+
+        // Genuine borderline match with real centroid agreement (centroidSim = 0.34, protoSim = 0.43) MUST still prompt!
+        val realMatchEmb = arcVec(
+            0 to 0.34f,
+            1 to 0.43f,
+            3 to sqrt(1f - 0.34f * 0.34f - 0.43f * 0.43f)
+        )
+        val realCandidate = fakeMaskedCandidate.copy(
+            faceId = "real_photo_bg_masked_1",
+            itemId = "real_photo",
+            embedding = realMatchEmb
+        )
+        val surfaced = FaceClusteringEngine.findBorderlineMatchesForPerson(
+            target = jesse,
+            allClusters = listOf(jesse),
+            candidateFaces = listOf(realCandidate)
+        )
+        assertEquals("Genuine borderline match with real centroid agreement must still surface", 1, surfaced.size)
+    }
+
+    @Test
+    fun scenario32_qwenNeverRescuesPass1AnonymousCrowdBystanderIntoNewUnnamedCluster() {
+        // Reproduces 20221126_101215.jpg ("bystander lady" behind Sinterklaas): Pass-1 already
+        // classified her as `_bg_crowd_` (`beforePrimary = false`), even when 6-way softmax
+        // `isCrowdOrPosterScene` happens to be false and SRS+Qwen both score high.
+        val bystanderLady = com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.VlmFaceEvidence(
+            faceIndex = 1,
+            somNumber = 2,
+            faceId = null,
+            bgFaceId = "local_3968_bg_crowd_1",
+            left = 0.76f,
+            top = 0.19f,
+            right = 0.84f,
+            bottom = 0.27f,
+            gate = com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name,
+            beforePrimary = false,
+            relW = 0.0746f,
+            aiDepth = 0.42f,
+            aiSaliency = 0.98f,
+            matchedPersonHeight = 0.58f,
+            sharpness = 26.4f,
+            absEulerY = 17.9f,
+            setTransformerProb = 0.933f
+        )
+        // Unknown 1-time crowd spectator -> MUST stay KEEP (never spawn brand-new 1-photo cluster!)
+        val unknownDecision = com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.residualRoleDecision(
+            face = bystanderLady,
+            allFaces = listOf(bystanderLady),
+            scenePersonCount = 9,
+            probability = 0.95f,
+            seededFromLibrary = false,
+            galleryPrior = null,
+            hasRealLogprobs = true,
+            isCrowdOrPosterScene = false,
+            isAlreadyPlattCalibrated = true
+        )
+        assertEquals(
+            "Unknown 1-time Pass-1 _bg_crowd_ spectator must NEVER be rescued into a new cluster",
+            com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.VlmRoleDecision.KEEP,
+            unknownDecision
+        )
+
+        // Focused rescue request must also exclude `_bg_crowd_` faces
+        val payload = com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.VlmPhotoReviewPayload(
+            itemId = "local_3968",
+            totalFaces = 2,
+            scenePersonCount = 9,
+            hasNoFg = false,
+            posterCue = false,
+            faces = listOf(
+                bystanderLady.copy(faceIndex = 0, somNumber = 1, beforePrimary = true, bgFaceId = null, faceId = "f0"),
+                bystanderLady.copy(gate = com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_B.name)
+            )
+        )
+        assertNull(
+            "focusedRequest must not blindly rescue _bg_crowd_ bystanders",
+            com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.focusedRequest(payload, mapOf(1 to 0.95f))
+        )
+
+        // Named/known recurring person caught in a crowd photo CAN still be rescued into their known profile!
+        val knownDecision = com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.residualRoleDecision(
+            face = bystanderLady,
+            allFaces = listOf(bystanderLady),
+            scenePersonCount = 9,
+            probability = 0.95f,
+            seededFromLibrary = false,
+            galleryPrior = com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.FaceGalleryPrior(
+                isNamedOrFavorite = true,
+                knownPhotoCount = 12
+            ),
+            hasRealLogprobs = true,
+            isCrowdOrPosterScene = true,
+            isAlreadyPlattCalibrated = true
+        )
+        assertEquals(
+            "Named/known person in a crowd photo can still be rescued into their known cluster",
+            com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY,
+            knownDecision
+        )
+    }
+
+    @Test
+    fun scenario33_cleanSmallGroupPaintingSideProfilesSpawnSinglePhotoProfiles() {
+        // Reproduces IMG_20261211_122448.jpg: blond guy painting a wooden box with Sara in a
+        // 2-person indoor room (yaw=59.9°, relW=0.0611, norm=21.0, juryReal=0.95, yolo=0.95,
+        // matchedPersonHeight=0.31, roleProb=0.22..0.44, wouldShowInViewer=true, fresh rebuild).
+        assertTrue(
+            "Blond guy painting with Sara must spawn a Single-photo profile instead of 'Tap to tag'",
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 59.9f,
+                relWidth = 0.0611f,
+                maxForegroundRelWidth = 0.0611f,
+                quality = 0.5383f,
+                rawFeatureNorm = 21.0f,
+                juryRealHumanProb = 0.95f,
+                roleProb = 0.219f,
+                isManualUserRescan = false,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 2,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = false,
+                isAnonymousCrowdSceneCue = false,
+                yoloPersonScore = 0.95f,
+                matchedPersonHeight = 0.31f
+            )
+        )
+        // Reproduces IMG_20261211_122455.jpg: Sara close-up painting (1 face, 2 YOLO people,
+        // yaw=60.7°, relW=0.0747, norm=17.0, juryReal=0.91, yolo=0.95, matchedPersonHeight=0.71).
+        assertTrue(
+            "Sara painting close-up (1 face, yaw=60.7°, pH=0.71) must spawn a Single-photo profile",
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 1,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 60.7f,
+                relWidth = 0.0747f,
+                maxForegroundRelWidth = 0.0747f,
+                quality = 0.590f,
+                rawFeatureNorm = 17.0f,
+                juryRealHumanProb = 0.91f,
+                roleProb = 0.106f,
+                isManualUserRescan = false,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 1,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = false,
+                isAnonymousCrowdSceneCue = false,
+                yoloPersonScore = 0.95f,
+                matchedPersonHeight = 0.71f
+            )
+        )
+        // Control: same geometry inside a 6-person crowd or anonymous crowd cue MUST stay blocked!
+        assertFalse(
+            "4+ person crowd side profile must stay blocked",
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 59.9f,
+                relWidth = 0.0611f,
+                maxForegroundRelWidth = 0.0611f,
+                quality = 0.5383f,
+                rawFeatureNorm = 21.0f,
+                juryRealHumanProb = 0.95f,
+                roleProb = 0.219f,
+                isManualUserRescan = false,
+                wouldShowInViewer = true,
+                totalPhotoFaceCount = 2,
+                scenePersonCount = 6,
+                hasKnownPersonInPhoto = false,
+                isAnonymousCrowdSceneCue = false,
+                yoloPersonScore = 0.95f,
+                matchedPersonHeight = 0.31f
+            )
+        )
+    }
 }

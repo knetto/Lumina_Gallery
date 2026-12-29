@@ -2973,7 +2973,11 @@ class SmartRecognitionManager(
                                             siblings = emptyList(),
                                             burstTotalFramesOverride = 1 + siblingsByKeyframe[kfId].orEmpty().size
                                         )
+                                        val sibHasPass1AnonCrowd = sibPayload.faces.any {
+                                            it.bgFaceId?.contains("_bg_crowd_") == true
+                                        }
                                         val sibIsCrowdOrPoster = sibPayload.posterCue || sibPayload.hasNoFg ||
+                                            sibHasPass1AnonCrowd ||
                                             (sibPayload.sceneCrowdMargin.isFinite() && sibPayload.sceneCrowdMargin > 0f)
                                         val needsSibBitmap = sibPayload.faces.any { sf ->
                                             val sibPersonalShift = if (!sibPayload.posterCue && personalRoleAdapterStore.currentAdapter() != null) {
@@ -3331,7 +3335,8 @@ class SmartRecognitionManager(
     ): Pair<Int, Int> {
         if (probsByFaceIndex.isEmpty()) return 0 to 0
 
-        val isCrowdOrPosterScene = payload.posterCue || payload.hasNoFg ||
+        val hasPass1AnonymousCrowd = payload.faces.any { it.bgFaceId?.contains("_bg_crowd_") == true }
+        val isCrowdOrPosterScene = payload.posterCue || payload.hasNoFg || hasPass1AnonymousCrowd ||
             (payload.sceneCrowdMargin.isFinite() && payload.sceneCrowdMargin > 0f)
         val rescueRequests = ArrayList<Pair<QwenRoleReasonerCore.VlmFaceEvidence, Float>>()
         val vetoRequests = ArrayList<Pair<QwenRoleReasonerCore.VlmFaceEvidence, Float>>()
@@ -3464,6 +3469,22 @@ class SmartRecognitionManager(
                     rejectedPairs = rejectedPairs
                 )
 
+                val bgIdForGuard = bgRow?.bgFaceId ?: ev.bgFaceId
+                val isAnonOrMaskedBg = bgIdForGuard != null &&
+                    (bgIdForGuard.contains("_bg_crowd_") || bgIdForGuard.contains("_bg_masked_"))
+                // Belt-and-suspenders structural guard: Pass-1 `_bg_crowd_` / `_bg_masked_`
+                // spectators must NEVER birth brand-new 1-photo unnamed stranger clusters via
+                // Qwen Pass-2, and may only attach to an existing cluster that satisfies the
+                // established/known anonymous-crowd promotion policy!
+                if (isAnonOrMaskedBg) {
+                    val matchedCand = match?.personId?.let { mpId ->
+                        humanCandidates.firstOrNull { it.personId == mpId }
+                    }
+                    if (matchedCand == null || !isAnonymousCrowdPromotionAllowed(bgIdForGuard, matchedCand)) {
+                        continue
+                    }
+                }
+
                 val promotedFaceId = "${itemId}_vlmr_${ev.faceIndex}_${UUID.randomUUID().toString().take(6)}"
                 var cropPath: String? = existingUnlinked?.cropPath
                 if (cropPath.isNullOrBlank() && sourceBitmap != null && !sourceBitmap.isRecycled) {
@@ -3590,6 +3611,21 @@ class SmartRecognitionManager(
                     }
                     rescuedCount++
                     outApplied[ev.faceIndex] = QwenRoleReasonerCore.VlmRoleDecision.RESCUE_TO_PRIMARY
+                    if (liveMonitor.isEnabled) {
+                        liveMonitor.record("QWEN_ROLE_DECISION") {
+                            str("itemId", itemId)
+                            strNonBlank("file", mediaItem?.name)
+                            int("faceIdx", ev.faceIndex)
+                            str("action", "RESCUE_TO_PRIMARY")
+                            strNonBlank("bgFaceId", bgRow?.bgFaceId ?: ev.bgFaceId)
+                            strNonBlank("targetPid", targetPid)
+                            bool("createdNewCluster", createdCluster != null)
+                            bool("isCrowdOrPoster", isCrowdOrPosterScene)
+                            float("pSubject", pSubject)
+                            float("srsProb", ev.setTransformerProb)
+                            float("relW", ev.relW)
+                        }
+                    }
                 } else if (cropPath != null && cropPath != existingUnlinked?.cropPath) {
                     cropPathsToMaybeDelete.add(cropPath)
                 }
@@ -3652,6 +3688,20 @@ class SmartRecognitionManager(
                 existingFace.cropPath?.let { cropPathsToMaybeDelete.add(it) }
                 vetoedCount++
                 outApplied[ev.faceIndex] = QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER
+                if (liveMonitor.isEnabled) {
+                    liveMonitor.record("QWEN_ROLE_DECISION") {
+                        str("itemId", itemId)
+                        strNonBlank("file", mediaItem?.name)
+                        int("faceIdx", ev.faceIndex)
+                        str("action", "VETO_TO_BYSTANDER")
+                        strNonBlank("faceId", existingFace.faceId)
+                        strNonBlank("ownerPid", existingFace.personId)
+                        bool("isCrowdOrPoster", isCrowdOrPosterScene)
+                        float("pSubject", pSubject)
+                        float("srsProb", ev.setTransformerProb)
+                        float("relW", ev.relW)
+                    }
+                }
             }
         }
 
@@ -17846,12 +17896,16 @@ class SmartRecognitionManager(
                         }
                     }
                 }
+                val computedRoleProbs = FloatArray(preSrsInputs.size) { -1f }
+                val computedRawProbs = FloatArray(preSrsInputs.size) { -1f }
+                val computedSeedStds = FloatArray(preSrsInputs.size) { -1f }
                 for (si in preSrsInputs.indices) {
                     val inp = preSrsInputs[si]
                     val rawP = srs2Probs[si]
                     val seedStd = srs2Stds?.getOrNull(si) ?: -1f
-                    val srsConfident = seedStd < 0f || seedStd <= 0.78f
                     if (rawP !in 0f..1f) continue
+                    computedRawProbs[si] = rawP
+                    computedSeedStds[si] = seedStd
                     val behavPair = behavByIdx[inp.index]
                     val attnNode = attnGraph[inp.index]
                     val limbM = limbContacts[inp.index]
@@ -17957,7 +18011,6 @@ class SmartRecognitionManager(
                         motionPhotoDynamicsShift = motionDynamicsShifts[inp.index] ?: 0f,
                         darkRoomScreenGlowPenalty = screenGlowPenalty
                     )
-                    val curDec = adjustedSalienceByFaceIdx[inp.index] ?: continue
                     val pf = preparedByIdx[inp.index]
                     val personalRoleFeatures = PersonalRoleAdapter.extractFeaturesFromSalienceInput(
                         face = inp,
@@ -17973,7 +18026,27 @@ class SmartRecognitionManager(
                     ) {
                         personalRoleAdapterStore.predictResidualLogit(personalRoleFeatures)
                     } else 0f
-                    val roleProb = PersonalRoleAdapter.applyResidualLogit(baseRoleProb, personalResidualLogit)
+                    computedRoleProbs[si] = PersonalRoleAdapter.applyResidualLogit(baseRoleProb, personalResidualLogit)
+                }
+                val maxPreSrsRelWidth = preSrsInputs.maxOfOrNull { it.box.width } ?: 0f
+                // Defense-in-depth unanimous SRS non-subject crowd veto: when 4+ tiny faces all
+                // have near-zero saliency (<= 0.12) and SRS unanimously scores EVERY face in the
+                // photo <= 0.34 (zero subjects detected anywhere in the frame!), do not let a false
+                // posed-group flag or tiny zero-saliency youth badge leak background spectators.
+                val isUnanimousSrsNonSubjectCrowd = preSrsInputs.size >= 4 &&
+                    maxSceneFaceSal in 0f..0.12f &&
+                    maxPreSrsRelWidth < 0.055f &&
+                    computedRoleProbs.all { it in 0f..0.34f }
+                for (si in preSrsInputs.indices) {
+                    val inp = preSrsInputs[si]
+                    val rawP = computedRawProbs[si]
+                    val roleProb = computedRoleProbs[si]
+                    val seedStd = computedSeedStds[si]
+                    val srsConfident = seedStd < 0f || seedStd <= 0.78f
+                    if (rawP !in 0f..1f || roleProb !in 0f..1f) continue
+                    val affM = affordances.getOrNull(si)
+                    val curDec = adjustedSalienceByFaceIdx[inp.index] ?: continue
+                    val pf = preparedByIdx[inp.index]
                     // Clear false-positive occlusion flags on crisp, body-backed group subjects
                     // (e.g. side-profile alphorn players with mouthpiece near lips or turning seated family).
                     val clearFalseMask = pf != null &&
@@ -18123,7 +18196,17 @@ class SmartRecognitionManager(
                         inp.aiDepthScore in 0f..0.28f &&
                         inp.knownCompanionPrior < 0.75f &&
                         (pf?.positiveAnchor?.isUserAssigned != true)
-                    val canSrs2Veto = stagePerformerVeto || ((pf?.positiveAnchor?.isUserAssigned != true) &&
+                    val tinyZeroSalYouthInUnanimousCrowd = isUnanimousSrsNonSubjectCrowd &&
+                        inp.box.width < 0.042f &&
+                        inp.aiSubjectSaliency in 0f..0.10f &&
+                        (inp.aiDepthScore < 0f || inp.aiDepthScore <= 0.30f)
+                    val unanimousCrowdVeto = isUnanimousSrsNonSubjectCrowd &&
+                        (pf?.positiveAnchor?.isUserAssigned != true) &&
+                        (!inp.ageBand.isYouth || tinyZeroSalYouthInUnanimousCrowd) &&
+                        inp.knownCompanionPrior < 0.75f &&
+                        curDec.tier == FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT &&
+                        roleProb <= 0.34f
+                    val canSrs2Veto = stagePerformerVeto || unanimousCrowdVeto || ((pf?.positiveAnchor?.isUserAssigned != true) &&
                         !inp.ageBand.isYouth &&
                         !isStandingFullBodyCoSubject &&
                         !isSalientForegroundSelfiePeer &&
@@ -18143,6 +18226,16 @@ class SmartRecognitionManager(
                             isDistantBystander = false,
                             isAnonymousCrowd = false,
                             sceneType = nextSceneType,
+                            roleProb = roleProb,
+                            rawRoleProb = storedRawProb,
+                            roleSeedStd = seedStd
+                        )
+                        unanimousCrowdVeto -> curDec.copy(
+                            tier = FaceClusteringEngine.FaceSalienceTier.BACKGROUND_PASSERBY,
+                            isDistantBystander = true,
+                            isPosedGroupMember = false,
+                            isAnonymousCrowd = true,
+                            sceneType = FaceClusteringEngine.PhotoSceneType.NON_FACE_MAIN_SUBJECT,
                             roleProb = roleProb,
                             rawRoleProb = storedRawProb,
                             roleSeedStd = seedStd
@@ -19531,7 +19624,9 @@ class SmartRecognitionManager(
                         totalPhotoFaceCount = totalPhotoFaceCount,
                         scenePersonCount = scenePersonCount,
                         hasKnownPersonInPhoto = hasKnownPersonInPhoto,
-                        isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue
+                        isAnonymousCrowdSceneCue = isAnonymousCrowdSceneCue,
+                        yoloPersonScore = pf.yoloPersonScore,
+                        matchedPersonHeight = pf.matchedPersonHeight
                     )
                     if (smallGroupEligible) {
                         smallGroupRescuedFaceIndices.add(pf.faceIndex)
@@ -19741,7 +19836,19 @@ class SmartRecognitionManager(
                 // Save readable heavily-bearded / costumed / masked faces silently as `_bg_masked_`
                 // so Named/Favorited people can retroactively auto-link (>= 48–50%) OR show an
                 // "Is this [Person]?" prompt (>= 37–49%), while NEVER spawning or attaching to unnamed clusters.
+                // Reject tiny, zero-saliency, far-depth occluded edge fragments inside 6+ person
+                // crowds so background clutter/phone-occluded specks never become false prompts.
+                val isTinyFarCrowdOccludedFragment = scenePersonCount >= 6 &&
+                    pf.box.width < 0.040f &&
+                    pf.aiSubjectSaliency in 0f..0.18f &&
+                    pf.aiDepthScore in 0f..0.28f
+                val isUnclearTinyLowConfMaskedFragment = pf.isUnclearBlurryOnly &&
+                    pf.box.width < 0.045f &&
+                    pf.scrfdConfidence < 0.70f &&
+                    pf.aiSubjectSaliency in 0f..0.20f
                 val allowMaskedKnownPromptBackgroundSave = pf.isMaskedOrHeavilyOccluded &&
+                    !isTinyFarCrowdOccludedFragment &&
+                    !isUnclearTinyLowConfMaskedFragment &&
                     !pf.isDepictedIdentityOnly &&
                     !isPrintedPortraitLayout &&
                     !isNonCameraClutterPhoto &&
@@ -40845,7 +40952,9 @@ class SmartRecognitionManager(
             totalPhotoFaceCount: Int = smallGroupForegroundCount,
             scenePersonCount: Int = 0,
             hasKnownPersonInPhoto: Boolean = false,
-            isAnonymousCrowdSceneCue: Boolean = false
+            isAnonymousCrowdSceneCue: Boolean = false,
+            yoloPersonScore: Float = -1f,
+            matchedPersonHeight: Float = 0f
         ): Boolean {
             if (isVideo || isPrintedPortraitLayout) return false
             if (isBackgroundPasserby || isDistantBystander) return false
@@ -40867,8 +40976,47 @@ class SmartRecognitionManager(
             }
             // Full rebuild / auto-scan: NEVER rescue faces in 4+ person public/parade scenes
             // (using YOLO full-body `scenePersonCount`, even when only 1–3 faces are unobstructed!)
-            // and NEVER rescue lone 1-face degraded/bystander detections!
+            // and NEVER rescue unclear/degraded lone bystanders!
             if (scenePersonCount >= 4) return false
+            // Clean 1–3 person non-crowd camera photo where the Viewer is already boxing this crisp,
+            // confirmed foreground subject (e.g., 1–2 friends turning ~55–64° while painting/working
+            // or a close-up solo/couple portrait flagged no-drift): spawn a real `noDrift` Single-photo
+            // profile instead of leaving an orphaned "Tap to tag" box!
+            if (!isNonCameraClutterPhoto &&
+                !isAnonymousCrowdSceneCue &&
+                !isUnclearBlurryOnly &&
+                wouldShowInViewer &&
+                smallGroupForegroundCount in 1..3 &&
+                totalPhotoFaceCount in 1..3 &&
+                (maxForegroundRelWidth <= 0f || relWidth >= maxForegroundRelWidth * 0.48f) &&
+                relWidth >= 0.055f &&
+                (rawFeatureNorm <= 0f || rawFeatureNorm >= 16.5f) &&
+                (juryRealHumanProb < 0f || juryRealHumanProb >= 0.75f)
+            ) {
+                val maxYaw = if (smallGroupForegroundCount == 1 && scenePersonCount <= 2 &&
+                    relWidth >= 0.10f && roleProb >= 0.85f
+                ) 68f else 64f
+                // Full-body YOLO-corroborated foreground person in a 1–3 person non-crowd scene:
+                // looking sideways/down at an activity (painting, cooking, reading) can lower SRS
+                // camera-attention `roleProb` even though they are unmistakably a foreground subject!
+                val fullBodyNonCrowdSubject = yoloPersonScore >= 0.85f &&
+                    matchedPersonHeight >= 0.28f &&
+                    rawFeatureNorm >= 16.5f &&
+                    (juryRealHumanProb < 0f || juryRealHumanProb >= 0.88f)
+                val strongForegroundSubject = (roleProb >= 0.70f) ||
+                    fullBodyNonCrowdSubject ||
+                    (yoloPersonScore >= 0.80f &&
+                        (roleProb < 0f || roleProb >= 0.40f) &&
+                        rawFeatureNorm >= 19.0f &&
+                        (juryRealHumanProb < 0f || juryRealHumanProb >= 0.88f)) ||
+                    (relWidth >= 0.14f &&
+                        (roleProb < 0f || roleProb >= 0.50f) &&
+                        rawFeatureNorm >= 18.0f &&
+                        (juryRealHumanProb < 0f || juryRealHumanProb >= 0.85f))
+                if (absEulerY <= maxYaw && strongForegroundSubject) {
+                    return true
+                }
+            }
             if (smallGroupForegroundCount !in 2..3 || totalPhotoFaceCount !in 2..3) return false
             if (isNonCameraClutterPhoto) return false
             if (maxForegroundRelWidth > 0f && relWidth < maxForegroundRelWidth * 0.48f) return false
