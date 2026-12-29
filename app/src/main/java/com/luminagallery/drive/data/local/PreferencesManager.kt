@@ -74,7 +74,8 @@ class PreferencesManager(private val context: Context) {
             qwenChargingOnly = true,
             adaFaceEnabled = prefs[KEY_ADAFACE_ENABLED],
             lvFaceVerifierEnabled = true,
-            developerAiDiagnostics = prefs[KEY_DEVELOPER_AI_DIAGNOSTICS] ?: false
+            developerAiDiagnostics = prefs[KEY_DEVELOPER_AI_DIAGNOSTICS] ?: false,
+            developerAiLiveMonitor = prefs[KEY_DEVELOPER_AI_LIVE_MONITOR] ?: false
         ).also { latestPreferences = it }
     }
 
@@ -248,6 +249,10 @@ class PreferencesManager(private val context: Context) {
 
     suspend fun setDeveloperAiDiagnostics(enabled: Boolean) {
         context.galleryDataStore.edit { it[KEY_DEVELOPER_AI_DIAGNOSTICS] = enabled }
+    }
+
+    suspend fun setDeveloperAiLiveMonitor(enabled: Boolean) {
+        context.galleryDataStore.edit { it[KEY_DEVELOPER_AI_LIVE_MONITOR] = enabled }
     }
 
     suspend fun setQwenSceneReasoningEnabled(enabled: Boolean) {
@@ -505,6 +510,7 @@ class PreferencesManager(private val context: Context) {
         private val KEY_ADAFACE_ENABLED = booleanPreferencesKey("adaface_enabled")
         private val KEY_LVFACE_VERIFIER_ENABLED = booleanPreferencesKey("lvface_verifier_enabled")
         private val KEY_DEVELOPER_AI_DIAGNOSTICS = booleanPreferencesKey("developer_ai_diagnostics")
+        private val KEY_DEVELOPER_AI_LIVE_MONITOR = booleanPreferencesKey("developer_ai_live_monitor")
         private val KEY_DISMISSED_UPDATE_SHA = stringPreferencesKey("dismissed_update_sha")
         private val KEY_LAST_UPDATE_CHECK_MS = longPreferencesKey("last_update_check_ms")
         private val KEY_RECENT_SEARCHES = stringPreferencesKey("recent_searches")

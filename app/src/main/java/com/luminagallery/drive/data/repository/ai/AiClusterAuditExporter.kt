@@ -143,11 +143,22 @@ object AiClusterAuditExporter {
         return file.lastModified() to file.length()
     }
 
-    /** Deletes ONLY `context.getExternalFilesDir("diagnostics")/`. Never touches any user media. */
+    /** Deletes ONLY the AI cluster audit JSON files in `diagnostics/`. Never touches user media or live monitor logs. */
     fun clearAuditSnapshot(context: Context): Boolean {
         val dir = diagnosticsDir(context) ?: return false
         if (!dir.exists()) return true
-        return runCatching { dir.deleteRecursively() }.getOrDefault(false)
+        return runCatching {
+            var ok = true
+            for (name in listOf(AUDIT_FILE_NAME, "$AUDIT_FILE_NAME.tmp")) {
+                val f = File(dir, name)
+                if (f.exists()) ok = f.delete() && ok
+            }
+            val remaining = dir.listFiles().orEmpty().filterNot { it.name == ".nomedia" }
+            if (remaining.isEmpty()) {
+                dir.deleteRecursively()
+            }
+            ok
+        }.getOrDefault(false)
     }
 
     fun exportAuditSnapshot(context: Context, input: AuditExportInput): AiClusterAuditExportResult {

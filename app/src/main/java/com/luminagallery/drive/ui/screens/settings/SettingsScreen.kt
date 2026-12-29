@@ -670,7 +670,12 @@ fun SettingsScreen(
                         is AiModelPackState.Downloading -> "Recognition pack · ${(pack.progress * 100).toInt()}%"
                         is AiModelPackState.NeedsDownload -> "Recognition pack · ${FormatUtils.formatFileSize(pack.missingBytes)} to download"
                         is AiModelPackState.Error -> "Recognition pack needs attention"
-                        else -> "Model storage, corrections and rescanning"
+                        else -> if (prefs.developerAiLiveMonitor) {
+                            val ev = uiState.aiLiveMonitorStats.eventCount
+                            if (ev > 0L) "Live AI monitor active · $ev events" else "Live AI monitor active · ready"
+                        } else {
+                            "Model storage, diagnostics and rescanning"
+                        }
                     }
                 ) {
                     when (val pack = aiModelPackState) {
@@ -812,6 +817,45 @@ fun SettingsScreen(
                             subtitle = "Updates Android/data/com.luminagallery.drive/files/diagnostics/ai_cluster_audit.json",
                             enabled = !uiState.isExportingAiAudit,
                             onClick = viewModel::refreshDeveloperAiAuditSnapshot
+                        )
+                    }
+
+                    OneUiDivider()
+                    val liveStats = uiState.aiLiveMonitorStats
+                    val liveMonitorSubtitle = if (prefs.developerAiLiveMonitor) {
+                        buildString {
+                            append("Recording live")
+                            if (liveStats.eventCount > 0L) {
+                                append(" · ${liveStats.eventCount} events")
+                                if (liveStats.fileSizeBytes > 0L) {
+                                    append(" (${FormatUtils.formatFileSize(liveStats.fileSizeBytes)})")
+                                }
+                            } else {
+                                append(" · ready for rebuild or review actions")
+                            }
+                            if (liveStats.hasBaselineSnapshot) {
+                                append(" · T0 baseline saved")
+                            }
+                            append(" · logcat LuminaAiMonitor")
+                        }
+                    } else if (liveStats.fileSizeBytes > 0L) {
+                        "Paused · saved log ${FormatUtils.formatFileSize(liveStats.fileSizeBytes)} in diagnostics/ai_live_monitor.jsonl"
+                    } else {
+                        "Stream rebuild scores, auto-grouping decisions & prompt approvals to ADB logcat + diagnostics JSONL"
+                    }
+                    OneUiToggleRow(
+                        title = "Live AI recognition monitor",
+                        subtitle = liveMonitorSubtitle,
+                        checked = prefs.developerAiLiveMonitor,
+                        onCheckedChange = viewModel::setDeveloperAiLiveMonitor
+                    )
+                    if (prefs.developerAiLiveMonitor || liveStats.fileSizeBytes > 0L || liveStats.hasBaselineSnapshot) {
+                        OneUiDivider()
+                        OneUiActionRow(
+                            title = "Clear live monitor log",
+                            subtitle = "Resets diagnostics/ai_live_monitor.jsonl & T0 rebuild baseline before a fresh run",
+                            enabled = liveStats.fileSizeBytes > 0L || liveStats.eventCount > 0L || liveStats.hasBaselineSnapshot,
+                            onClick = viewModel::clearDeveloperAiLiveMonitorLog
                         )
                     }
 

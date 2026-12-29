@@ -30,6 +30,7 @@ import com.luminagallery.drive.data.repository.ai.AiClusterAuditExporter
 import com.luminagallery.drive.data.repository.ai.AiEngineDiagnostics
 import com.luminagallery.drive.data.repository.ai.AiModelPackManager
 import com.luminagallery.drive.data.repository.ai.AiModelPackState
+import com.luminagallery.drive.data.repository.ai.LiveAiRecognitionMonitor
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.SmartIndexProgress
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -93,6 +94,7 @@ data class SettingsUiState(
     val lastCrashReport: String? = null,
     val isExportingAiAudit: Boolean = false,
     val aiAuditStatusText: String? = null,
+    val aiLiveMonitorStats: LiveAiRecognitionMonitor.MonitorStats = LiveAiRecognitionMonitor.MonitorStats(),
     val snackbarMessage: String? = null
 )
 
@@ -257,24 +259,32 @@ class SettingsViewModel(
                 lastCrashReportFlow,
                 qwenStatusFlow,
                 isExportingAiAuditFlow,
-                aiAuditStatusFlow
-            ) { crashReport, qwen, exportingAudit, auditStatus ->
-                Triple(crashReport, qwen, exportingAudit to auditStatus)
+                aiAuditStatusFlow,
+                smartRecognitionManager.liveMonitorStatsFlow
+            ) { crashReport, qwen, exportingAudit, auditStatus, liveStats ->
+                DeveloperDiagnosticsSnapshot(
+                    lastCrashReport = crashReport,
+                    qwen = qwen,
+                    isExportingAiAudit = exportingAudit,
+                    aiAuditStatusText = auditStatus,
+                    aiLiveMonitorStats = liveStats
+                )
             }
-        ) { cloud, ai, diag, ignoredSigs, (crashReport, qwen, auditPair) ->
+        ) { cloud, ai, diag, ignoredSigs, devDiag ->
             SettingsAiBundle(
                 cloudSync = cloud,
                 aiStatus = ai,
                 diagnostics = diag,
                 ignoredSignatures = ignoredSigs,
-                lastCrashReport = crashReport,
-                pendingVlmReviewCount = qwen.pendingCount,
-                isQwenReviewRunning = qwen.isRunning,
-                qwenReviewStatus = qwen.statusText,
-                lastQwenOutcomeMessage = qwen.lastOutcomeMessage,
-                qwenCorrectionSummary = qwen.correctionSummary,
-                isExportingAiAudit = auditPair.first,
-                aiAuditStatusText = auditPair.second
+                lastCrashReport = devDiag.lastCrashReport,
+                pendingVlmReviewCount = devDiag.qwen.pendingCount,
+                isQwenReviewRunning = devDiag.qwen.isRunning,
+                qwenReviewStatus = devDiag.qwen.statusText,
+                lastQwenOutcomeMessage = devDiag.qwen.lastOutcomeMessage,
+                qwenCorrectionSummary = devDiag.qwen.correctionSummary,
+                isExportingAiAudit = devDiag.isExportingAiAudit,
+                aiAuditStatusText = devDiag.aiAuditStatusText,
+                aiLiveMonitorStats = devDiag.aiLiveMonitorStats
             )
         }
     ) { account, prefs, stats, local, bundle ->
@@ -307,6 +317,7 @@ class SettingsViewModel(
             lastCrashReport = bundle.lastCrashReport,
             isExportingAiAudit = bundle.isExportingAiAudit,
             aiAuditStatusText = bundle.aiAuditStatusText,
+            aiLiveMonitorStats = bundle.aiLiveMonitorStats,
             snackbarMessage = local.snackbarMessage
         )
     }.stateIn(
@@ -469,6 +480,31 @@ class SettingsViewModel(
         }
     }
 
+    fun setDeveloperAiLiveMonitor(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesManager.setDeveloperAiLiveMonitor(enabled)
+            withContext(Dispatchers.IO) {
+                smartRecognitionManager.setLiveAiMonitorEnabled(enabled)
+            }
+            snackbarFlow.value = if (enabled) {
+                "Live AI monitor ON · streaming to logcat (LuminaAiMonitor) & diagnostics JSONL"
+            } else {
+                "Live AI monitor paused (saved log kept until cleared)"
+            }
+        }
+    }
+
+    fun clearDeveloperAiLiveMonitorLog() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val ok = smartRecognitionManager.clearLiveAiMonitorLogs()
+            snackbarFlow.value = if (ok) {
+                "Cleared live AI monitor log & T0 baseline"
+            } else {
+                "Could not clear live AI monitor log"
+            }
+        }
+    }
+
     fun refreshDeveloperAiAuditSnapshot() {
         if (isExportingAiAuditFlow.value) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -522,6 +558,7 @@ class SettingsViewModel(
                 val sizeKb = existingAudit.second / 1024L
                 aiAuditStatusFlow.value = "Saved ai_cluster_audit.json (${sizeKb} KB)"
             }
+            smartRecognitionManager.refreshLiveMonitorStats()
         }
     }
 
@@ -991,6 +1028,9 @@ class SettingsViewModel(
             preferencesManager.setDeveloperAiDiagnostics(false)
             smartRecognitionManager.clearDeveloperAiAuditSnapshot()
             aiAuditStatusFlow.value = null
+            preferencesManager.setDeveloperAiLiveMonitor(false)
+            smartRecognitionManager.setLiveAiMonitorEnabled(false)
+            smartRecognitionManager.clearLiveAiMonitorLogs()
             preferencesManager.setQwenChargingOnly(defaults.qwenChargingOnly)
             SmartScanScheduler.cancelQwenRoleReviewPass(appContext)
             // Never reset `lockHiddenAlbums` here — turning off biometric lock must always require
@@ -1041,7 +1081,16 @@ class SettingsViewModel(
         val lastQwenOutcomeMessage: String? = null,
         val qwenCorrectionSummary: String? = null,
         val isExportingAiAudit: Boolean = false,
-        val aiAuditStatusText: String? = null
+        val aiAuditStatusText: String? = null,
+        val aiLiveMonitorStats: LiveAiRecognitionMonitor.MonitorStats = LiveAiRecognitionMonitor.MonitorStats()
+    )
+
+    private data class DeveloperDiagnosticsSnapshot(
+        val lastCrashReport: String?,
+        val qwen: QwenStatusSnapshot,
+        val isExportingAiAudit: Boolean,
+        val aiAuditStatusText: String?,
+        val aiLiveMonitorStats: LiveAiRecognitionMonitor.MonitorStats
     )
 
     private data class QwenStatusSnapshot(

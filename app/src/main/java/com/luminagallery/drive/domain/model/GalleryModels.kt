@@ -896,7 +896,9 @@ data class UserPreferences(
     val adaFaceEnabled: Boolean? = null,
     val lvFaceVerifierEnabled: Boolean = true,
     // Opt-in read-only JSON audit export for ADB diagnostics (never modifies photos or DB rows).
-    val developerAiDiagnostics: Boolean = false
+    val developerAiDiagnostics: Boolean = false,
+    // Opt-in live AI recognition telemetry stream (logcat `LuminaAiMonitor` + diagnostics JSONL).
+    val developerAiLiveMonitor: Boolean = false
 ) {
     companion object {
         val DEFAULT_ENABLED_PET_SPECIES: Set<String> = linkedSetOf(
