@@ -18,6 +18,7 @@ import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.sqrt
@@ -750,7 +751,7 @@ class CrowdAndForegroundIsolationTest {
     }
 
     @Test
-    fun scenario16_maskedBackgroundMemoryOnlyPromotesOrPromptsNamedAndFavoritedPeople() {
+    fun scenario16_maskedBackgroundMemoryOnlyPromotesOrPromptsEstablishedKnownPeople() {
         val vec = arcVec(0 to 1f)
         val t0 = 1_669_453_800_000L
         val namedSint = ClusterCandidate(
@@ -765,19 +766,61 @@ class CrowdAndForegroundIsolationTest {
             maxPhotoEpochMs = t0 + 300_000L
         )
         val favSint = namedSint.copy(personId = "p_fav", isNamed = false, isFavorite = true)
+        val unnamedEstablishedParade = namedSint.copy(
+            personId = "p_unnamed_sint_4photos",
+            isNamed = false,
+            isFavorite = false,
+            sampleCount = 4,
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 5L * 60_000L
+        )
         val unnamedMultiDay = namedSint.copy(
             personId = "p_unnamed_multiday",
             isNamed = false,
             isFavorite = false,
             sampleCount = 8,
+            photoIds = (1..8).map { "m$it" }.toSet(),
             minPhotoEpochMs = t0 - 10L * 86_400_000L,
             maxPhotoEpochMs = t0
         )
+        val unnamedSameParadeBystander = namedSint.copy(
+            personId = "p_unnamed_bystander_2",
+            isNamed = false,
+            isFavorite = false,
+            sampleCount = 2,
+            photoIds = setOf("b1", "b2"),
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 45_000L
+        )
+        val unnamed3ShotSameParade = namedSint.copy(
+            personId = "p_unnamed_bystander_3",
+            isNamed = false,
+            isFavorite = false,
+            sampleCount = 3,
+            photoIds = setOf("b1", "b2", "b3"),
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 4L * 60_000L
+        )
+        val unnamedRapidBurst4 = namedSint.copy(
+            personId = "p_unnamed_burst_4",
+            isNamed = false,
+            isFavorite = false,
+            sampleCount = 4,
+            photoIds = setOf("r1", "r2", "r3", "r4"),
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 15_000L
+        )
 
-        // `_bg_masked_` sightings must ONLY promote into Named or Favorited people — NEVER unnamed clusters
+        // `_bg_masked_` sightings promote into Named, Favorited, and established unnamed people
+        // (>=4 photos spanning >=2 min or >=2 photos spanning >=6h), while blocking ephemeral 1–3 photo
+        // same-outing bystanders and rapid bursts!
         assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", namedSint))
         assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", favSint))
-        assertFalse(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", unnamedMultiDay))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", unnamedEstablishedParade))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", unnamedMultiDay))
+        assertFalse(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", unnamedSameParadeBystander))
+        assertFalse(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", unnamed3ShotSameParade))
+        assertFalse(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", unnamedRapidBurst4))
 
         // `_bg_masked_` sightings must NEVER spawn brand-new unnamed clusters in multi-day background discovery
         val m1 = FaceClusteringEngine.BackgroundMemorySighting(
@@ -1250,5 +1293,146 @@ class CrowdAndForegroundIsolationTest {
         assertEquals(1, FaceClusteringEngine.decodeNegativePrototypes(blobV2, expectedModelVersion = 2).size)
         assertEquals(0, FaceClusteringEngine.decodeNegativePrototypes(blobV2, expectedModelVersion = 1).size)
         assertEquals(1, FaceClusteringEngine.decodeNegativePrototypes(blobV2, expectedModelVersion = 0).size)
+    }
+
+    @Test
+    fun scenario28_ageBandThreeVsOneSoftmaxProtectsAdultsWhilePreservingRealChildren() {
+        val flatUncertain = SubjectVerificationJury.FaceAgeAssessment(
+            infantProb = 0.25f, toddlerPreschoolProb = 0.25f, youngChildProb = 0.25f, adultProb = 0.25f
+        )
+        val adultWinsMild = SubjectVerificationJury.FaceAgeAssessment(
+            infantProb = 0.23f, toddlerPreschoolProb = 0.23f, youngChildProb = 0.23f, adultProb = 0.31f
+        )
+        val slightlyNoisyAdult = SubjectVerificationJury.FaceAgeAssessment(
+            infantProb = 0.20f, toddlerPreschoolProb = 0.22f, youngChildProb = 0.30f, adultProb = 0.28f
+        )
+        val realChild = SubjectVerificationJury.FaceAgeAssessment(
+            infantProb = 0.04f, toddlerPreschoolProb = 0.24f, youngChildProb = 0.56f, adultProb = 0.16f
+        )
+        val splitToddlerChild = SubjectVerificationJury.FaceAgeAssessment(
+            infantProb = 0.05f, toddlerPreschoolProb = 0.42f, youngChildProb = 0.38f, adultProb = 0.15f
+        )
+        val realInfant = SubjectVerificationJury.FaceAgeAssessment(
+            infantProb = 0.68f, toddlerPreschoolProb = 0.20f, youngChildProb = 0.08f, adultProb = 0.04f
+        )
+
+        // Flat / adult-winning / mildly noisy 3-vs-1 softmax must stay STANDARD (never YOUNG_CHILD!)
+        assertEquals(
+            FaceAgeBand.STANDARD,
+            FaceClusteringEngine.classifyFaceAgeBand(cropMlLabels = emptyList(), siglipAge = flatUncertain)
+        )
+        assertEquals(
+            FaceAgeBand.STANDARD,
+            FaceClusteringEngine.classifyFaceAgeBand(
+                cropMlLabels = listOf("Skin" to 0.96f, "Baby" to 0.65f),
+                siglipAge = adultWinsMild
+            )
+        )
+        assertEquals(
+            FaceAgeBand.STANDARD,
+            FaceClusteringEngine.classifyFaceAgeBand(cropMlLabels = emptyList(), siglipAge = slightlyNoisyAdult)
+        )
+
+        // Real children, toddlers, and infants still classify cleanly
+        assertEquals(
+            FaceAgeBand.YOUNG_CHILD,
+            FaceClusteringEngine.classifyFaceAgeBand(cropMlLabels = emptyList(), siglipAge = realChild)
+        )
+        assertEquals(
+            FaceAgeBand.YOUNG_CHILD,
+            FaceClusteringEngine.classifyFaceAgeBand(cropMlLabels = emptyList(), siglipAge = splitToddlerChild)
+        )
+        assertEquals(
+            FaceAgeBand.INFANT_OR_TODDLER,
+            FaceClusteringEngine.classifyFaceAgeBand(cropMlLabels = emptyList(), siglipAge = realInfant)
+        )
+
+        // Avatar upgrade must NEVER upgrade flat [0.26, 0.26, 0.26, 0.22] adults, but STILL upgrades real children
+        val flatUpgradeTrap = SubjectVerificationJury.FaceAgeAssessment(0.26f, 0.26f, 0.26f, 0.22f)
+        assertNull(SubjectVerificationJury.classifyAvatarAgeBandForUpgrade(listOf(flatUpgradeTrap, flatUpgradeTrap)))
+        assertEquals(
+            FaceAgeBand.YOUNG_CHILD,
+            SubjectVerificationJury.classifyAvatarAgeBandForUpgrade(listOf(realChild, realChild))
+        )
+
+        // False-youth reversion heals wrongly stamped adult clusters while strictly sparing real children
+        assertTrue(SubjectVerificationJury.shouldRevertFalseYouthClusterToAdult(listOf(adultWinsMild, adultWinsMild)))
+        assertTrue(SubjectVerificationJury.shouldRevertFalseYouthClusterToAdult(listOf(flatUncertain, slightlyNoisyAdult)))
+        assertFalse(SubjectVerificationJury.shouldRevertFalseYouthClusterToAdult(listOf(realChild, realChild)))
+        assertFalse(SubjectVerificationJury.shouldRevertFalseYouthClusterToAdult(listOf(realChild, adultWinsMild)))
+        assertFalse(SubjectVerificationJury.shouldRevertFalseYouthClusterToAdult(listOf(realInfant)))
+    }
+
+    @Test
+    fun scenario29_establishedUnnamedHumanAndTargetedV13BackgroundMemoryBackfill() {
+        val t0 = 1_669_453_640_040L
+        assertTrue(
+            "Unnamed 4-photo 5-minute parade cluster (Sinterklaas) must count as established known human",
+            FaceClusteringEngine.isEstablishedKnownHuman(
+                entityKind = PersonClusterEntity.KIND_HUMAN,
+                isNamed = false, isFavorite = false, isUserMerged = false,
+                sampleCount = 4, minPhotoEpochMs = t0, maxPhotoEpochMs = t0 + 300_000L
+            )
+        )
+        assertFalse(
+            "4-photo rapid 10-second burst must NOT count as established known human",
+            FaceClusteringEngine.isEstablishedKnownHuman(
+                entityKind = PersonClusterEntity.KIND_HUMAN,
+                isNamed = false, isFavorite = false, isUserMerged = false,
+                sampleCount = 4, minPhotoEpochMs = t0, maxPhotoEpochMs = t0 + 10_000L
+            )
+        )
+        assertFalse(
+            "3-photo same-parade bystander must NOT count as established known human",
+            FaceClusteringEngine.isEstablishedKnownHuman(
+                entityKind = PersonClusterEntity.KIND_HUMAN,
+                isNamed = false, isFavorite = false, isUserMerged = false,
+                sampleCount = 3, minPhotoEpochMs = t0, maxPhotoEpochMs = t0 + 300_000L
+            )
+        )
+        assertTrue(
+            "2-photo multi-day unnamed friend (>=6h) must count as established known human",
+            FaceClusteringEngine.isEstablishedKnownHuman(
+                entityKind = PersonClusterEntity.KIND_HUMAN,
+                isNamed = false, isFavorite = false, isUserMerged = false,
+                sampleCount = 2, minPhotoEpochMs = t0, maxPhotoEpochMs = t0 + 8L * 3_600_000L
+            )
+        )
+        assertFalse(
+            "Pet clusters must never satisfy isEstablishedKnownHuman",
+            FaceClusteringEngine.isEstablishedKnownHuman(
+                entityKind = PersonClusterEntity.KIND_PET_CAT,
+                isNamed = true, isFavorite = true, isUserMerged = true,
+                sampleCount = 20, minPhotoEpochMs = t0, maxPhotoEpochMs = t0 + 86_400_000L
+            )
+        )
+
+        // Targeted v12->v13 backfill selects ONLY background-memory photos, leaving the rest untouched
+        fun media(id: String) = com.luminagallery.drive.domain.model.MediaItem(
+            id = id, parentId = "alb", name = "$id.jpg", mimeType = "image/jpeg",
+            mediaType = com.luminagallery.drive.domain.model.MediaType.PHOTO,
+            sizeBytes = 1000L, createdTimeEpochMs = t0,
+            monthYearLabel = "Nov 2022", fullDateLabel = "Nov 26, 2022",
+            thumbnailLink = null, width = 1920, height = 2560, rotation = 0, durationMillis = null,
+            exif = com.luminagallery.drive.domain.model.ExifMetadata(null, null, null, null, null, null, null, null),
+            isLocal = true, localContentUri = "content://media/$id"
+        )
+        fun idx(id: String) = com.luminagallery.drive.data.local.entity.PhotoSmartIndexEntity(
+            itemId = id, isDriveItem = false, dateModifiedMs = t0, faceCount = 0,
+            labelsCsv = "Event,Crowd", labelSearchTokens = "event crowd", indexedAtEpochMs = t0
+        )
+        val plan = SmartRecognitionManager.planFaceDetectionUpgrade(
+            eligible = listOf(media("normal_portrait"), media("boat_100759"), media("parade_101215")),
+            entries = listOf(idx("normal_portrait"), idx("boat_100759"), idx("parade_101215")),
+            previousCutoff = 0L,
+            cutoff = 0L,
+            familyCutoff = 0L,
+            failedDecodeCutoff = 0L,
+            petAndVetoCutoff = t0 + 1000L,
+            groupBackfillItemIds = setOf("boat_100759", "parade_101215"),
+            onlyBackgroundMemoryPhotos = true
+        )
+        assertEquals(setOf("boat_100759", "parade_101215"), plan.photosToRecheck.map { it.first.id }.toSet())
+        assertEquals(1, plan.upToDateCount)
     }
 }

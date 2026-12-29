@@ -76,6 +76,10 @@ internal object SubjectVerificationJury {
             get() = (infantProb + toddlerPreschoolProb + youngChildProb).coerceIn(0f, 1f)
         val earlyChildhoodProb: Float
             get() = (infantProb + toddlerPreschoolProb).coerceIn(0f, 1f)
+        val dominantYouthProb: Float
+            get() = max(infantProb, max(toddlerPreschoolProb, youngChildProb))
+        val dominantEarlyChildhoodProb: Float
+            get() = max(infantProb, toddlerPreschoolProb)
     }
 
     /** Pet concepts: the first six are real domestic pets (rabbit, guinea pig & small pet separated!). */
@@ -496,7 +500,9 @@ internal object SubjectVerificationJury {
             }
             if (a.infantProb >= 0.60f && a.adultProb <= 0.16f) {
                 infantVotes++
-            } else if (a.totalYouthProb >= 0.72f && a.adultProb <= 0.22f) {
+            } else if (a.totalYouthProb >= 0.72f && a.adultProb <= 0.22f &&
+                a.dominantYouthProb >= a.adultProb + 0.10f
+            ) {
                 childVotes++
             }
         }
@@ -509,6 +515,42 @@ internal object SubjectVerificationJury {
         } else {
             FaceClusteringEngine.FaceAgeBand.YOUNG_CHILD
         }
+    }
+
+    /**
+     * Conservative multi-crop vote used by the one-time background repair pass to heal adult/teen
+     * clusters that were previously misclassified as `YOUNG_CHILD` or `INFANT_OR_TODDLER` due to
+     * flat 3-vs-1 youth softmax summation or noisy ML Kit `"Baby"` false-fires on beards/costumes.
+     * Never reverts a real child or toddler cluster (any single clear youth crop vetoes reversion).
+     */
+    fun shouldRevertFalseYouthClusterToAdult(
+        assessments: List<FaceAgeAssessment>
+    ): Boolean {
+        if (assessments.isEmpty()) return false
+        var clearYouthCrops = 0
+        var adultPreferredCrops = 0
+        var strongAdultCrops = 0
+        var flatIndecisiveCrops = 0
+        for (a in assessments) {
+            val isClearYouth = (a.infantProb >= 0.52f && a.adultProb <= 0.24f) ||
+                (a.totalYouthProb >= 0.60f && a.adultProb <= 0.32f && a.dominantYouthProb >= a.adultProb + 0.08f)
+            if (isClearYouth) {
+                clearYouthCrops++
+                continue
+            }
+            if (a.adultProb >= 0.42f && a.adultProb >= a.dominantYouthProb + 0.08f) {
+                strongAdultCrops++
+                adultPreferredCrops++
+            } else if (a.adultProb >= a.dominantYouthProb && a.adultProb >= 0.24f) {
+                adultPreferredCrops++
+            } else if (a.dominantYouthProb < a.adultProb + 0.05f && a.adultProb >= 0.22f) {
+                flatIndecisiveCrops++
+            }
+        }
+        if (clearYouthCrops > 0) return false
+        return strongAdultCrops >= 1 ||
+            (adultPreferredCrops * 2 >= assessments.size && adultPreferredCrops >= 1) ||
+            (assessments.size >= 2 && (adultPreferredCrops + flatIndecisiveCrops) == assessments.size)
     }
 
     fun judgeFace(

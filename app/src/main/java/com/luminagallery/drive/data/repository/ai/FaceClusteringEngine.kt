@@ -106,6 +106,8 @@ object FaceClusteringEngine {
     const val ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM: Float = 0.52f
     /** Minimum timestamp span for an unnamed 2+ photo cluster to count as distinct moments (blocks rapid burst shots of a stranger). */
     const val RECURRING_PERSON_MIN_SPAN_MS: Long = 30_000L
+    /** Minimum timestamp span (2 min) for an unnamed >=4-photo person to count as an established known human (excludes rapid bursts). */
+    const val ESTABLISHED_UNNAMED_MIN_SPAN_MS: Long = 2L * 60_000L
     const val ARCFACE_UNCLEAR_BLURRY_MIN_RAW_SIM: Float = 0.50f
     const val ARCFACE_UNCLEAR_BLURRY_MIN_EFF_SIM: Float = 0.52f
     const val ARCFACE_AUTO_CONSOLIDATE_MULTI_THRESHOLD: Float = 0.51f
@@ -5817,15 +5819,19 @@ object FaceClusteringEngine {
         if (strongAdultConf >= 0.45f) return FaceAgeBand.STANDARD
         val siglipYouthStrong = siglipAge != null &&
             (siglipAge.totalYouthProb >= 0.52f || siglipAge.earlyChildhoodProb >= 0.50f) &&
-            siglipAge.adultProb <= 0.40f
+            siglipAge.adultProb <= 0.40f &&
+            siglipAge.dominantYouthProb >= siglipAge.adultProb + 0.06f
         if (!siglipYouthStrong && generalAdultConf >= 0.62f && cropInfantConf < generalAdultConf + 0.08f) {
             return FaceAgeBand.STANDARD
         }
-        // Strong SigLIP 2 teen/adult verdict protects clean-shaven & bearded adults even when a crib,
-        // off-frame baby, or noisy ML Kit "Baby" false-fire on a fluffy white beard/costume is present.
+        // Strong or clearly adult-preferred SigLIP 2 verdict protects clean-shaven & bearded adults
+        // even when a crib, off-frame baby, or noisy ML Kit "Baby"/"Child" false-fire on a fluffy
+        // white beard/costume/winter scarf is present.
         if (siglipAge != null && (
                 (siglipAge.adultProb >= 0.72f && cropInfantConf < 0.72f) ||
-                    (siglipAge.adultProb >= 0.78f && siglipAge.infantProb <= 0.15f && siglipAge.totalYouthProb <= 0.22f)
+                    (siglipAge.adultProb >= 0.78f && siglipAge.infantProb <= 0.15f && siglipAge.totalYouthProb <= 0.22f) ||
+                    (siglipAge.adultProb >= 0.30f && siglipAge.adultProb >= siglipAge.dominantYouthProb + 0.04f &&
+                        siglipAge.infantProb <= 0.24f && cropInfantCueMass < 0.14f)
                 )
         ) {
             return FaceAgeBand.STANDARD
@@ -5854,6 +5860,8 @@ object FaceClusteringEngine {
         )
 
         // 0. Zero-cost SigLIP 2 tight-crop age assessment (closes ML Kit's missing toddler/preschooler/child labels!)
+        // Always compare the DOMINANT individual youth class against `adultProb` so flat/uncertain
+        // 3-vs-1 softmax distributions (e.g. [0.24, 0.24, 0.24, 0.28]) never misclassify adults as children!
         if (siglipAge != null) {
             if (siglipAge.infantProb >= 0.54f && siglipAge.adultProb <= 0.24f) {
                 return FaceAgeBand.INFANT_OR_TODDLER
@@ -5862,17 +5870,23 @@ object FaceClusteringEngine {
                 return FaceAgeBand.INFANT_OR_TODDLER
             }
             if (siglipAge.infantProb >= 0.34f && siglipAge.adultProb <= 0.20f &&
+                siglipAge.infantProb >= siglipAge.adultProb + 0.08f &&
                 (cropInfantConf >= 0.40f || cropInfantCueMass >= 0.14f || neotenyScore >= 0.55f)
             ) {
                 return FaceAgeBand.INFANT_OR_TODDLER
             }
-            if (siglipAge.totalYouthProb >= 0.62f && siglipAge.adultProb <= 0.32f) {
+            if (siglipAge.totalYouthProb >= 0.62f && siglipAge.adultProb <= 0.32f &&
+                siglipAge.dominantYouthProb >= siglipAge.adultProb + 0.08f
+            ) {
                 return FaceAgeBand.YOUNG_CHILD
             }
-            if (siglipAge.earlyChildhoodProb >= 0.52f && siglipAge.adultProb <= 0.36f) {
+            if (siglipAge.earlyChildhoodProb >= 0.52f && siglipAge.adultProb <= 0.36f &&
+                siglipAge.dominantEarlyChildhoodProb >= siglipAge.adultProb + 0.08f
+            ) {
                 return FaceAgeBand.YOUNG_CHILD
             }
             if (siglipAge.totalYouthProb >= 0.52f && siglipAge.adultProb <= 0.40f &&
+                siglipAge.dominantYouthProb >= siglipAge.adultProb + 0.04f &&
                 (neotenyScore >= 0.48f || cropInfantConf >= 0.36f || cropChildConf >= 0.36f)
             ) {
                 return FaceAgeBand.YOUNG_CHILD
@@ -11400,6 +11414,48 @@ object FaceClusteringEngine {
         }
         return true
     }
+
+    /**
+     * Returns `true` when a human cluster represents an established known person in the user's
+     * library eligible for costumed/bearded/masked (`_bg_masked_`) known-person matching & prompts:
+     * either user-curated (named, favorited, or user-merged), OR an unnamed person appearing in
+     * `>= 4` distinct photos spanning at least 2 minutes (e.g. an unnamed family member or 4-photo
+     * single-event subject when the user hasn't typed names), OR `>= 2` distinct photos spanning
+     * `>= 6` hours across separate outings/days. Blocks 1–3 photo same-outing strangers and bursts.
+     */
+    fun isEstablishedKnownHuman(
+        entityKind: String,
+        isNamed: Boolean,
+        isFavorite: Boolean,
+        isUserMerged: Boolean,
+        sampleCount: Int,
+        minPhotoEpochMs: Long,
+        maxPhotoEpochMs: Long,
+        photoCountOverride: Int = sampleCount
+    ): Boolean {
+        if (entityKind != PersonClusterEntity.KIND_HUMAN) return false
+        if (isNamed || isFavorite || isUserMerged) return true
+        val effectiveCount = minOf(sampleCount, photoCountOverride.coerceAtLeast(0))
+        val spanMs = if (minPhotoEpochMs > 0L && maxPhotoEpochMs > 0L) {
+            (maxPhotoEpochMs - minPhotoEpochMs).coerceAtLeast(0L)
+        } else {
+            -1L
+        }
+        return (effectiveCount >= 4 && (spanMs < 0L || spanMs >= ESTABLISHED_UNNAMED_MIN_SPAN_MS)) ||
+            (effectiveCount >= 2 && spanMs >= 6L * 3_600_000L)
+    }
+
+    fun isEstablishedKnownHuman(candidate: ClusterCandidate): Boolean =
+        isEstablishedKnownHuman(
+            entityKind = candidate.entityKind,
+            isNamed = candidate.isNamed,
+            isFavorite = candidate.isFavorite,
+            isUserMerged = candidate.isUserMerged,
+            sampleCount = candidate.sampleCount,
+            minPhotoEpochMs = candidate.minPhotoEpochMs,
+            maxPhotoEpochMs = candidate.maxPhotoEpochMs,
+            photoCountOverride = if (candidate.photoIds.isNotEmpty()) candidate.photoIds.size else candidate.sampleCount
+        )
 
     private fun passesBackgroundIdentityFloor(
         faceBand: FaceAgeBand,
@@ -20034,6 +20090,7 @@ object FaceClusteringEngine {
         if (!isRecurringKnownPersonForBackgroundMatch(anchor)) return emptyList()
         if (sightings.isEmpty() || anchor.centroid.isEmpty()) return emptyList()
         val isCuratedAnchor = anchor.isNamed || anchor.isFavorite || anchor.isUserMerged
+        val isEstablishedAnchor = isEstablishedKnownHuman(anchor)
 
         val humanClusters = allClusters.filter { it.entityKind == PersonClusterEntity.KIND_HUMAN }
         val calibrations = onDemandClusterCalibrations(humanClusters, rejectedPairs)
@@ -20082,10 +20139,10 @@ object FaceClusteringEngine {
                 isCuratedUserPerson = isCuratedAnchor,
                 embeddingModelVersion = effModelVer
             )
-            // Confirmed diverse member-embedding corroboration for Named/Favorited people: catches
+            // Confirmed diverse member-embedding corroboration for established known people: catches
             // angled/costumed/bearded background cameos that strongly match a confirmed member photo
             // even when frontal centroid similarity is lower (strictly enforcing negative repulsion + rival margin!).
-            if (!passed && (anchor.isNamed || anchor.isFavorite) &&
+            if (!passed && isEstablishedAnchor &&
                 !sighting.ageBand.isYouth && !anchor.ageBand.isYouth &&
                 anchor.memberReviewEmbeddings.isNotEmpty() && isArcFace512(sighting.embedding.size)
             ) {
@@ -20115,7 +20172,7 @@ object FaceClusteringEngine {
             // Same-outing masked + deep outfit rescue parity: closes the scan-order gap when a masked
             // photo was scanned BEFORE the unmasked outing photo and archived as `_bg_masked_`.
             var usedSameOutingMaskedOutfit = false
-            if (!passed && (anchor.isNamed || anchor.isFavorite) &&
+            if (!passed && isEstablishedAnchor &&
                 sighting.bgFaceId.contains("_bg_masked_") &&
                 !sighting.ageBand.isYouth && !anchor.ageBand.isYouth &&
                 sighting.torsoDescriptor != null && isDeepTorsoDescriptor(sighting.torsoDescriptor)

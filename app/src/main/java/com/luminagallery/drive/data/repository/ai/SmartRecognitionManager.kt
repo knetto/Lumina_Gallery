@@ -7088,6 +7088,10 @@ class SmartRecognitionManager(
             var childBurstForRun: ChildPhotoBurst? = null
             suspend fun childBurst(): ChildPhotoBurst = childBurstForRun ?: loadChildPhotoBurst(allEligible).also { childBurstForRun = it }
 
+            // Heal any adult clusters previously stamped as youth BEFORE targeted backfill runs
+            // so established unnamed adult clusters immediately match adult faces in crowd photos!
+            runCatching { repairMisclassifiedYouthClusterAgeBandsIfNeeded(alreadyHoldingScanMutex = true) }
+
             // One-time non-destructive backfill re-checking pre-update indexed photos for newly
             // detectable faces (BlazeFace Full-Range, neon monochrome, neighbor-band, tilt rescue,
             // 3×2 crowded group tiling, and video frames) while preserving every existing person,
@@ -12837,7 +12841,15 @@ class SmartRecognitionManager(
             } else null
         } else null
         val hasNamedHuman = clusters.values.any {
-            !it.entity.isPet && !it.entity.isHidden && (it.entity.name.isNotBlank() || it.entity.isFavorite)
+            !it.entity.isPet && !it.entity.isHidden && FaceClusteringEngine.isEstablishedKnownHuman(
+                entityKind = it.entity.entityKind,
+                isNamed = it.entity.name.isNotBlank(),
+                isFavorite = it.entity.isFavorite,
+                isUserMerged = it.entity.memoryId != null,
+                sampleCount = it.entity.sampleCount,
+                minPhotoEpochMs = it.entity.minPhotoEpochMs,
+                maxPhotoEpochMs = it.entity.maxPhotoEpochMs
+            )
         } || savedMemoryLookup.memoriesById.values.any {
             it.entityKind == PersonClusterEntity.KIND_HUMAN && !it.isHidden && (it.name.isNotBlank() || it.isFavorite)
         }
@@ -18448,8 +18460,20 @@ class SmartRecognitionManager(
                         for (st in clusters.values) {
                             val e = st.entity
                             if (e.entityKind != PersonClusterEntity.KIND_HUMAN) continue
-                            val isUserKnown = e.name.isNotBlank() || e.isFavorite || e.memoryId != null
-                            if (isUserKnown) continue
+                            if (restrictToKnownOnly && e.isHidden) {
+                                add(e.personId)
+                                continue
+                            }
+                            val isEstablishedKnown = FaceClusteringEngine.isEstablishedKnownHuman(
+                                entityKind = e.entityKind,
+                                isNamed = e.name.isNotBlank(),
+                                isFavorite = e.isFavorite,
+                                isUserMerged = e.memoryId != null,
+                                sampleCount = e.sampleCount,
+                                minPhotoEpochMs = e.minPhotoEpochMs,
+                                maxPhotoEpochMs = e.maxPhotoEpochMs
+                            )
+                            if (isEstablishedKnown) continue
                             if (restrictToKnownOnly) {
                                 add(e.personId)
                                 continue
@@ -18610,7 +18634,7 @@ class SmartRecognitionManager(
                 }
                 if (pf.isMaskedOrHeavilyOccluded || pf.isKnownNamedOnlyMatch) {
                     emitTrace {
-                        val namedSims = humanCandidates.filter { it.isNamed }.joinToString(",") { nc ->
+                        val namedSims = humanCandidates.filter { FaceClusteringEngine.isEstablishedKnownHuman(it) }.joinToString(",") { nc ->
                             val fSim = if (nc.centroid.size == pf.embedding.size) {
                                 FaceClusteringEngine.cosineSimilarity(pf.embedding, nc.centroid)
                             } else -1f
@@ -27429,7 +27453,7 @@ class SmartRecognitionManager(
             val kindCandidates = prepared.candidatesByKind[targetSummary.entityKind].orEmpty()
             val targetCand = kindCandidates.firstOrNull { it.personId == targetSummary.personId } ?: continue
             val rawPool = if (targetSummary.isPet) prepared.petPool else prepared.humanPool
-            val pool = if (!targetSummary.isPet && !(targetSummary.isNamed || targetSummary.isFavorite)) {
+            val pool = if (!targetSummary.isPet && !FaceClusteringEngine.isEstablishedKnownHuman(targetCand)) {
                 rawPool.filterNot { it.faceId.contains("_bg_masked_") }
             } else {
                 rawPool
@@ -27668,7 +27692,7 @@ class SmartRecognitionManager(
             Tuple4(cands, filteredClusterPool + extraReviewPool, excl, rej)
         }
         val targetCand = allCandidates.firstOrNull { it.personId == personId } ?: return@withContext emptyList()
-        val effectiveFacePool = if (!anchor.isPet && !(anchor.name.isNotBlank() || anchor.isFavorite)) {
+        val effectiveFacePool = if (!anchor.isPet && !FaceClusteringEngine.isEstablishedKnownHuman(targetCand)) {
             facePool.filterNot { it.faceId.contains("_bg_masked_") }
         } else {
             facePool
@@ -29277,21 +29301,22 @@ class SmartRecognitionManager(
      * (never touching `isUserMerged` multi-age adult clusters!) so future scans and consolidation
      * immediately enforce youth thresholds without requiring a full library rescan.
      */
-    private suspend fun repairMisclassifiedYouthClusterAgeBandsIfNeeded() {
+    internal suspend fun repairMisclassifiedYouthClusterAgeBandsIfNeeded(
+        alreadyHoldingScanMutex: Boolean = false
+    ): Int {
         if (metaPrefs.getInt(KEY_YOUTH_AGE_BAND_REPAIR_VERSION, 0) >= CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION) {
-            return
+            return 0
         }
-        if (!semanticSearchEngine.isAvailable) return
-        if (!scanMutex.tryLock()) return
+        if (!semanticSearchEngine.isAvailable) return 0
+        if (!alreadyHoldingScanMutex && !scanMutex.tryLock()) return 0
         try {
             if (metaPrefs.getInt(KEY_YOUTH_AGE_BAND_REPAIR_VERSION, 0) >= CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION) {
-                return
+                return 0
             }
-            val standardHumans = smartDao.getAllPersons().filter { p ->
-                !p.isHidden &&
-                    p.entityKind == PersonClusterEntity.KIND_HUMAN &&
-                    p.ageBand == PersonClusterEntity.AGE_STANDARD
+            val allVisibleHumans = smartDao.getAllPersons().filter { p ->
+                !p.isHidden && p.entityKind == PersonClusterEntity.KIND_HUMAN
             }
+            val standardHumans = allVisibleHumans.filter { it.ageBand == PersonClusterEntity.AGE_STANDARD }
             var upgradedCount = 0
             for (person in standardHumans) {
                 val mem = person.memoryId?.takeIf { it.isNotBlank() }?.let { smartDao.getSavedPersonMemoryById(it) }
@@ -29324,12 +29349,52 @@ class SmartRecognitionManager(
                     "Auto-upgraded misclassified youth cluster ${person.personId} (${person.name.ifBlank { "Unnamed" }}): STANDARD -> ${upgradedBand.storageKey} (${assessments.size} crops)"
                 )
             }
-            metaPrefs.edit().putInt(KEY_YOUTH_AGE_BAND_REPAIR_VERSION, CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION).apply()
-            if (upgradedCount > 0) {
-                Log.i(TAG, "Auto-upgraded $upgradedCount misclassified youth cluster age band(s)")
+            // Pass 2 (v2): Auto-heal adult/teen clusters previously stamped YOUNG_CHILD / INFANT_OR_TODDLER
+            // by flat 3-vs-1 youth softmax summation or noisy ML Kit "Baby" false-fires on beards/costumes.
+            val youthHumans = allVisibleHumans.filter {
+                it.ageBand == PersonClusterEntity.AGE_YOUNG_CHILD ||
+                    it.ageBand == PersonClusterEntity.AGE_INFANT_OR_TODDLER
             }
+            var revertedToAdultCount = 0
+            for (person in youthHumans) {
+                val faces = smartDao.getFacesForPerson(person.personId)
+                    .filter { !it.isExcludedByUser && !it.cropPath.isNullOrBlank() }
+                    .sortedByDescending { it.qualityScore }
+                    .take(3)
+                if (faces.isEmpty()) continue
+                val assessments = ArrayList<SubjectVerificationJury.FaceAgeAssessment>(faces.size)
+                for (face in faces) {
+                    val file = face.cropPath?.let(::File)?.takeIf { it.isFile } ?: continue
+                    val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() ?: continue
+                    val assessment = try {
+                        semanticSearchEngine.classifyFaceAgeFromAvatarCrop(bmp)
+                    } finally {
+                        bmp.recycle()
+                    }
+                    if (assessment != null) assessments.add(assessment)
+                }
+                if (!SubjectVerificationJury.shouldRevertFalseYouthClusterToAdult(assessments)) continue
+                database.withTransaction {
+                    smartDao.updateFacesAgeBandForPerson(person.personId, PersonClusterEntity.AGE_STANDARD)
+                    recalculateClusterAfterRemoval(person.personId)
+                }
+                clusterMutationEpoch.incrementAndGet()
+                revertedToAdultCount++
+                Log.d(
+                    TAG,
+                    "Auto-healed false youth cluster ${person.personId} (${person.name.ifBlank { "Unnamed" }}): ${person.ageBand} -> STANDARD (${assessments.size} crops)"
+                )
+            }
+            metaPrefs.edit().putInt(KEY_YOUTH_AGE_BAND_REPAIR_VERSION, CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION).apply()
+            if (upgradedCount > 0 || revertedToAdultCount > 0) {
+                Log.i(TAG, "Age-band repair finished: upgradedYouth=$upgradedCount, healedAdult=$revertedToAdultCount")
+            }
+            if (revertedToAdultCount > 0) {
+                runCatching { promoteBackgroundMatchesForRecurringPeople() }
+            }
+            return upgradedCount + revertedToAdultCount
         } finally {
-            scanMutex.unlock()
+            if (!alreadyHoldingScanMutex) scanMutex.unlock()
         }
     }
 
@@ -29410,10 +29475,15 @@ class SmartRecognitionManager(
         val needsCollageCheck = metaPrefs.getInt(KEY_COLLAGE_SPLIT_RECONCILED_VERSION, 0) < CURRENT_COLLAGE_SPLIT_RECONCILED_VERSION
         val needsJuryCheck = metaPrefs.getInt(KEY_JURY_CLEANUP_VERSION, 0) < CURRENT_JURY_CLEANUP_VERSION
         val needsGroupingUpgrade = metaPrefs.getInt(KEY_GROUPING_UPGRADE_CONSOLIDATE_VERSION, 0) < CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION
-        if (!needsDupCheck && !needsCollageCheck && !needsJuryCheck && !needsGroupingUpgrade) return
+        val needsYouthAgeBandRepair = metaPrefs.getInt(KEY_YOUTH_AGE_BAND_REPAIR_VERSION, 0) < CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION &&
+            semanticSearchEngine.isAvailable
+        if (!needsDupCheck && !needsCollageCheck && !needsJuryCheck && !needsGroupingUpgrade && !needsYouthAgeBandRepair) return
         if (smartDao.getAllPersons().isEmpty()) return
         if (!scanMutex.tryLock()) return
         try {
+            if (needsYouthAgeBandRepair) {
+                runCatching { repairMisclassifiedYouthClusterAgeBandsIfNeeded(alreadyHoldingScanMutex = true) }
+            }
             val blockedFolders = computeBlockedFolderIdsFromDb()
             val localEligible = if (localMediaRepository.hasMediaPermission()) {
                 val locals = localMediaRepository.getCachedAllMedia().ifEmpty {
@@ -31774,7 +31844,16 @@ class SmartRecognitionManager(
                 if (s.bgFaceId.startsWith("bg_user_")) continue
                 if (s.bgFaceId.contains("_bg_masked_")) {
                     val targetEnt = smartDao.getPersonById(promo.targetPersonId)
-                    if (targetEnt == null || !(targetEnt.name.isNotBlank() || targetEnt.isFavorite)) {
+                    val isEstablished = targetEnt != null && FaceClusteringEngine.isEstablishedKnownHuman(
+                        entityKind = targetEnt.entityKind,
+                        isNamed = targetEnt.name.isNotBlank(),
+                        isFavorite = targetEnt.isFavorite,
+                        isUserMerged = targetEnt.memoryId != null,
+                        sampleCount = targetEnt.sampleCount,
+                        minPhotoEpochMs = targetEnt.minPhotoEpochMs,
+                        maxPhotoEpochMs = targetEnt.maxPhotoEpochMs
+                    )
+                    if (!isEstablished) {
                         continue
                     }
                 } else if (s.bgFaceId.contains("_bg_crowd_")) {
@@ -37862,7 +37941,7 @@ class SmartRecognitionManager(
         val failedDecodeCutoff = if (version >= 3) 0L else metaPrefs.getLong(KEY_V3_FACE_BACKFILL_CUTOFF_MS, cutoff)
         val childBurstCutoff = if (version >= 4) 0L else metaPrefs.getLong(KEY_V4_FACE_BACKFILL_CUTOFF_MS, cutoff)
         val petAndVetoCutoff = if (version >= CURRENT_FACE_DETECTION_BACKFILL_VERSION) 0L else cutoff
-        val groupBackfillItemIds = if (version in 9..11) {
+        val groupBackfillItemIds = if (version in 9..12) {
             runCatching { smartDao.getBackgroundFaceMemoryItemIds().toHashSet() }.getOrDefault(emptySet())
         } else {
             emptySet()
@@ -37907,7 +37986,8 @@ class SmartRecognitionManager(
             onlyGroupPhotos = version == 10,
             groupBackfillItemIds = groupBackfillItemIds,
             onlyMissedPetsAndCollages = version == 11,
-            petAndCollageBackfillItemIds = petAndCollageBackfillItemIds
+            petAndCollageBackfillItemIds = petAndCollageBackfillItemIds,
+            onlyBackgroundMemoryPhotos = version == 12
         )
     }
 
@@ -38726,14 +38806,14 @@ class SmartRecognitionManager(
         private const val CURRENT_PET_SPECIES_REPAIR_VERSION = 6
         private const val CURRENT_SEMANTIC_ANIMAL_TAG_VERSION = 1
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
-        private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 1
+        private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 2
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
         private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 15
         private const val MAX_EXACT_DUPLICATE_CACHE_SIZE = 2_000
         private const val KEY_ARTWORK_STATUE_REVERIFY_VERSION = "artwork_statue_reverify_version"
         private const val CURRENT_ARTWORK_STATUE_REVERIFY_VERSION = 2
         private const val CURRENT_BLURRY_DRAWN_PRUNE_VERSION = 1
-        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 12
+        private const val CURRENT_FACE_DETECTION_BACKFILL_VERSION = 13
         private const val MAX_CONTOUR_DISK_FILES = 650
         private const val CONTOUR_DISK_TRIM_TARGET = 520
 
@@ -40269,7 +40349,8 @@ class SmartRecognitionManager(
             onlyGroupPhotos: Boolean = false,
             groupBackfillItemIds: Set<String> = emptySet(),
             onlyMissedPetsAndCollages: Boolean = false,
-            petAndCollageBackfillItemIds: Set<String> = emptySet()
+            petAndCollageBackfillItemIds: Set<String> = emptySet(),
+            onlyBackgroundMemoryPhotos: Boolean = false
         ): FaceUpgradePlan {
             val entriesById = entries.associateBy { it.itemId }
             val pending = ArrayList<Pair<MediaItem, PhotoSmartIndexEntity>>()
@@ -40317,7 +40398,12 @@ class SmartRecognitionManager(
                             entry.itemId in groupBackfillItemIds ||
                             labels.any { it in WHOLE_PHOTO_GROUP_SCENE_LABELS }
                         )
-                    if (onlyMissedPetsAndCollages) {
+                    if (onlyBackgroundMemoryPhotos) {
+                        if (!item.isVideo && !document && entry.itemId in groupBackfillItemIds) {
+                            pending.add(item to entry)
+                            continue
+                        }
+                    } else if (onlyMissedPetsAndCollages) {
                         if (isPetOrCollageCandidate || entry.itemId in groupBackfillItemIds) {
                             pending.add(item to entry)
                             continue
@@ -40586,7 +40672,7 @@ class SmartRecognitionManager(
             target: FaceClusteringEngine.ClusterCandidate
         ): Boolean {
             if (bgFaceId.contains("_bg_masked_")) {
-                return target.isNamed || target.isFavorite
+                return FaceClusteringEngine.isEstablishedKnownHuman(target)
             }
             if (!bgFaceId.contains("_bg_crowd_")) return true
             if (target.isNamed || target.isFavorite || target.isUserMerged) return true

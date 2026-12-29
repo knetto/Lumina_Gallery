@@ -345,7 +345,7 @@ internal object OutingEventGraphEngine {
                 val targetCand = bestCand ?: continue
                 // Gate `_bg_masked_` and `_bg_crowd_` INSIDE OutingEventGraphEngine before consuming
                 // promotion slots or emitting Qwen attendee priors!
-                if (bg.bgFaceId.contains("_bg_masked_") && !(targetCand.isNamed || targetCand.isFavorite)) {
+                if (bg.bgFaceId.contains("_bg_masked_") && !FaceClusteringEngine.isEstablishedKnownHuman(targetCand)) {
                     continue
                 }
                 if (bg.bgFaceId.contains("_bg_crowd_")) {

@@ -94,6 +94,7 @@ class RecognitionBenchmark : Instrumentation() {
                 "confirmation" -> runBlocking { checkConfirmationLearning() }
                 "recovery" -> runBlocking { checkRetroactiveRecovery() }
                 "paradeScenario" -> runBlocking { runParadeScenario() }
+                "unnamedParadeAudit" -> runBlocking { runUnnamedParadeAudit() }
                 "faceScanMigration" -> runBlocking { checkFaceScanMigration() }
                 else -> runBlocking { scanFixtures() }
             }
@@ -1051,12 +1052,12 @@ class RecognitionBenchmark : Instrumentation() {
                                 coverPhotoId = "un_b_p1",
                                 coverCropPath = null,
                                 centroidBlob = borderBlob,
-                                sampleCount = 4,
+                                sampleCount = 2,
                                 updatedAtEpochMs = baseEpoch,
                                 memoryId = null,
                                 entityKind = PersonClusterEntity.KIND_HUMAN,
                                 ageBand = PersonClusterEntity.AGE_STANDARD,
-                                minPhotoEpochMs = baseEpoch - 7L * 86_400_000L,
+                                minPhotoEpochMs = baseEpoch - 45_000L,
                                 maxPhotoEpochMs = baseEpoch,
                                 prototypesBlob = ByteArray(0),
                                 embeddingModelVersion = 3
@@ -1087,6 +1088,9 @@ class RecognitionBenchmark : Instrumentation() {
                             unnamedTestPid,
                             visibleItemIds = setOf(boat1ArchiveItem.id)
                         ).size
+                        // Hide the ephemeral unnamed clone before testing the named target so identical
+                        // synthetic centroids don't eclipse each other via temporal burst tie-breaking.
+                        dao.getPersonById(unnamedTestPid)?.let { dao.upsertPerson(it.copy(isHidden = true)) }
                         val nmPrompts = manager.getPossibleMatchesForPerson(
                             namedTestPid,
                             visibleItemIds = setOf(boat1ArchiveItem.id)
@@ -1107,6 +1111,239 @@ class RecognitionBenchmark : Instrumentation() {
                 }
             }
             return targets.size
+        } finally {
+            manager.releaseHeavyAiModelsIfIdle()
+            db.close()
+            runCatching { Files.deleteIfExists(File(workDir, "models").toPath()) }
+            workDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * Exact real-phone reproduction of the user's 0-named-humans library on all 12 real
+     * 2022-11-26 Sinterklaas parade photos.
+     */
+    private suspend fun runUnnamedParadeAudit(): Int {
+        val app = targetContext.applicationContext as LuminaApplication
+        val root = File(app.cacheDir, "shared_media/recognition-benchmark")
+        val workDir = Files.createTempDirectory(root.toPath(), "unnamed-parade-").toFile()
+        val realModels = File(app.noBackupFilesDir, "models")
+        if (useDownloadedModels && realModels.isDirectory) {
+            runCatching { Files.createSymbolicLink(File(workDir, "models").toPath(), realModels.toPath()) }
+        }
+        val isolated = object : ContextWrapper(app) {
+            override fun getNoBackupFilesDir() = workDir
+            override fun getSharedPreferences(name: String, mode: Int) =
+                app.getSharedPreferences("recognition-benchmark-unnamed-$name", Context.MODE_PRIVATE)
+        }
+        val db = Room.inMemoryDatabaseBuilder(app, GalleryDatabase::class.java).build()
+        val c = app.container
+        val manager = SmartRecognitionManager(
+            isolated, db, c.localMediaRepository, c.offlineMediaManager,
+            c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor
+        )
+        fun makeItem(file: File, epochMs: Long) = MediaItem(
+            id = "up-${file.name}",
+            parentId = "parade-album",
+            name = file.name,
+            mimeType = "image/jpeg",
+            mediaType = MediaType.PHOTO,
+            sizeBytes = file.length(),
+            createdTimeEpochMs = epochMs,
+            monthYearLabel = "Nov 2022",
+            fullDateLabel = "Nov 26, 2022",
+            thumbnailLink = null,
+            width = null,
+            height = null,
+            rotation = null,
+            durationMillis = null,
+            exif = ExifMetadata(null, null, null, null, null, null, null, null),
+            isLocal = true,
+            localContentUri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file).toString(),
+            relativePath = "DCIM/Camera/"
+        )
+        val seedPhotos = listOf(
+            "20221126_100720.jpg" to 1669453640040L,
+            "20221126_100840.jpg" to 1669453721005L,
+            "20221126_101024.jpg" to 1669453824039L,
+            "20221126_101220.jpg" to 1669453940064L
+        )
+        val testPhotos = listOf(
+            "20221126_100649.jpg" to 1669453610048L,
+            "20221126_100651.jpg" to 1669453612024L,
+            "20221126_100759.jpg" to 1669453679075L,
+            "20221126_100807.jpg" to 1669453688001L,
+            "20221126_100814.jpg" to 1669453695018L,
+            "20221126_100922.jpg" to 1669453762095L,
+            "20221126_101038.jpg" to 1669453838076L,
+            "20221126_101215.jpg" to 1669453935060L
+        )
+        try {
+            val dao = db.smartRecognitionDao()
+            File(root, resultsName).bufferedWriter().use { out ->
+                // Exact real-phone reproduction:
+                // Seed the user's 4 real Sinterklaas photos (100720, 100840, 101024, 101220) into ONE
+                // UNNAMED (name="", isFavorite=false, memoryId=null) cluster with 5-minute span, AND
+                // deliberately stamp its ageBand=YOUNG_CHILD (exactly matching person_3f7002c1-d63 on
+                // the user's phone!) to verify auto-heal -> STANDARD + auto-link on 100759 & 101215!
+                val seedTaps = listOf(
+                    Triple("20221126_100840.jpg", 1669453721005L, 0.70f to 0.53f),
+                    Triple("20221126_101220.jpg", 1669453940064L, 0.53f to 0.37f),
+                    Triple("20221126_101024.jpg", 1669453824039L, 0.59f to 0.43f),
+                    Triple("20221126_100720.jpg", 1669453640040L, 0.58f to 0.45f)
+                )
+                var sintPid: String? = null
+                val seedLog = JSONArray()
+                for ((fname, ep, tapPt) in seedTaps) {
+                    val f = File(root, fname)
+                    if (!f.isFile) continue
+                    val item = makeItem(f, ep)
+                    val tap = manager.rescanFaceOrPetRegion(
+                        item = item,
+                        tapNormX = tapPt.first,
+                        tapNormY = tapPt.second,
+                        allowManualBoxLink = true
+                    )
+                    if (tap != null && tap.canLink) {
+                        val linkedPid = if (sintPid == null) {
+                            manager.linkScannedFaceToPerson(item, tap, targetPersonId = null, newName = "")
+                        } else {
+                            manager.linkScannedFaceToPerson(item, tap, targetPersonId = sintPid)
+                        }
+                        if (sintPid == null) sintPid = linkedPid
+                        seedLog.put(
+                            JSONObject()
+                                .put("file", fname)
+                                .put("linkedPersonId", linkedPid ?: JSONObject.NULL)
+                                .put("box", JSONArray(listOf(tap.box.left, tap.box.top, tap.box.right, tap.box.bottom)))
+                        )
+                    } else {
+                        seedLog.put(JSONObject().put("file", fname).put("linkedPersonId", JSONObject.NULL))
+                    }
+                }
+                // Deliberately mimic the user's real phone DB state: unnamed, not favorited, memoryId=null,
+                // ageBand=YOUNG_CHILD, sampleCount=4, 5-minute span!
+                if (sintPid != null) {
+                    val cur = dao.getPersonById(sintPid)
+                    if (cur != null) {
+                        dao.updateFacesAgeBandForPerson(sintPid, PersonClusterEntity.AGE_YOUNG_CHILD)
+                        dao.upsertPerson(
+                            cur.copy(
+                                name = "",
+                                isFavorite = false,
+                                memoryId = null,
+                                ageBand = PersonClusterEntity.AGE_YOUNG_CHILD,
+                                minPhotoEpochMs = 1669453640040L,
+                                maxPhotoEpochMs = 1669453940064L
+                            )
+                        )
+                    }
+                }
+                val beforeHealBand = sintPid?.let { dao.getPersonById(it)?.ageBand }
+                val healedCount = manager.repairMisclassifiedYouthClusterAgeBandsIfNeeded()
+                val sintCluster = sintPid?.let { dao.getPersonById(it) }
+                val afterHealBand = sintCluster?.ageBand
+                val sintCentroid = sintCluster?.let { FaceClusteringEngine.decodeEmbedding(it.centroidBlob) } ?: FloatArray(0)
+                val sintProtos = sintCluster?.let { FaceClusteringEngine.decodePrototypes(it.prototypesBlob) }.orEmpty()
+                val sintFaces = sintCluster?.let { dao.getFacesForPerson(it.personId) }.orEmpty()
+                val sintFaceEmbs = sintFaces.map { FaceClusteringEngine.decodeEmbedding(it.embeddingBlob) }.filter { it.isNotEmpty() }
+                val sintTorsos = sintFaces.mapNotNull { FaceClusteringEngine.decodeTorsoDescriptor(it.torsoBlob) }
+                out.appendLine(
+                    JSONObject()
+                        .put("phase", "seed_and_heal")
+                        .put("sintPersonId", sintPid ?: JSONObject.NULL)
+                        .put("sampleCount", sintCluster?.sampleCount ?: 0)
+                        .put("name", sintCluster?.name ?: "")
+                        .put("beforeHealBand", beforeHealBand ?: JSONObject.NULL)
+                        .put("healedCount", healedCount)
+                        .put("afterHealBand", afterHealBand ?: JSONObject.NULL)
+                        .put("seeded", seedLog)
+                        .toString()
+                )
+                out.flush()
+
+                val allItemIds = HashSet<String>()
+                for ((fname, ep) in testPhotos) {
+                    val f = File(root, fname)
+                    if (!f.isFile) continue
+                    val item = makeItem(f, ep)
+                    allItemIds.add(item.id)
+                    val trace = ArrayList<String>(48)
+                    manager.diagnosticTraceSink = { trace.add(it) }
+                    try {
+                        manager.rescanPhotoDeep(item)
+                    } finally {
+                        manager.diagnosticTraceSink = null
+                    }
+                    val faces = manager.getActiveFacesForPhotos(listOf(item.id))
+                    val subs = JSONArray()
+                    for (face in faces) {
+                        val p = face.personId?.let { dao.getPersonById(it) }
+                        val emb = FaceClusteringEngine.decodeEmbedding(face.embeddingBlob)
+                        val centSim = if (sintCentroid.size == emb.size && emb.isNotEmpty()) FaceClusteringEngine.cosineSimilarity(emb, sintCentroid) else -1f
+                        val maxMemSim = sintFaceEmbs.filter { it.size == emb.size }.maxOfOrNull { FaceClusteringEngine.cosineSimilarity(emb, it) } ?: -1f
+                        subs.put(
+                            JSONObject()
+                                .put("faceId", face.faceId)
+                                .put("personId", face.personId ?: JSONObject.NULL)
+                                .put("isSint", face.personId == sintCluster?.personId)
+                                .put("faceAgeBand", face.ageBand)
+                                .put("personAgeBand", p?.ageBand ?: JSONObject.NULL)
+                                .put("centSim", centSim.toDouble())
+                                .put("maxMemSim", maxMemSim.toDouble())
+                                .put("box", JSONArray(listOf(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)))
+                        )
+                    }
+                    val bgRows = dao.getBackgroundFaceMemoriesForItem(item.id)
+                    val bgArr = JSONArray()
+                    for (bg in bgRows) {
+                        val emb = FaceClusteringEngine.decodeEmbedding(bg.embeddingBlob)
+                        val centSim = if (sintCentroid.size == emb.size && emb.isNotEmpty()) FaceClusteringEngine.cosineSimilarity(emb, sintCentroid) else -1f
+                        val maxProtoSim = sintProtos.filter { it.embedding.size == emb.size }.maxOfOrNull { FaceClusteringEngine.cosineSimilarity(emb, it.embedding) } ?: -1f
+                        val maxMemSim = sintFaceEmbs.filter { it.size == emb.size }.maxOfOrNull { FaceClusteringEngine.cosineSimilarity(emb, it) } ?: -1f
+                        val bgTorso = FaceClusteringEngine.decodeTorsoDescriptor(bg.torsoBlob)
+                        val maxBodySim = if (bgTorso != null) sintTorsos.filter { it.size == bgTorso.size }.maxOfOrNull { FaceClusteringEngine.computeTorsoSimilarity(bgTorso, it) } ?: -1f else -1f
+                        bgArr.put(
+                            JSONObject()
+                                .put("bgFaceId", bg.bgFaceId)
+                                .put("ageBand", bg.ageBand)
+                                .put("quality", bg.qualityScore.toDouble())
+                                .put("centSim", centSim.toDouble())
+                                .put("maxProtoSim", maxProtoSim.toDouble())
+                                .put("maxMemSim", maxMemSim.toDouble())
+                                .put("maxBodySim", maxBodySim.toDouble())
+                                .put("box", JSONArray(listOf(bg.bboxLeft, bg.bboxTop, bg.bboxRight, bg.bboxBottom)))
+                        )
+                    }
+                    out.appendLine(
+                        JSONObject()
+                            .put("phase", "test")
+                            .put("file", fname)
+                            .put("subjects", subs)
+                            .put("bgRows", bgArr)
+                            .put("trace", JSONArray(trace))
+                            .toString()
+                    )
+                    out.flush()
+                }
+                manager.reconcileSavedMemoriesNow()
+                val finalSintFaces = if (sintPid != null) dao.getFacesForPerson(sintPid).map { it.itemId } else emptyList()
+                val prompts = if (sintPid != null) manager.getPossibleMatchesForPerson(sintPid, visibleItemIds = allItemIds) else emptyList()
+                val promptArr = JSONArray()
+                for (m in prompts) {
+                    promptArr.put(JSONObject().put("itemId", m.itemId).put("faceId", m.faceId).put("sim", m.similarity.toDouble()).put("raw", m.rawVisualSimilarity.toDouble()))
+                }
+                out.appendLine(
+                    JSONObject()
+                        .put("phase", "summary")
+                        .put("sintPersonId", sintPid ?: JSONObject.NULL)
+                        .put("finalSintItems", JSONArray(finalSintFaces))
+                        .put("prompts", promptArr)
+                        .toString()
+                )
+                out.flush()
+            }
+            return seedPhotos.size + testPhotos.size
         } finally {
             manager.releaseHeavyAiModelsIfIdle()
             db.close()
