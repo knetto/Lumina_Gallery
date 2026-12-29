@@ -5793,9 +5793,13 @@ object FaceClusteringEngine {
         if (!siglipYouthStrong && generalAdultConf >= 0.62f && cropInfantConf < generalAdultConf + 0.08f) {
             return FaceAgeBand.STANDARD
         }
-        // Strong SigLIP 2 teen/adult verdict protects clean-shaven adults even when a crib or
-        // off-frame baby is present in the same photo.
-        if (siglipAge != null && siglipAge.adultProb >= 0.72f && cropInfantConf < 0.72f) {
+        // Strong SigLIP 2 teen/adult verdict protects clean-shaven & bearded adults even when a crib,
+        // off-frame baby, or noisy ML Kit "Baby" false-fire on a fluffy white beard/costume is present.
+        if (siglipAge != null && (
+                (siglipAge.adultProb >= 0.72f && cropInfantConf < 0.72f) ||
+                    (siglipAge.adultProb >= 0.78f && siglipAge.infantProb <= 0.15f && siglipAge.totalYouthProb <= 0.22f)
+                )
+        ) {
             return FaceAgeBand.STANDARD
         }
 

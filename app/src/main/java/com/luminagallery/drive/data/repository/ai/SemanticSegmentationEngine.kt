@@ -3210,7 +3210,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                     val isDisembodiedSmallFragment = p.box.height < 0.14f && p.score < 0.60f
                     val touchesBorder = p.box.left <= 0.035f || p.box.right >= 0.965f
                     val isStandardSalient = !isDisembodiedSmallFragment &&
-                        p.score >= 0.38f &&
+                        (p.score >= 0.38f || (p.score >= 0.34f && p.box.height >= 0.38f && minorDim >= 0.08f)) &&
                         (minorDim >= 0.055f ||
                             (touchesBorder && p.box.height >= 0.20f && p.score >= 0.45f && minorDim >= 0.035f) ||
                             (p.box.height >= 0.22f && p.score >= 0.50f && minorDim >= 0.038f)) &&

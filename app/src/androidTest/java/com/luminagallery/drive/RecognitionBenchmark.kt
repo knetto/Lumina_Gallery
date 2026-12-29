@@ -780,14 +780,20 @@ class RecognitionBenchmark : Instrumentation() {
             val probeTaps = listOf(
                 Triple("04_sinterklaas_center.jpg", 0.57f, 0.43f),
                 Triple("orig_20221126_101215.jpg", 0.255f, 0.475f),
-                Triple("orig_20221126_100759.jpg", 0.28f, 0.51f),
-                Triple("sinterklaas_boat_h037.jpg", 0.24f, 0.56f)
+                Triple("orig_20221126_100759.jpg", 0.298f, 0.542f),
+                Triple("sinterklaas_boat_h037.jpg", 0.242f, 0.610f)
             )
             val probeSummary = ArrayList<String>()
             for ((pfName, px, py) in probeTaps) {
                 val pf = File(root, pfName)
                 if (!pf.isFile) continue
-                val pt = manager.rescanFaceOrPetRegion(makeItem(pf, baseEpoch + 60_000L), tapNormX = px, tapNormY = py, allowManualBoxLink = false)
+                val pTrace = ArrayList<String>(16)
+                manager.diagnosticTraceSink = { line -> pTrace.add(line) }
+                val pt = try {
+                    manager.rescanFaceOrPetRegion(makeItem(pf, baseEpoch + 60_000L), tapNormX = px, tapNormY = py, allowManualBoxLink = false)
+                } finally {
+                    manager.diagnosticTraceSink = null
+                }
                 val pEmb = pt?.embedding
                 val pTorso = pt?.torsoBlob?.takeIf { it.isNotEmpty() }?.let { FaceClusteringEngine.decodeTorsoDescriptor(it) }
                 val fSim = if (sintEmb != null && pEmb != null && sintEmb.size == pEmb.size) {
@@ -797,7 +803,7 @@ class RecognitionBenchmark : Instrumentation() {
                     FaceClusteringEngine.computeTorsoSimilarity(sintTorso, pTorso)
                 } else -1f
                 val topRank = pt?.rankedMatches?.firstOrNull()?.let { "${it.displayTitle}:${"%.3f".format(Locale.US, it.similarity)}" } ?: "none"
-                probeSummary.add("$pfName:found=${pt?.foundByDetector},fSim=${"%.3f".format(Locale.US, fSim)},bSim=${"%.3f".format(Locale.US, bSim)},top=$topRank")
+                probeSummary.add("$pfName:found=${pt?.foundByDetector},fSim=${"%.3f".format(Locale.US, fSim)},bSim=${"%.3f".format(Locale.US, bSim)},top=$topRank,tr=${pTrace.joinToString(";")}")
             }
             Log.i("ParadeProbe", probeSummary.joinToString(" | "))
             // Also run rescanPhotoDeep on 01_sinterklaas_closeup.jpg so Sinterklaas gets a real deep torsoBlob in DB
@@ -906,6 +912,197 @@ class RecognitionBenchmark : Instrumentation() {
                         .put("subjects", subs)
                     if (trace != null) row.put("trace", JSONArray(trace))
                     out.appendLine(row.toString())
+                    out.flush()
+                }
+                // 4) 4-photo Sinterklaas test: add sinterklaas_boat_h037.jpg to Sinterklaas (simulating user's 4-photo cluster),
+                //    then check retroactive auto-link + getPossibleMatchesForPerson("Sinterklaas") + rescan on orig_20221126_100759.jpg!
+                val h037File = File(root, "sinterklaas_boat_h037.jpg")
+                val boat1File = File(root, "orig_20221126_100759.jpg")
+                if (h037File.isFile && boat1File.isFile) {
+                    val h037Item = makeItem(h037File, baseEpoch - 150_000L)
+                    val h037Tap = manager.rescanFaceOrPetRegion(h037Item, tapNormX = 0.242f, tapNormY = 0.610f, allowManualBoxLink = false)
+                    val boat1Tap = manager.rescanFaceOrPetRegion(makeItem(boat1File, baseEpoch - 121_000L), tapNormX = 0.298f, tapNormY = 0.542f, allowManualBoxLink = false)
+                    val boatPairSim = if (h037Tap?.embedding != null && boat1Tap?.embedding != null && h037Tap.embedding.size == boat1Tap.embedding.size) {
+                        FaceClusteringEngine.cosineSimilarity(h037Tap.embedding, boat1Tap.embedding)
+                    } else -1f
+                    // Check if orig_20221126_100759.jpg ALREADY has a prompt or auto-link BEFORE adding h037!
+                    val preAddPrompts = manager.getPossibleMatchesForPerson(sintPersonId, visibleItemIds = setOf(makeItem(boat1File, baseEpoch - 121_000L).id))
+                    val preAddBgRows = dao.getBackgroundFaceMemoriesPage(limit = 50, offset = 0).filter { it.itemId == makeItem(boat1File, baseEpoch - 121_000L).id }
+                    if (h037Tap != null && h037Tap.canLink) {
+                        manager.linkScannedFaceToPerson(h037Item, h037Tap, targetPersonId = sintPersonId)
+                    }
+                    val boat1Item = makeItem(boat1File, baseEpoch - 121_000L)
+                    val retroFacesBeforeRescan = manager.getActiveFacesForPhotos(listOf(boat1Item.id))
+                    val trace4 = if (enableTrace) ArrayList<String>(48) else null
+                    manager.diagnosticTraceSink = trace4?.let { list -> { line -> list.add(line) } }
+                    try {
+                        manager.rescanPhotoDeep(boat1Item)
+                    } finally {
+                        manager.diagnosticTraceSink = null
+                    }
+                    val boat1Faces = manager.getActiveFacesForPhotos(listOf(boat1Item.id))
+                    val sintPrompts = manager.getPossibleMatchesForPerson(sintPersonId, visibleItemIds = setOf(boat1Item.id))
+                    val bgRowsBoat1 = dao.getBackgroundFaceMemoriesPage(limit = 50, offset = 0).filter { it.itemId == boat1Item.id }
+                    val subs4 = JSONArray()
+                    for (face in boat1Faces) {
+                        val p = face.personId?.let { dao.getPersonById(it) }
+                        subs4.put(
+                            JSONObject()
+                                .put("faceId", face.faceId)
+                                .put("personName", p?.name ?: JSONObject.NULL)
+                                .put("isSint", face.personId == sintPersonId)
+                                .put("box", JSONArray(listOf(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)))
+                        )
+                    }
+                    val row4 = JSONObject()
+                        .put("file", "boat1_after_4photo_sint")
+                        .put("boatPairSim", boatPairSim.toDouble())
+                        .put("boat1TapBox", boat1Tap?.box?.let { JSONArray(listOf(it.left, it.top, it.right, it.bottom)) } ?: JSONObject.NULL)
+                        .put("h037TapBox", h037Tap?.box?.let { JSONArray(listOf(it.left, it.top, it.right, it.bottom)) } ?: JSONObject.NULL)
+                        .put("preAddPromptsCount", preAddPrompts.size)
+                        .put("preAddPromptsTopSim", preAddPrompts.firstOrNull()?.similarity?.toDouble() ?: -1.0)
+                        .put("preAddBgRows", preAddBgRows.map { it.bgFaceId }.joinToString(","))
+                        .put("retroFacesBeforeRescan", retroFacesBeforeRescan.size)
+                        .put("bgRowsSaved", bgRowsBoat1.map { it.bgFaceId }.joinToString(","))
+                        .put("sintPromptsCount", sintPrompts.size)
+                        .put("sintPromptsTopSim", sintPrompts.firstOrNull()?.similarity?.toDouble() ?: -1.0)
+                        .put("subjects", subs4)
+                    if (trace4 != null) row4.put("trace", JSONArray(trace4))
+                    out.appendLine(row4.toString())
+                    out.flush()
+                }
+                // 5) End-to-end `_bg_masked_` prompt & unnamed isolation check:
+                //    Scan orig_20221126_100759.jpg as a fresh item when only an unrelated Named person
+                //    ("OtherNamed") exists (so Sinterklaas doesn't auto-link and is silently archived as `_bg_masked_`).
+                //    Verify:
+                //      a) 0 visible faces saved on that photo, and `_bg_masked_` IS stored in background_face_memory.
+                //      b) An UNNAMED cluster with a borderline 0.43-sim vector gets 0 prompts from `_bg_masked_`.
+                //      c) A NAMED cluster with that exact same borderline 0.43-sim vector gets 1 "Is this ...?" prompt!
+                if (boat1File.isFile && sintEmb != null && sintEmb.size == 512) {
+                    // Temporarily hide Sinterklaas so only a dummy unrelated Named person exists
+                    val sintBefore = dao.getPersonById(sintPersonId)
+                    if (sintBefore != null) {
+                        dao.upsertPerson(sintBefore.copy(isHidden = true))
+                        sintBefore.memoryId?.let { memId ->
+                            dao.getSavedPersonMemoryById(memId)?.let { mem ->
+                                dao.upsertSavedPersonMemory(mem.copy(isHidden = true))
+                            }
+                        }
+                    }
+                    val otherNamedEmb = FloatArray(512) { i -> if (i % 2 == 0) 1f else -1f }.also { v ->
+                        val n = sqrt(v.fold(0f) { a, x -> a + x * x })
+                        for (i in v.indices) v[i] /= n
+                    }
+                    dao.upsertPerson(
+                        PersonClusterEntity(
+                            personId = "person_other_named_test",
+                            name = "OtherNamed",
+                            isHidden = false,
+                            isFavorite = false,
+                            coverFaceId = "other_seed",
+                            coverPhotoId = "other_photo_seed",
+                            coverCropPath = null,
+                            centroidBlob = FaceClusteringEngine.encodeEmbedding(otherNamedEmb),
+                            sampleCount = 3,
+                            updatedAtEpochMs = baseEpoch,
+                            memoryId = null,
+                            entityKind = PersonClusterEntity.KIND_HUMAN,
+                            ageBand = PersonClusterEntity.AGE_STANDARD,
+                            minPhotoEpochMs = baseEpoch - 86_400_000L,
+                            maxPhotoEpochMs = baseEpoch,
+                            prototypesBlob = ByteArray(0),
+                            embeddingModelVersion = 3
+                        )
+                    )
+                    val boat1ArchiveItem = makeItem(boat1File, baseEpoch - 121_000L).copy(id = "parade-boat1-bgmasked-test")
+                    manager.rescanPhotoDeep(boat1ArchiveItem)
+                    val archiveVisible = manager.getActiveFacesForPhotos(listOf(boat1ArchiveItem.id))
+                    val archiveBgRows = dao.getBackgroundFaceMemoriesPage(limit = 50, offset = 0)
+                        .filter { it.itemId == boat1ArchiveItem.id }
+                    val maskedBgRow = archiveBgRows.firstOrNull { it.bgFaceId.contains("_bg_masked_") }
+                    var unnamedPrompts = -1
+                    var namedBorderlinePrompts = -1
+                    var namedBorderlineSim = -1.0
+                    if (maskedBgRow != null) {
+                        val maskedEmb = FaceClusteringEngine.decodeEmbedding(maskedBgRow.embeddingBlob)
+                        // Build a unit vector at ~0.43 cosine similarity to maskedEmb (orthogonal blend)
+                        val ortho = FloatArray(maskedEmb.size) { i -> if (i % 2 == 0) 1f else -1f }
+                        var dot = 0f
+                        for (i in ortho.indices) dot += ortho[i] * maskedEmb[i]
+                        var oNorm = 0f
+                        for (i in ortho.indices) {
+                            ortho[i] -= dot * maskedEmb[i]
+                            oNorm += ortho[i] * ortho[i]
+                        }
+                        oNorm = sqrt(oNorm.coerceAtLeast(1e-6f))
+                        val alpha = 0.43f
+                        val beta = sqrt(1f - alpha * alpha)
+                        val borderVec = FloatArray(maskedEmb.size) { i -> alpha * maskedEmb[i] + beta * (ortho[i] / oNorm) }
+                        val borderBlob = FaceClusteringEngine.encodeEmbedding(borderVec)
+                        val unnamedTestPid = "person_unnamed_border_test"
+                        val namedTestPid = "person_named_border_test"
+                        dao.upsertPerson(
+                            PersonClusterEntity(
+                                personId = unnamedTestPid,
+                                name = "",
+                                isHidden = false,
+                                isFavorite = false,
+                                coverFaceId = "un_b_1",
+                                coverPhotoId = "un_b_p1",
+                                coverCropPath = null,
+                                centroidBlob = borderBlob,
+                                sampleCount = 4,
+                                updatedAtEpochMs = baseEpoch,
+                                memoryId = null,
+                                entityKind = PersonClusterEntity.KIND_HUMAN,
+                                ageBand = PersonClusterEntity.AGE_STANDARD,
+                                minPhotoEpochMs = baseEpoch - 7L * 86_400_000L,
+                                maxPhotoEpochMs = baseEpoch,
+                                prototypesBlob = ByteArray(0),
+                                embeddingModelVersion = 3
+                            )
+                        )
+                        dao.upsertPerson(
+                            PersonClusterEntity(
+                                personId = namedTestPid,
+                                name = "BorderlineSint",
+                                isHidden = false,
+                                isFavorite = false,
+                                coverFaceId = "nm_b_1",
+                                coverPhotoId = "nm_b_p1",
+                                coverCropPath = null,
+                                centroidBlob = borderBlob,
+                                sampleCount = 4,
+                                updatedAtEpochMs = baseEpoch,
+                                memoryId = null,
+                                entityKind = PersonClusterEntity.KIND_HUMAN,
+                                ageBand = PersonClusterEntity.AGE_STANDARD,
+                                minPhotoEpochMs = baseEpoch - 7L * 86_400_000L,
+                                maxPhotoEpochMs = baseEpoch,
+                                prototypesBlob = ByteArray(0),
+                                embeddingModelVersion = 3
+                            )
+                        )
+                        unnamedPrompts = manager.getPossibleMatchesForPerson(
+                            unnamedTestPid,
+                            visibleItemIds = setOf(boat1ArchiveItem.id)
+                        ).size
+                        val nmPrompts = manager.getPossibleMatchesForPerson(
+                            namedTestPid,
+                            visibleItemIds = setOf(boat1ArchiveItem.id)
+                        )
+                        namedBorderlinePrompts = nmPrompts.size
+                        namedBorderlineSim = nmPrompts.firstOrNull()?.similarity?.toDouble() ?: -1.0
+                    }
+                    val row5 = JSONObject()
+                        .put("file", "bg_masked_prompt_test")
+                        .put("archiveVisibleCount", archiveVisible.size)
+                        .put("archiveBgIds", archiveBgRows.map { it.bgFaceId }.joinToString(","))
+                        .put("unnamedPrompts", unnamedPrompts)
+                        .put("namedBorderlinePrompts", namedBorderlinePrompts)
+                        .put("namedBorderlineSim", namedBorderlineSim)
+                        .put("subjects", JSONArray())
+                    out.appendLine(row5.toString())
                     out.flush()
                 }
             }

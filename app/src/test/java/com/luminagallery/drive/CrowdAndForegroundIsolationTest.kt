@@ -13,6 +13,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.Point2D
 import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
+import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -744,5 +745,107 @@ class CrowdAndForegroundIsolationTest {
                 0.58f in l..r && 0.43f in top..b
             }
         )
+    }
+
+    @Test
+    fun scenario16_maskedBackgroundMemoryOnlyPromotesOrPromptsNamedAndFavoritedPeople() {
+        val vec = arcVec(0 to 1f)
+        val t0 = 1_669_453_800_000L
+        val namedSint = ClusterCandidate(
+            personId = "p_sint",
+            centroid = vec,
+            sampleCount = 4,
+            isNamed = true,
+            isFavorite = false,
+            photoIds = setOf("s1", "s2", "s3", "s4"),
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 300_000L
+        )
+        val favSint = namedSint.copy(personId = "p_fav", isNamed = false, isFavorite = true)
+        val unnamedMultiDay = namedSint.copy(
+            personId = "p_unnamed_multiday",
+            isNamed = false,
+            isFavorite = false,
+            sampleCount = 8,
+            minPhotoEpochMs = t0 - 10L * 86_400_000L,
+            maxPhotoEpochMs = t0
+        )
+
+        // `_bg_masked_` sightings must ONLY promote into Named or Favorited people — NEVER unnamed clusters
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", namedSint))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", favSint))
+        assertFalse(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("boat_bg_masked_3", unnamedMultiDay))
+
+        // `_bg_masked_` sightings must NEVER spawn brand-new unnamed clusters in multi-day background discovery
+        val m1 = FaceClusteringEngine.BackgroundMemorySighting(
+            "p1_bg_masked_3", "p1", vec, 0.28f, 0.52f, 0.32f, 0.56f, 0.40f, photoEpochMs = t0
+        )
+        val m2NextWeek = m1.copy(bgFaceId = "p2_bg_masked_3", itemId = "p2", photoEpochMs = t0 + 7L * 86_400_000L)
+        assertFalse(SmartRecognitionManager.isAnonymousCrowdDiscoveryAllowed(listOf(m1, m2NextWeek)))
+
+        // Borderline ~43% masked background face surfaces in "Is this Sinterklaas?" prompts for Named STANDARD target
+        val borderVec = arcVec(0 to 0.43f, 1 to sqrt(1f - 0.43f * 0.43f))
+        val maskedCandidate = FaceClusteringEngine.RetroactiveFaceCandidate(
+            faceId = "boat_bg_masked_3",
+            itemId = "boat_photo",
+            sourcePersonId = "",
+            embedding = borderVec,
+            qualityScore = 0.25f,
+            ageBand = FaceAgeBand.STANDARD,
+            photoEpochMs = t0 + 120_000L,
+            bboxLeft = 0.28f,
+            bboxTop = 0.52f,
+            bboxRight = 0.32f,
+            bboxBottom = 0.56f
+        )
+        val matches = FaceClusteringEngine.findBorderlineMatchesForPerson(
+            target = namedSint,
+            allClusters = listOf(namedSint),
+            candidateFaces = listOf(maskedCandidate)
+        )
+        assertEquals("Expected borderline 43% _bg_masked_ face to surface as prompt for Named Sinterklaas", 1, matches.size)
+        assertEquals("boat_photo", matches.first().itemId)
+    }
+
+    @Test
+    fun scenario17_siglipAdultProtectsBeardedCostumedFaceFromMlKitBabyFalseFire() {
+        // Reproduces ML Kit labeling Sinterklaas's fluffy white beard as "Baby: 0.81" while SigLIP-2
+        // clearly sees an adult (adultProb=0.88, infantProb=0.02, totalYouthProb=0.12).
+        val band = FaceClusteringEngine.classifyFaceAgeBand(
+            cropMlLabels = listOf("Skin" to 0.98f, "Eyelash" to 0.85f, "Mouth" to 0.83f, "Baby" to 0.81f),
+            wholePhotoMlLabels = listOf("Event" to 0.77f, "Fun" to 0.80f),
+            bboxWidth = 130f,
+            bboxHeight = 165f,
+            siglipAge = SubjectVerificationJury.FaceAgeAssessment(
+                infantProb = 0.02f,
+                toddlerPreschoolProb = 0.04f,
+                youngChildProb = 0.06f,
+                adultProb = 0.88f
+            )
+        )
+        assertEquals(FaceAgeBand.STANDARD, band)
+    }
+
+    @Test
+    fun scenario18_tallStandingCostumedPersonAt034YoloScoreStillGetsHeadTileWhileDistant034Skipped() {
+        val tallCloaked = SemanticSegmentationEngine.ScenePerson(
+            box = FaceBox(0.15f, 0.40f, 0.42f, 0.86f), // height=0.46 >= 0.38, width=0.27 >= 0.08
+            score = 0.345f
+        )
+        val distantSmall = SemanticSegmentationEngine.ScenePerson(
+            box = FaceBox(0.70f, 0.25f, 0.77f, 0.45f), // height=0.20 < 0.38
+            score = 0.345f
+        )
+        val tiles = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = listOf(tallCloaked, distantSmall),
+            existingFaceBoxes = emptyList(),
+            imageWidth = 1920,
+            imageHeight = 2560,
+            maxTiles = 10
+        )
+        assertEquals("Only the tall standing 0.345-score person should produce a head tile", 1, tiles.size)
+        val tileCenterX = (tiles.first().tile.left + tiles.first().tile.width * 0.5f) / 1920f
+        assertTrue("Expected head tile centered on tall standing person (got $tileCenterX)", tileCenterX in 0.15f..0.42f)
     }
 }
