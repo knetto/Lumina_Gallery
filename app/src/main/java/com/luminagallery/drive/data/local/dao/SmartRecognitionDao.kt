@@ -664,6 +664,9 @@ interface SmartRecognitionDao {
     @Query("SELECT * FROM background_face_memory ORDER BY qualityScore DESC, bgFaceId LIMIT :limit OFFSET :offset")
     suspend fun getBackgroundFaceMemoriesPage(limit: Int, offset: Int): List<BackgroundFaceMemoryEntity>
 
+    @Query("SELECT * FROM background_face_memory ORDER BY photoEpochMs DESC, detectedAtEpochMs DESC, bgFaceId LIMIT :limit OFFSET :offset")
+    suspend fun getRecentBackgroundFaceMemoriesPage(limit: Int, offset: Int): List<BackgroundFaceMemoryEntity>
+
     @Query("SELECT COUNT(*) FROM background_face_memory")
     suspend fun countBackgroundFaceMemories(): Int
 
@@ -682,7 +685,15 @@ interface SmartRecognitionDao {
     @Query("DELETE FROM background_face_memory WHERE itemId IN (:itemIds)")
     suspend fun deleteBackgroundFaceMemoriesForPhotos(itemIds: List<String>)
 
-    @Query("DELETE FROM background_face_memory WHERE bgFaceId IN (SELECT bgFaceId FROM background_face_memory ORDER BY CASE WHEN photoEpochMs > 0 THEN photoEpochMs ELSE detectedAtEpochMs END ASC, qualityScore ASC LIMIT :trimCount)")
+    @Query(
+        "DELETE FROM background_face_memory WHERE bgFaceId IN (" +
+            "SELECT bgFaceId FROM background_face_memory " +
+            "ORDER BY CASE WHEN bgFaceId LIKE '%_bg_crowd_%' THEN 0 ELSE 1 END ASC, " +
+            "CASE WHEN photoEpochMs <= 0 THEN 0 ELSE 1 END ASC, " +
+            "CAST(qualityScore * 10 AS INTEGER) ASC, " +
+            "photoEpochMs ASC, detectedAtEpochMs ASC " +
+            "LIMIT :trimCount)"
+    )
     suspend fun trimOldestBackgroundFaceMemories(trimCount: Int)
 
     @Query("DELETE FROM background_face_memory")

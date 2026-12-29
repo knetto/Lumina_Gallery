@@ -10,6 +10,8 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.FaceSalie
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.PhotoSceneType
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.Point2D
+import com.luminagallery.drive.data.repository.ai.FaceSecondOpinion
+import com.luminagallery.drive.data.repository.ai.OutingEventGraphEngine
 import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
@@ -847,5 +849,406 @@ class CrowdAndForegroundIsolationTest {
         assertEquals("Only the tall standing 0.345-score person should produce a head tile", 1, tiles.size)
         val tileCenterX = (tiles.first().tile.left + tiles.first().tile.width * 0.5f) / 1920f
         assertTrue("Expected head tile centered on tall standing person (got $tileCenterX)", tileCenterX in 0.15f..0.42f)
+    }
+
+    @Test
+    fun scenario19_crossDaySingletonToBackgroundBridgeWorksWithSharedMutualFriendInCannotLink() {
+        val day1 = 1_700_000_000_000L
+        val day10 = day1 + 9L * 86_400_000L
+        val friendVec = arcVec(0 to 1f)
+        val strangerVec = arcVec(1 to 1f)
+        val strangerDay10Vec = arcVec(1 to 0.90f, 2 to 0.435f) // cos = 0.90 >> threshold
+
+        val mutualFriend = ClusterCandidate(
+            personId = "p_friend",
+            centroid = friendVec,
+            sampleCount = 10,
+            isNamed = true,
+            minPhotoEpochMs = day1,
+            maxPhotoEpochMs = day10,
+            photoIds = setOf("p_day1", "p_day10"),
+            cannotLinkPersonIds = setOf("p_singleton")
+        )
+        // Singleton appeared with mutualFriend in p_day1, so p_friend is in singleton.cannotLinkPersonIds!
+        val singleton = ClusterCandidate(
+            personId = "p_singleton",
+            centroid = strangerVec,
+            sampleCount = 1,
+            isNamed = false,
+            minPhotoEpochMs = day1,
+            maxPhotoEpochMs = day1,
+            photoIds = setOf("p_day1"),
+            cannotLinkPersonIds = setOf("p_friend")
+        )
+        // On day 10, the same person appears in background_face_memory alongside the same mutualFriend
+        val bgDay10 = FaceClusteringEngine.BackgroundMemorySighting(
+            bgFaceId = "bg_day10_0",
+            itemId = "p_day10",
+            embedding = strangerDay10Vec,
+            bboxLeft = 0.2f,
+            bboxTop = 0.2f,
+            bboxRight = 0.3f,
+            bboxBottom = 0.3f,
+            qualityScore = 0.60f,
+            photoEpochMs = day10
+        )
+
+        val bridges = FaceClusteringEngine.findCrossDaySingletonToBackgroundBridges(
+            allClusters = listOf(mutualFriend, singleton),
+            sightings = listOf(bgDay10)
+        )
+        assertEquals("Expected cross-day singleton bridge to succeed despite shared mutual friend", 1, bridges.size)
+        assertEquals("p_singleton", bridges.first().targetPersonId)
+        assertEquals("bg_day10_0", bridges.first().sighting.bgFaceId)
+    }
+
+    @Test
+    fun scenario20_perFaceExclusionInGroupPhotoDoesNotBlockOwnRealFaceInSamePhoto() {
+        val t = 1_700_000_000_000L
+        val targetVec = arcVec(0 to 1f)
+        val probeVec = arcVec(0 to 0.58f, 1 to 0.814f) // cos = 0.58
+        val boxExcludedStranger = FaceBox(0.10f, 0.20f, 0.22f, 0.38f)
+        val boxRealPerson = FaceBox(0.65f, 0.22f, 0.77f, 0.40f)
+
+        val target = ClusterCandidate(
+            personId = "p_alice",
+            centroid = targetVec,
+            sampleCount = 6,
+            isNamed = true,
+            minPhotoEpochMs = t,
+            maxPhotoEpochMs = t + 10L * 86_400_000L,
+            excludedPhotoIds = setOf("group_photo_1"),
+            excludedBoxesByPhotoId = mapOf("group_photo_1" to listOf(boxExcludedStranger))
+        )
+
+        // 1. Borderline prompts: face at boxExcludedStranger is blocked, face at boxRealPerson is returned!
+        val promptCandidates = listOf(
+            FaceClusteringEngine.RetroactiveFaceCandidate(
+                faceId = "bg_excluded",
+                itemId = "group_photo_1",
+                sourcePersonId = "",
+                embedding = probeVec,
+                qualityScore = 0.65f,
+                photoEpochMs = t + 5L * 86_400_000L,
+                bboxLeft = boxExcludedStranger.left,
+                bboxTop = boxExcludedStranger.top,
+                bboxRight = boxExcludedStranger.right,
+                bboxBottom = boxExcludedStranger.bottom
+            ),
+            FaceClusteringEngine.RetroactiveFaceCandidate(
+                faceId = "bg_real",
+                itemId = "group_photo_1",
+                sourcePersonId = "",
+                embedding = probeVec,
+                qualityScore = 0.65f,
+                photoEpochMs = t + 5L * 86_400_000L,
+                bboxLeft = boxRealPerson.left,
+                bboxTop = boxRealPerson.top,
+                bboxRight = boxRealPerson.right,
+                bboxBottom = boxRealPerson.bottom
+            )
+        )
+        val prompts = FaceClusteringEngine.findBorderlineMatchesForPerson(
+            target = target,
+            allClusters = listOf(target),
+            candidateFaces = promptCandidates
+        )
+        assertEquals(1, prompts.size)
+        assertEquals("bg_real", prompts.first().faceId)
+
+        // 2. Named background promotion: same per-face isolation!
+        val bgSightings = listOf(
+            FaceClusteringEngine.BackgroundMemorySighting(
+                bgFaceId = "bg_excluded",
+                itemId = "group_photo_1",
+                embedding = arcVec(0 to 0.72f, 2 to 0.694f),
+                bboxLeft = boxExcludedStranger.left,
+                bboxTop = boxExcludedStranger.top,
+                bboxRight = boxExcludedStranger.right,
+                bboxBottom = boxExcludedStranger.bottom,
+                qualityScore = 0.65f,
+                photoEpochMs = t + 5L * 86_400_000L
+            ),
+            FaceClusteringEngine.BackgroundMemorySighting(
+                bgFaceId = "bg_real",
+                itemId = "group_photo_1",
+                embedding = arcVec(0 to 0.72f, 3 to 0.694f),
+                bboxLeft = boxRealPerson.left,
+                bboxTop = boxRealPerson.top,
+                bboxRight = boxRealPerson.right,
+                bboxBottom = boxRealPerson.bottom,
+                qualityScore = 0.65f,
+                photoEpochMs = t + 5L * 86_400_000L
+            )
+        )
+        val promos = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
+            anchor = target,
+            allClusters = listOf(target),
+            sightings = bgSightings,
+            excludedBoxesByPhotoId = mapOf("group_photo_1" to listOf(boxExcludedStranger))
+        )
+        assertEquals(1, promos.size)
+        assertEquals("bg_real", promos.first().sighting.bgFaceId)
+    }
+
+    @Test
+    fun scenario21_recurringBatchPromotionPicksEligibleNamedTargetWhenSplitFragmentIneligible() {
+        val day1 = 1_700_000_000_000L
+        val day8 = day1 + 7L * 86_400_000L
+        val baseVec = arcVec(0 to 1f)
+        // Two split fragments of the same person: one Named, one short-span unnamed (ineligible for _bg_crowd_)
+        val namedMain = ClusterCandidate(
+            personId = "p_named",
+            centroid = arcVec(0 to 0.96f, 1 to 0.28f),
+            sampleCount = 8,
+            isNamed = true,
+            minPhotoEpochMs = day1,
+            maxPhotoEpochMs = day8
+        )
+        val unnamedSplit = ClusterCandidate(
+            personId = "p_split",
+            centroid = baseVec,
+            sampleCount = 2,
+            isNamed = false,
+            minPhotoEpochMs = day8,
+            maxPhotoEpochMs = day8 + 1_000L
+        )
+        val crowdSighting = FaceClusteringEngine.BackgroundMemorySighting(
+            bgFaceId = "photo_c_bg_crowd_0",
+            itemId = "photo_c",
+            embedding = arcVec(0 to 0.85f, 2 to 0.526f),
+            bboxLeft = 0.4f,
+            bboxTop = 0.3f,
+            bboxRight = 0.5f,
+            bboxBottom = 0.45f,
+            qualityScore = 0.62f,
+            photoEpochMs = day8 + 10_000L
+        )
+        val promos = FaceClusteringEngine.findBackgroundMemoryMatchesForAllRecurringPeople(
+            allClusters = listOf(namedMain, unnamedSplit),
+            sightings = listOf(crowdSighting),
+            isCandidateAllowed = { _, cand -> cand.isNamed }
+        )
+        assertEquals("Named target should still win when split fragment is filtered out by isCandidateAllowed", 1, promos.size)
+        assertEquals("p_named", promos.first().targetPersonId)
+    }
+
+    @Test
+    fun scenario22_namedBackgroundPromotionRescuesSameOutingMaskedOutfitAndMemberCorroboration() {
+        val t0 = 1_700_000_000_000L
+        val frontalVec = arcVec(0 to 1f)
+        val costumedMemberVec = arcVec(0 to 0.42f, 5 to 0.907f)
+        val maskedProbeVec = arcVec(0 to 0.34f, 5 to 0.80f, 6 to 0.494f)
+        // Build a valid deep torso descriptor ("DVT1" marker header + 512-d unit vector)
+        val deepTorso = FloatArray(1 + 512).apply {
+            this[0] = Float.fromBits(0x44565431)
+            this[1] = 1f
+        }
+        val namedSint = ClusterCandidate(
+            personId = "p_sint",
+            centroid = frontalVec,
+            sampleCount = 4,
+            isNamed = true,
+            minPhotoEpochMs = t0,
+            maxPhotoEpochMs = t0 + 600_000L,
+            memberReviewEmbeddings = listOf(costumedMemberVec),
+            recentMoments = listOf(
+                FaceClusteringEngine.RecentPhotoMoment(
+                    epochMs = t0,
+                    torsoDescriptor = deepTorso
+                )
+            )
+        )
+        val maskedSighting = FaceClusteringEngine.BackgroundMemorySighting(
+            bgFaceId = "boat_bg_masked_0",
+            itemId = "boat_photo",
+            embedding = maskedProbeVec,
+            bboxLeft = 0.28f,
+            bboxTop = 0.52f,
+            bboxRight = 0.32f,
+            bboxBottom = 0.56f,
+            qualityScore = 0.45f,
+            photoEpochMs = t0 + 180_000L,
+            torsoDescriptor = deepTorso
+        )
+        val promos = FaceClusteringEngine.findBackgroundMemoryMatchesForNamedPerson(
+            anchor = namedSint,
+            allClusters = listOf(namedSint),
+            sightings = listOf(maskedSighting)
+        )
+        assertEquals("Expected same-outing _bg_masked_ sighting to promote via deep outfit/member match", 1, promos.size)
+        assertEquals("boat_bg_masked_0", promos.first().sighting.bgFaceId)
+    }
+
+    @Test
+    fun scenario23_outingEventGraphBlocksUserRemovedAndMaskedUnnamedAndPrioritizesNewestOuting() {
+        val oldDay = 1_700_000_000_000L
+        val newDay = oldDay + 30L * 86_400_000L
+        val aliceVec = arcVec(0 to 1f)
+        val unnamedVec = arcVec(1 to 1f)
+        val aliceCluster = ClusterCandidate(
+            personId = "p_alice",
+            centroid = aliceVec,
+            sampleCount = 10,
+            isNamed = true,
+            minPhotoEpochMs = oldDay,
+            maxPhotoEpochMs = newDay
+        )
+        val unnamedCluster = ClusterCandidate(
+            personId = "p_unnamed",
+            centroid = unnamedVec,
+            sampleCount = 2,
+            isNamed = false,
+            minPhotoEpochMs = newDay,
+            maxPhotoEpochMs = newDay + 60_000L
+        )
+        val photos = listOf(
+            OutingEventGraphEngine.OutingPhotoMeta("old_1", oldDay),
+            OutingEventGraphEngine.OutingPhotoMeta("old_2", oldDay + 300_000L),
+            OutingEventGraphEngine.OutingPhotoMeta("new_1", newDay),
+            OutingEventGraphEngine.OutingPhotoMeta("new_2", newDay + 300_000L),
+            OutingEventGraphEngine.OutingPhotoMeta("new_3", newDay + 600_000L),
+            OutingEventGraphEngine.OutingPhotoMeta("new_4", newDay + 900_000L)
+        )
+        val activeFaces = listOf(
+            OutingEventGraphEngine.OutingActiveFace("f_old_a", "old_1", "p_alice", aliceVec, photoEpochMs = oldDay, isNamedOrFavoriteOwner = true, ownerSampleCount = 10),
+            OutingEventGraphEngine.OutingActiveFace("f_new_a", "new_1", "p_alice", aliceVec, photoEpochMs = newDay, isNamedOrFavoriteOwner = true, ownerSampleCount = 10),
+            OutingEventGraphEngine.OutingActiveFace("f_new_u", "new_1", "p_unnamed", unnamedVec, photoEpochMs = newDay, isNamedOrFavoriteOwner = false, ownerSampleCount = 2)
+        )
+        val bgSightings = listOf(
+            // User-removed bystander must NEVER be resurrected!
+            OutingEventGraphEngine.OutingBgSighting(bgFaceId = "bg_user_alice", itemId = "new_2", embedding = aliceVec, bboxLeft = 0.1f, bboxTop = 0.1f, bboxRight = 0.2f, bboxBottom = 0.2f, qualityScore = 0.7f, photoEpochMs = newDay + 300_000L),
+            // Masked sighting must NEVER promote to unnamed cluster!
+            OutingEventGraphEngine.OutingBgSighting(bgFaceId = "new_3_bg_masked_0", itemId = "new_3", embedding = unnamedVec, bboxLeft = 0.2f, bboxTop = 0.2f, bboxRight = 0.3f, bboxBottom = 0.3f, qualityScore = 0.7f, photoEpochMs = newDay + 600_000L),
+            // Real old outing sighting vs real new outing sighting with maxBgPromotions = 1 -> newest wins!
+            OutingEventGraphEngine.OutingBgSighting(bgFaceId = "old_2_bg_0", itemId = "old_2", embedding = aliceVec, bboxLeft = 0.4f, bboxTop = 0.4f, bboxRight = 0.5f, bboxBottom = 0.5f, qualityScore = 0.7f, photoEpochMs = oldDay + 300_000L),
+            OutingEventGraphEngine.OutingBgSighting(bgFaceId = "new_4_bg_0", itemId = "new_4", embedding = aliceVec, bboxLeft = 0.4f, bboxTop = 0.4f, bboxRight = 0.5f, bboxBottom = 0.5f, qualityScore = 0.7f, photoEpochMs = newDay + 900_000L)
+        )
+
+        val result = OutingEventGraphEngine.analyzeOutingGraph(
+            photos = photos,
+            activeFaces = activeFaces,
+            backgroundSightings = bgSightings,
+            clustersById = mapOf("p_alice" to aliceCluster, "p_unnamed" to unnamedCluster),
+            maxBgPromotions = 1
+        )
+        assertEquals("Exactly 1 promotion should be emitted under maxBgPromotions = 1", 1, result.backgroundPromotions.size)
+        assertEquals("Newest outing sighting must take priority over older outing", "new_4_bg_0", result.backgroundPromotions.first().sighting.bgFaceId)
+        assertFalse("bg_user_ must never appear in priors or promotions", "bg_user_alice" in result.priorsByFaceOrBgId)
+        assertTrue("Masked unnamed sighting must never be promoted", result.backgroundPromotions.none { it.sighting.bgFaceId == "new_3_bg_masked_0" })
+    }
+
+    @Test
+    fun scenario24_sideProfileMatchesOnePhotoNamedPersonButStillBlocksUnnamedSingleton() {
+        val baseVec = arcVec(0 to 1f)
+        val profileVec = arcVec(0 to 0.72f, 1 to 0.694f) // cos = 0.72 >> side profile floor
+
+        val namedOnePhoto = ClusterCandidate(
+            personId = "p_named_1",
+            centroid = baseVec,
+            sampleCount = 1,
+            isNamed = true
+        )
+        val unnamedOnePhoto = ClusterCandidate(
+            personId = "p_unnamed_1",
+            centroid = baseVec,
+            sampleCount = 1,
+            isNamed = false
+        )
+
+        val namedMatch = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = profileVec,
+            candidates = listOf(namedOnePhoto),
+            isSideProfileOnly = true
+        )
+        assertEquals("1-photo Named person should match a strong side profile", "p_named_1", namedMatch?.personId)
+
+        val unnamedMatch = FaceClusteringEngine.findBestMatchingCluster(
+            embedding = profileVec,
+            candidates = listOf(unnamedOnePhoto),
+            isSideProfileOnly = true
+        )
+        assertEquals("1-photo unnamed cluster should stay blocked on side profiles", null, unnamedMatch)
+    }
+
+    @Test
+    fun scenario25_faceSecondOpinionAllowsAdultClusterWithLinkedChildhoodPrototype() {
+        val adultVec = arcVec(0 to 1f)
+        val childProtoVec = arcVec(10 to 1f)
+        // Adult probe right in the narrow retry band (~0.455 cos to adultVec, clear margin over rival)
+        val probeVec = arcVec(0 to 0.455f, 1 to 0.8905f)
+        val adultWithChildhood = ClusterCandidate(
+            personId = "p_adult",
+            centroid = adultVec,
+            sampleCount = 8,
+            isNamed = true,
+            ageBand = FaceAgeBand.STANDARD,
+            prototypes = listOf(
+                FaceClusteringEngine.FacePrototype(embedding = adultVec, ageBand = FaceAgeBand.STANDARD, sampleCount = 7),
+                FaceClusteringEngine.FacePrototype(embedding = childProtoVec, ageBand = FaceAgeBand.YOUNG_CHILD, sampleCount = 1)
+            )
+        )
+        val face = FaceClusteringEngine.PhotoFaceForAssignment(
+            faceIndex = 0,
+            embedding = probeVec,
+            qualityScore = 0.72f,
+            ageBand = FaceAgeBand.STANDARD
+        )
+        val retried = FaceSecondOpinion.retry(
+            face = face,
+            others = listOf(face),
+            candidates = listOf(adultWithChildhood),
+            unavailable = emptySet(),
+            rejectedPairs = emptySet(),
+            verify = { 0.62f }
+        )
+        assertEquals("Adult cluster with a linked childhood prototype should not be disqualified from second-opinion retry", "p_adult", retried?.personId)
+    }
+
+    @Test
+    fun scenario26_classicMultiRowGroupBlockedOnAnonymousParadeCrowdAndStageScene() {
+        fun makeCrowdFaces(isCrowdCue: Boolean, isStageCue: Boolean): List<FaceSalienceInput> =
+            (0 until 6).map { i ->
+                FaceSalienceInput(
+                    index = i,
+                    box = FaceBox(0.10f + i * 0.14f, 0.35f, 0.17f + i * 0.14f, 0.46f),
+                    sharpnessScore = 18f,
+                    edgeAcuityScore = 24f,
+                    absEulerY = 12f,
+                    aiSubjectSaliency = 0.30f,
+                    aiDepthScore = 0.50f,
+                    scenePersonCount = 12,
+                    isAnonymousCrowdSceneCue = isCrowdCue,
+                    isStagePerformerSceneCue = isStageCue
+                )
+            }
+
+        val crowdResult = FaceClusteringEngine.classifyFaceSalienceDetailed(makeCrowdFaces(isCrowdCue = true, isStageCue = false))
+        assertTrue(
+            "Anonymous crowd cue must block COHERENT_GROUP promotion",
+            crowdResult.values.all { it.sceneType != PhotoSceneType.COHERENT_GROUP }
+        )
+
+        val stageResult = FaceClusteringEngine.classifyFaceSalienceDetailed(makeCrowdFaces(isCrowdCue = false, isStageCue = true))
+        assertTrue(
+            "Stage/concert performer cue must block COHERENT_GROUP promotion",
+            stageResult.values.all { it.sceneType != PhotoSceneType.COHERENT_GROUP }
+        )
+
+        val posedFamily = FaceClusteringEngine.classifyFaceSalienceDetailed(makeCrowdFaces(isCrowdCue = false, isStageCue = false))
+        assertTrue(
+            "Genuine 6-person posed family group should still classify as COHERENT_GROUP",
+            posedFamily.values.all { it.sceneType == PhotoSceneType.COHERENT_GROUP }
+        )
+    }
+
+    @Test
+    fun scenario27_negativePrototypeLng2PreservesModelVersionAndRejectsCrossModelDecode() {
+        val negV2 = arcVec(3 to 1f)
+        val blobV2 = FaceClusteringEngine.encodeNegativePrototypes(listOf(negV2), modelVersion = 2)
+        assertEquals(2, FaceClusteringEngine.readNegativePrototypesModelVersion(blobV2))
+        assertEquals(1, FaceClusteringEngine.decodeNegativePrototypes(blobV2, expectedModelVersion = 2).size)
+        assertEquals(0, FaceClusteringEngine.decodeNegativePrototypes(blobV2, expectedModelVersion = 1).size)
+        assertEquals(1, FaceClusteringEngine.decodeNegativePrototypes(blobV2, expectedModelVersion = 0).size)
     }
 }

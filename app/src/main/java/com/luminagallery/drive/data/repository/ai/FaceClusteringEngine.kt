@@ -915,8 +915,24 @@ object FaceClusteringEngine {
         val companionPetCounts: Map<String, Int> = emptyMap(),
         val recurringLocations: List<GeoAnchor> = emptyList(),
         val memberReviewEmbeddings: List<FloatArray> = emptyList(),
-        val multiFrameVideoItemIds: Set<String> = emptySet()
+        val multiFrameVideoItemIds: Set<String> = emptySet(),
+        val excludedBoxesByPhotoId: Map<String, List<PersonMemoryEngine.FaceBox>> = emptyMap()
     ) {
+        /**
+         * Face-level exclusion check: when specific face bounding boxes were recorded for [itemId]
+         * (e.g. rejecting one look-alike bystander in a group photo), ONLY that face location is blocked
+         * instead of collateral-banning the person's own real face elsewhere in the same photo!
+         * Legacy whole-photo placeholders and callers populating only [excludedPhotoIds] still exclude the whole photo.
+         */
+        fun isFaceExcludedInPhoto(itemId: String, faceBox: PersonMemoryEngine.FaceBox): Boolean {
+            val specificBoxes = excludedBoxesByPhotoId[itemId]
+            if (!specificBoxes.isNullOrEmpty()) {
+                return specificBoxes.any {
+                    it.isLegacyWholePhotoPlaceholder || PersonMemoryEngine.isSameFaceLocation(faceBox, it, singleFaceInPhoto = false)
+                }
+            }
+            return itemId in excludedPhotoIds
+        }
         internal val centroidInvNorm: Float = computeInvNorm(centroid)
         internal val negativeInvNorms: FloatArray = FloatArray(negativePrototypes.size) { i ->
             computeInvNorm(negativePrototypes[i])
@@ -4079,13 +4095,16 @@ object FaceClusteringEngine {
         val substantialCameraFacingCount = faces.count {
             it.absEulerY <= 30f && it.box.width >= 0.060f
         }
+        val anyAnonymousCrowdCue = faces.any { it.isAnonymousCrowdSceneCue }
         val isClassicPosedMultiRowGroup = faces.size in 5..64 &&
+            !anyHasNoForegroundSubject &&
+            !anyAnonymousCrowdCue &&
+            faces.none { it.isStagePerformerSceneCue } &&
             maxRelWidth >= 0.065f &&
             substantialCameraFacingCount >= 4 &&
             cameraFacingMediumCount >= 5 &&
             cameraFacingMediumCount.toFloat() / faces.size.toFloat() >= 0.60f
 
-        val anyAnonymousCrowdCue = faces.any { it.isAnonymousCrowdSceneCue }
         fun isInFocusForGroup(f: FaceSalienceInput, minSharp: Float): Boolean {
             if (f.sharpnessScore <= 0f) return true
             if (f.rawFeatureNorm >= 21.0f && f.sharpnessScore >= 6.5f) return true
@@ -4175,14 +4194,20 @@ object FaceClusteringEngine {
                     isInFocusForGroup(it, minSharp = 9.5f)
             }
         } else 0
-        val crowdBlocksWeakGroup = anyAnonymousCrowdCue &&
+        val anyStagePerformerCue = faces.any { it.isStagePerformerSceneCue }
+        val crowdBlocksWeakGroup = (anyAnonymousCrowdCue || anyStagePerformerCue) &&
             maxRelWidth < 0.085f &&
-            faces.count { it.absEulerY <= 20f && (it.aiDepthScore < 0f || it.aiDepthScore >= 0.35f) } < 5
+            faces.count {
+                it.absEulerY <= 20f &&
+                    (it.aiDepthScore < 0f || it.aiDepthScore >= 0.35f) &&
+                    (it.aiSubjectSaliency < 0f || it.aiSubjectSaliency >= 0.52f)
+            } < 5
         // Candid/table/standing YOLO body-backed group (e.g. kids birthday table where peers turn
         // 30-52 deg toward cake, panoramic teams, or 13-person indoor gatherings).
         val isBodyBackedGroupPhoto = faces.size in 5..64 &&
             !anyHasNoForegroundSubject &&
             !crowdBlocksWeakGroup &&
+            faces.none { it.isStagePerformerSceneCue } &&
             maxGeomScale >= 0.040f &&
             bodyBackedClearGroupCount >= 5 &&
             bodyBackedClearGroupCount.toFloat() / faces.size.toFloat() >= 0.55f &&
@@ -4195,6 +4220,7 @@ object FaceClusteringEngine {
         val isCoherentClusteredPosedGroup = faces.size in 5..64 &&
             !anyHasNoForegroundSubject &&
             !crowdBlocksWeakGroup &&
+            faces.none { it.isStagePerformerSceneCue } &&
             maxGeomScale >= 0.036f &&
             wideSubstantialCount >= 4 &&
             wideCameraFacingMediumCount >= 5 &&
@@ -4356,6 +4382,8 @@ object FaceClusteringEngine {
         } else 0
         val isLargeCloseCandidGroup = faces.size in 5..64 &&
             !anyHasNoForegroundSubject &&
+            !crowdBlocksWeakGroup &&
+            faces.none { it.isStagePerformerSceneCue } &&
             largeCandidGroupCount >= 5 &&
             largeCandidGroupCount.toFloat() / faces.size.toFloat() >= 0.60f &&
             clusteredFaceCount.toFloat() / faces.size.toFloat() >= 0.70f &&
@@ -7846,6 +7874,12 @@ object FaceClusteringEngine {
             for (x in v) buf.putFloat(x)
         }
         return buf.array()
+    }
+
+    fun readNegativePrototypesModelVersion(blob: ByteArray): Int {
+        if (blob.size < 12) return 0
+        val buf = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
+        return if (buf.getInt() == 0x4C4E4732) buf.getInt().coerceAtLeast(0) else 0
     }
 
     fun decodeNegativePrototypes(blob: ByteArray, expectedModelVersion: Int = 0): List<FloatArray> {
@@ -11545,7 +11579,7 @@ object FaceClusteringEngine {
             val candAdultDelta = if (!faceAgeBand.isYouth && !candidate.ageBand.isYouth && !eval.matchedBand.isYouth) {
                 adultCosineDeltaForModelVersion(embedding.size, candidate.embeddingModelVersion)
             } else 0f
-            val allowTargetAttachment = (!isSideProfileOnly || candidate.sampleCount >= 2) &&
+            val allowTargetAttachment = (!isSideProfileOnly || candidate.sampleCount >= 2 || (arcFace && (candidate.isNamed || candidate.isFavorite))) &&
                 (!isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
                     (allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
                 (!isBackgroundPasserby || isRecurringKnownPersonForBackgroundMatch(candidate))
@@ -12186,7 +12220,7 @@ object FaceClusteringEngine {
                     val candAdultDelta = if (!face.ageBand.isYouth && !candidate.ageBand.isYouth && !eval.matchedBand.isYouth) {
                         adultCosineDeltaForModelVersion(face.embedding.size, candidate.embeddingModelVersion)
                     } else 0f
-                    val allowTargetAttachment = (!face.isSideProfileOnly || candidate.sampleCount >= 2) &&
+                    val allowTargetAttachment = (!face.isSideProfileOnly || candidate.sampleCount >= 2 || (arcFace && (candidate.isNamed || candidate.isFavorite))) &&
                         (!face.isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
                             (face.allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
                         (!face.isBackgroundPasserby || isRecurringKnownPersonForBackgroundMatch(candidate))
@@ -15461,8 +15495,11 @@ object FaceClusteringEngine {
         for (face in candidateFaces) {
             if (face.sourcePersonId == anchor.personId) continue
             if (face.embedding.size != anchorDim) continue
-            if (face.itemId in anchor.photoIds || face.itemId in anchor.excludedPhotoIds ||
-                face.itemId in excludedPhotoIdsForAnchor) continue
+            val faceBox = PersonMemoryEngine.FaceBox(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)
+            if (face.itemId in anchor.photoIds ||
+                face.itemId in excludedPhotoIdsForAnchor ||
+                anchor.isFaceExcludedInPhoto(face.itemId, faceBox)
+            ) continue
             val source = clustersById[face.sourcePersonId] ?: continue
             if (source.entityKind != anchor.entityKind) continue
             if (source.isNamed || source.isFavorite || source.isUserMerged || source.sampleCount > maxSourceSampleCount) continue
@@ -15635,7 +15672,11 @@ object FaceClusteringEngine {
             val anchor = anchorById[bestMatch.personId] ?: continue
             if ((!isUnlinked && face.sourcePersonId == anchor.personId) || face.embedding.size != anchor.centroid.size) continue
             val excludedPhotos = excludedPhotoIdsByAnchor[anchor.personId].orEmpty()
-            if (face.itemId in anchor.photoIds || face.itemId in anchor.excludedPhotoIds || face.itemId in excludedPhotos) continue
+            val faceBox = PersonMemoryEngine.FaceBox(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)
+            if (face.itemId in anchor.photoIds ||
+                face.itemId in excludedPhotos ||
+                anchor.isFaceExcludedInPhoto(face.itemId, faceBox)
+            ) continue
             if (source != null) {
                 // Four-photo groups can be both sources and targets. Never swap their
                 // members in one batch or drain a larger group into a smaller peer.
@@ -15772,6 +15813,11 @@ object FaceClusteringEngine {
                         max(baseRawSim, bestMemberSim * 0.75f + max(baseRawSim, clusterCentroidRaw) * 0.25f)
                     else -> baseRawSim
                 }
+            } else if ((candidate.isNamed || candidate.isFavorite) &&
+                bestMemberSim >= 0.48f &&
+                (candidate.sampleCount <= 12 || secondBestMemberSim >= 0.37f)
+            ) {
+                max(baseRawSim, bestMemberSim)
             } else {
                 baseRawSim
             }
@@ -15782,7 +15828,11 @@ object FaceClusteringEngine {
         for (face in candidateFaces) {
             if (face.sourcePersonId == target.personId) continue
             if (face.embedding.size != dim) continue
-            if (face.itemId in target.photoIds || face.itemId in excludedPhotoIdsForTarget) continue
+            val faceBox = PersonMemoryEngine.FaceBox(face.bboxLeft, face.bboxTop, face.bboxRight, face.bboxBottom)
+            if (face.itemId in target.photoIds ||
+                face.itemId in excludedPhotoIdsForTarget ||
+                target.isFaceExcludedInPhoto(face.itemId, faceBox)
+            ) continue
             val isUnclusteredBystander = face.sourcePersonId.isBlank()
             val source = if (isUnclusteredBystander) null else (clustersById[face.sourcePersonId] ?: continue)
             if (source != null) {
@@ -19518,7 +19568,10 @@ object FaceClusteringEngine {
         val ageBand: FaceAgeBand = FaceAgeBand.STANDARD,
         val photoEpochMs: Long = 0L,
         val torsoDescriptor: FloatArray? = null,
-        val coOccurringTrustedPersonIds: Set<String> = emptySet()
+        val coOccurringTrustedPersonIds: Set<String> = emptySet(),
+        val embeddingModelVersion: Int = 0,
+        val albumId: String? = null,
+        val city: String? = null
     )
 
     /**
@@ -19975,7 +20028,8 @@ object FaceClusteringEngine {
         alreadyPresentPhotoIdsForAnchor: Set<String> = emptySet(),
         maxPromotions: Int = 200,
         rejectedPairs: Set<String> = emptySet(),
-        eventContextByPhotoId: Map<String, BackgroundEventContext> = emptyMap()
+        eventContextByPhotoId: Map<String, BackgroundEventContext> = emptyMap(),
+        excludedBoxesByPhotoId: Map<String, List<PersonMemoryEngine.FaceBox>> = emptyMap()
     ): List<BackgroundMemoryPromotion> {
         if (!isRecurringKnownPersonForBackgroundMatch(anchor)) return emptyList()
         if (sightings.isEmpty() || anchor.centroid.isEmpty()) return emptyList()
@@ -19988,18 +20042,23 @@ object FaceClusteringEngine {
 
         for (sighting in sightings) {
             if (sighting.embedding.size != anchor.centroid.size) continue
-            if (sighting.itemId in excludedPhotoIdsForAnchor || sighting.itemId in anchor.excludedPhotoIds) continue
+            val sBox = PersonMemoryEngine.FaceBox(sighting.bboxLeft, sighting.bboxTop, sighting.bboxRight, sighting.bboxBottom)
+            if (sighting.itemId in excludedPhotoIdsForAnchor || anchor.isFaceExcludedInPhoto(sighting.itemId, sBox)) continue
+            if (excludedBoxesByPhotoId[sighting.itemId].orEmpty().any {
+                    it.isLegacyWholePhotoPlaceholder || PersonMemoryEngine.isSameFaceLocation(sBox, it, singleFaceInPhoto = false)
+                }
+            ) continue
             if (sighting.itemId in alreadyPresentPhotoIdsForAnchor || sighting.itemId in anchor.photoIds) continue
             val qInv = computeInvNorm(sighting.embedding)
             val ev = eventContextByPhotoId[sighting.itemId]
             val ctx = PhotoMatchContext(
                 photoEpochMs = sighting.photoEpochMs,
                 torsoDescriptor = sighting.torsoDescriptor,
-                albumId = ev?.albumId,
-                city = ev?.city,
-                coOccurringAdultIds = ev?.coOccurringAdultIds ?: emptySet()
+                albumId = ev?.albumId ?: sighting.albumId,
+                city = ev?.city ?: sighting.city,
+                coOccurringAdultIds = ev?.coOccurringAdultIds ?: sighting.coOccurringTrustedPersonIds
             )
-            val eval = evaluateFaceAgainstCandidate(
+            val rawEval = evaluateFaceAgainstCandidate(
                 embedding = sighting.embedding,
                 faceAgeBand = sighting.ageBand,
                 faceQuality = sighting.qualityScore,
@@ -20008,16 +20067,79 @@ object FaceClusteringEngine {
                 calibrations = calibrations,
                 queryInvNormPrecomputed = qInv
             )
-            if (!eval.eligible || eval.wasNegativeVeto) continue
-            if (!passesBackgroundIdentityFloor(
-                    faceBand = sighting.ageBand,
-                    targetBand = anchor.ageBand,
-                    embeddingDim = sighting.embedding.size,
-                    eval = eval,
-                    isCuratedUserPerson = isCuratedAnchor,
-                    embeddingModelVersion = anchor.embeddingModelVersion
+            if (rawEval.wasNegativeVeto) continue
+            val effModelVer = if (sighting.embeddingModelVersion > 0 && anchor.embeddingModelVersion > 0) {
+                minOf(sighting.embeddingModelVersion, anchor.embeddingModelVersion)
+            } else {
+                anchor.embeddingModelVersion
+            }
+            var eval = rawEval
+            var passed = eval.eligible && passesBackgroundIdentityFloor(
+                faceBand = sighting.ageBand,
+                targetBand = anchor.ageBand,
+                embeddingDim = sighting.embedding.size,
+                eval = eval,
+                isCuratedUserPerson = isCuratedAnchor,
+                embeddingModelVersion = effModelVer
+            )
+            // Confirmed diverse member-embedding corroboration for Named/Favorited people: catches
+            // angled/costumed/bearded background cameos that strongly match a confirmed member photo
+            // even when frontal centroid similarity is lower (strictly enforcing negative repulsion + rival margin!).
+            if (!passed && (anchor.isNamed || anchor.isFavorite) &&
+                !sighting.ageBand.isYouth && !anchor.ageBand.isYouth &&
+                anchor.memberReviewEmbeddings.isNotEmpty() && isArcFace512(sighting.embedding.size)
+            ) {
+                var bestMemSim = -1f
+                for (mEmb in anchor.memberReviewEmbeddings) {
+                    if (mEmb.size != sighting.embedding.size) continue
+                    val ms = cosineSimilarity(sighting.embedding, mEmb)
+                    if (ms > bestMemSim) bestMemSim = ms
+                }
+                val memFloor = 0.54f + adultCosineDeltaForModelVersion(sighting.embedding.size, effModelVer)
+                if (bestMemSim >= memFloor) {
+                    val negRep = evaluateNegativeRepulsionFast(
+                        sighting.embedding, qInv, bestMemSim,
+                        anchor.negativePrototypes, anchor.negativeInvNorms, isPet = false
+                    )
+                    if (!negRep.isHardVeto) {
+                        eval = eval.copy(
+                            rawSim = max(eval.rawSim, bestMemSim),
+                            effectiveSim = max(eval.effectiveSim, bestMemSim),
+                            strongestCompatibleRaw = max(eval.strongestCompatibleRaw, bestMemSim),
+                            eligible = true
+                        )
+                        passed = true
+                    }
+                }
+            }
+            // Same-outing masked + deep outfit rescue parity: closes the scan-order gap when a masked
+            // photo was scanned BEFORE the unmasked outing photo and archived as `_bg_masked_`.
+            var usedSameOutingMaskedOutfit = false
+            if (!passed && (anchor.isNamed || anchor.isFavorite) &&
+                sighting.bgFaceId.contains("_bg_masked_") &&
+                !sighting.ageBand.isYouth && !anchor.ageBand.isYouth &&
+                sighting.torsoDescriptor != null && isDeepTorsoDescriptor(sighting.torsoDescriptor)
+            ) {
+                val maskedMatch = findBestMatchingSameOutingMaskedPerson(
+                    faceEmbedding = sighting.embedding,
+                    faceTorsoDescriptor = sighting.torsoDescriptor,
+                    photoEpochMs = sighting.photoEpochMs,
+                    candidates = humanClusters,
+                    forbiddenPersonIds = emptySet(),
+                    alreadyUsedPersonIds = emptySet()
                 )
-            ) continue
+                if (maskedMatch != null && maskedMatch.personId == anchor.personId) {
+                    eval = eval.copy(
+                        rawSim = max(eval.rawSim, maskedMatch.rawVisualSimilarity),
+                        effectiveSim = max(eval.effectiveSim, maskedMatch.similarity),
+                        strongestCompatibleRaw = max(eval.strongestCompatibleRaw, maskedMatch.rawVisualSimilarity),
+                        eligible = true
+                    )
+                    passed = true
+                    usedSameOutingMaskedOutfit = true
+                }
+            }
+            if (!passed) continue
 
             // Check ambiguity against EVERY rival human cluster (named or unnamed) so we never
             // falsely assign a look-alike or family member from a crowd background!
@@ -20026,6 +20148,7 @@ object FaceClusteringEngine {
             var runnerUpCand: ClusterCandidate? = null
             for (rival in rivals) {
                 if (rival.centroid.size != sighting.embedding.size) continue
+                if (areLikelySameIdentitySplitFragments(anchor, rival, rejectedPairs)) continue
                 val rEval = evaluateFaceAgainstCandidate(
                     embedding = sighting.embedding,
                     faceAgeBand = sighting.ageBand,
@@ -20044,7 +20167,7 @@ object FaceClusteringEngine {
                 }
             }
             val closeFisherFloor = if (isArcFace512(sighting.embedding.size)) 0.36f else 0.48f
-            if (runnerUpCand != null && runnerUpEff > 0f) {
+            if (!usedSameOutingMaskedOutfit && runnerUpCand != null && runnerUpEff > 0f) {
                 val isConfirmedRival = runnerUpCand.isNamed ||
                     runnerUpCand.personId in anchor.cannotLinkPersonIds ||
                     anchor.personId in runnerUpCand.cannotLinkPersonIds ||
@@ -20096,7 +20219,9 @@ object FaceClusteringEngine {
         excludedPhotoIdsByPerson: Map<String, Set<String>> = emptyMap(),
         maxPromotionsPerPerson: Int = 200,
         rejectedPairs: Set<String> = emptySet(),
-        eventSupports: ((BackgroundMemorySighting, String) -> Boolean)? = null
+        eventSupports: ((BackgroundMemorySighting, String) -> Boolean)? = null,
+        isCandidateAllowed: ((BackgroundMemorySighting, ClusterCandidate) -> Boolean)? = null,
+        excludedBoxesByPersonPhoto: Map<String, Map<String, List<PersonMemoryEngine.FaceBox>>> = emptyMap()
     ): List<BatchBackgroundMemoryPromotion> {
         if (sightings.isEmpty()) return emptyList()
         val humanClusters = allClusters.filter {
@@ -20108,16 +20233,18 @@ object FaceClusteringEngine {
 
         for (sighting in sightings) {
             val qInv = computeInvNorm(sighting.embedding)
+            val sBox = PersonMemoryEngine.FaceBox(sighting.bboxLeft, sighting.bboxTop, sighting.bboxRight, sighting.bboxBottom)
             val ctx = PhotoMatchContext(
                 photoEpochMs = sighting.photoEpochMs,
-                torsoDescriptor = sighting.torsoDescriptor
+                torsoDescriptor = sighting.torsoDescriptor,
+                albumId = sighting.albumId,
+                city = sighting.city,
+                coOccurringAdultIds = sighting.coOccurringTrustedPersonIds
             )
-            var bestCand: ClusterCandidate? = null
-            var bestEval: CandidateEval? = null
-            var runnerUpCand: ClusterCandidate? = null
-            var runnerUpEff = -1f
-            var runnerUpRaw = -1f
-
+            // Evaluate all clusters first so an ineligible cluster (e.g. non-recurring 1-shot or
+            // already in photo) cannot silently discard a valid Named/recurring winner while still
+            // acting as a strict rival for ambiguity margins!
+            val evals = ArrayList<Pair<ClusterCandidate, CandidateEval>>(humanClusters.size)
             for (cand in humanClusters) {
                 if (cand.centroid.size != sighting.embedding.size) continue
                 val eval = evaluateFaceAgainstCandidate(
@@ -20129,42 +20256,54 @@ object FaceClusteringEngine {
                     calibrations = calibrations,
                     queryInvNormPrecomputed = qInv
                 )
-                if (eval.wasNegativeVeto) continue
-                val curBestEff = bestEval?.effectiveSim ?: -1f
-                if (eval.effectiveSim > curBestEff) {
-                    if (bestEval != null) {
-                        if (curBestEff > runnerUpEff) {
-                            runnerUpEff = curBestEff
-                            runnerUpCand = bestCand
-                        }
-                        if (bestEval.strongestCompatibleRaw > runnerUpRaw) {
-                            runnerUpRaw = bestEval.strongestCompatibleRaw
-                        }
+                if (!eval.wasNegativeVeto) {
+                    evals.add(cand to eval)
+                }
+            }
+            if (evals.isEmpty()) continue
+            var bestCand: ClusterCandidate? = null
+            var bestEval: CandidateEval? = null
+            for ((cand, eval) in evals) {
+                if (!eval.eligible) continue
+                if (!isRecurringKnownPersonForBackgroundMatch(cand)) continue
+                if (isCandidateAllowed != null && !isCandidateAllowed(sighting, cand)) continue
+                if (sighting.itemId in cand.photoIds ||
+                    cand.isFaceExcludedInPhoto(sighting.itemId, sBox) ||
+                    sighting.itemId in excludedPhotoIdsByPerson[cand.personId].orEmpty()
+                ) continue
+                if (excludedBoxesByPersonPhoto[cand.personId]?.get(sighting.itemId).orEmpty().any {
+                        it.isLegacyWholePhotoPlaceholder || PersonMemoryEngine.isSameFaceLocation(sBox, it, singleFaceInPhoto = false)
                     }
+                ) continue
+                if (bestEval == null || eval.effectiveSim > bestEval.effectiveSim) {
                     bestCand = cand
                     bestEval = eval
-                } else {
-                    if (eval.effectiveSim > runnerUpEff) {
-                        runnerUpEff = eval.effectiveSim
-                        runnerUpCand = cand
-                    }
-                    if (eval.strongestCompatibleRaw > runnerUpRaw) {
-                        runnerUpRaw = eval.strongestCompatibleRaw
-                    }
+                }
+            }
+            val winner = bestCand ?: continue
+            val winnerEval = bestEval ?: continue
+
+            var runnerUpCand: ClusterCandidate? = null
+            var runnerUpEff = -1f
+            var runnerUpRaw = -1f
+            for ((cand, eval) in evals) {
+                if (cand.personId == winner.personId) continue
+                if (areLikelySameIdentitySplitFragments(winner, cand, rejectedPairs)) continue
+                if (eval.effectiveSim > runnerUpEff) {
+                    runnerUpEff = eval.effectiveSim
+                    runnerUpCand = cand
+                }
+                if (eval.strongestCompatibleRaw > runnerUpRaw) {
+                    runnerUpRaw = eval.strongestCompatibleRaw
                 }
             }
 
-            val winner = bestCand ?: continue
-            val winnerEval = bestEval ?: continue
-            if (!isRecurringKnownPersonForBackgroundMatch(winner)) continue
-            if (!winnerEval.eligible || winnerEval.wasNegativeVeto) continue
-            if (sighting.itemId in winner.photoIds ||
-                sighting.itemId in winner.excludedPhotoIds ||
-                sighting.itemId in excludedPhotoIdsByPerson[winner.personId].orEmpty()
-            ) {
-                continue
-            }
             val isCuratedWinner = winner.isNamed || winner.isFavorite || winner.isUserMerged
+            val effModelVer = if (sighting.embeddingModelVersion > 0 && winner.embeddingModelVersion > 0) {
+                minOf(sighting.embeddingModelVersion, winner.embeddingModelVersion)
+            } else {
+                winner.embeddingModelVersion
+            }
             // A recurring adult with the same companion on two independent nearby shots OR a matching
             // same-outing outfit descriptor can use the named-person floor. Context never picks the
             // winner or bypasses a rival.
@@ -20178,7 +20317,7 @@ object FaceClusteringEngine {
                 !winnerEval.matchedBand.isYouth && sighting.qualityScore >= 0.38f &&
                 isArcFace512(sighting.embedding.size) &&
                 winnerEval.rawSim >= ARCFACE_BACKGROUND_PASSERBY_MIN_RAW_SIM +
-                adultCosineDeltaForModelVersion(sighting.embedding.size, winner.embeddingModelVersion) &&
+                adultCosineDeltaForModelVersion(sighting.embedding.size, effModelVer) &&
                 (eventSupports?.invoke(sighting, winner.personId) == true || outfitSupports)
             if (!passesBackgroundIdentityFloor(
                     faceBand = sighting.ageBand,
@@ -20186,7 +20325,7 @@ object FaceClusteringEngine {
                     embeddingDim = sighting.embedding.size,
                     eval = winnerEval,
                     isCuratedUserPerson = isCuratedWinner || corroborated,
-                    embeddingModelVersion = winner.embeddingModelVersion
+                    embeddingModelVersion = effModelVer
                 )
             ) {
                 continue
@@ -21437,7 +21576,13 @@ object FaceClusteringEngine {
             var bestSim = -1f
             var secondSim = -1f
             for (c in all512Humans) {
-                val sim = fastCosineSimilarity(s.embedding, qInv, c.centroid, c.centroidInvNorm)
+                var sim = fastCosineSimilarity(s.embedding, qInv, c.centroid, c.centroidInvNorm)
+                for (p in c.prototypes) {
+                    if (p.embedding.size == 512 && !p.ageBand.isYouth) {
+                        val ps = fastCosineSimilarity(s.embedding, qInv, p.embedding, p.invNorm)
+                        if (ps > sim) sim = ps
+                    }
+                }
                 if (sim > bestSim) {
                     secondSim = bestSim
                     bestSim = sim
@@ -21448,20 +21593,21 @@ object FaceClusteringEngine {
             }
             val target = bestTarget ?: continue
             if (target.personId !in singletonIds) continue
-            if (bestSim < 0.56f || (bestSim - secondSim) < 0.06f) continue
-            if (s.itemId in target.photoIds || s.itemId in target.excludedPhotoIds) continue
+            val minBridgeSim = 0.56f + pairAdultCosineDelta(512, s.embeddingModelVersion, target.embeddingModelVersion)
+            if (bestSim < minBridgeSim || (bestSim - secondSim) < 0.06f) continue
+            val sBox = PersonMemoryEngine.FaceBox(s.bboxLeft, s.bboxTop, s.bboxRight, s.bboxBottom)
+            if (s.itemId in target.photoIds || target.isFaceExcludedInPhoto(s.itemId, sBox)) continue
+            if (target.personId in s.coOccurringTrustedPersonIds) continue
             if (target.negativePrototypes.isNotEmpty() &&
                 evaluateNegativeRepulsionFast(
                     s.embedding, qInv, bestSim, target.negativePrototypes, target.negativeInvNorms, isPet = false
                 ).isHardVeto
             ) continue
-            val m0 = target.recentMoments.firstOrNull { it.epochMs > 0L } ?: continue
-            if (abs(s.photoEpochMs - m0.epochMs) < minCrossDayMs) continue
-            if (s.coOccurringTrustedPersonIds.any { coPid ->
-                    coPid in target.cannotLinkPersonIds ||
-                        canonicalPairKey(target.personId, coPid) in rejectedPairs
-                }
-            ) continue
+            val targetEpochMs = target.recentMoments.firstOrNull { it.epochMs > 0L }?.epochMs
+                ?: target.minPhotoEpochMs.takeIf { it > 0L }
+                ?: target.maxPhotoEpochMs.takeIf { it > 0L }
+                ?: continue
+            if (abs(s.photoEpochMs - targetEpochMs) < minCrossDayMs) continue
             val pairKey = canonicalPairKey(target.personId, s.itemId)
             if (pairKey in rejectedPairs) continue
             val key = target.personId to s.itemId

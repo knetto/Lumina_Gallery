@@ -77,7 +77,7 @@ internal object FaceSecondOpinion {
         val lc = if (firstWins) cons2 else cons1
         if (winCand.personId in unavailable || winCand.personId in face.forbiddenPersonIds) return null
         if (winCand.sampleCount < 2 && !winCand.isNamed && !winCand.isFavorite) return null
-        if (winCand.prototypes.any { it.ageBand.isYouth }) return null
+        if (winCand.ageBand.isYouth) return null
         // Enforce user-rejected lookalike sibling separation with a stricter consensus margin.
         val isRejectedRivalPair = engine.isRejectedPair(winCand, loseCand, rejectedPairs)
         val effectiveMargin = if (isRejectedRivalPair) maxOf(minConsensusMargin, 0.085f) else minConsensusMargin
@@ -162,7 +162,7 @@ internal object FaceSecondOpinion {
         val minBand = baseRawFloor - baseBand
         if (best < minBand || best >= upperFloor ||
             best - runnerUp < (if (isDegradedOrBg) .10f else .09f) || id in unavailable || id in face.forbiddenPersonIds ||
-            winner.ageBand.isYouth || winner.prototypes.any { it.ageBand.isYouth } ||
+            winner.ageBand.isYouth ||
             winner.sampleCount < 2 || !(winner.isNamed || winner.isFavorite) ||
             winner.centroid.size != 512 || engine.cosineSimilarity(face.embedding, winner.centroid) < .38f + winnerAdultDelta ||
             others.any { it.faceIndex != face.faceIndex && similarity(it, winner) >= best - .06f }
@@ -203,6 +203,11 @@ internal object FaceSecondOpinion {
     private fun similarity(face: PhotoFaceForAssignment, person: ClusterCandidate): Float {
         fun score(v: FloatArray) = if (v.size == face.embedding.size)
             FaceClusteringEngine.cosineSimilarity(face.embedding, v) else -1f
-        return maxOf(score(person.centroid), person.prototypes.maxOfOrNull { score(it.embedding) } ?: -1f)
+        val protoMax = person.prototypes
+            .asSequence()
+            .filter { person.ageBand.isYouth || !it.ageBand.isYouth }
+            .maxOfOrNull { score(it.embedding) }
+            ?: -1f
+        return maxOf(score(person.centroid), protoMax)
     }
 }

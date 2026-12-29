@@ -217,7 +217,8 @@ internal object OutingEventGraphEngine {
         rejectedPairs: Set<String> = emptySet(),
         excludedPhotoIdsByPerson: Map<String, Set<String>> = emptyMap(),
         maxBgPromotions: Int = 64,
-        maxOutfitBridges: Int = 32
+        maxOutfitBridges: Int = 32,
+        excludedBoxesByPersonPhoto: Map<String, Map<String, List<PersonMemoryEngine.FaceBox>>> = emptyMap()
     ): OutingGraphResult {
         val sessions = partitionIntoOutings(photos)
         if (sessions.isEmpty()) {
@@ -239,7 +240,8 @@ internal object OutingEventGraphEngine {
         val allBystanderIds = HashSet<String>()
         val priorsById = HashMap<String, OutingFacePrior>(activeFaces.size + backgroundSightings.size)
 
-        for (session in sessions) {
+        // Process most recent outings first so multi-year libraries never starve recent trips under maxBgPromotions!
+        for (session in sessions.sortedByDescending { it.endEpochMs }) {
             val sessActive = ArrayList<OutingActiveFace>()
             val sessBg = ArrayList<OutingBgSighting>()
             for (itemId in session.itemIds) {
@@ -278,7 +280,10 @@ internal object OutingEventGraphEngine {
             for (bg in sessBg) {
                 if (allBgPromotions.size >= maxBgPromotions) break
                 if (bg.embedding.isEmpty() || attendeeIds.isEmpty()) continue
+                // Never auto-resurrect a face the user explicitly marked "Bystander · ignore in this photo"!
+                if (bg.bgFaceId.startsWith("bg_user_")) continue
                 val existingInPhoto = activePersonsByItem[bg.itemId].orEmpty()
+                val bgBox = PersonMemoryEngine.FaceBox(bg.bboxLeft, bg.bboxTop, bg.bboxRight, bg.bboxBottom)
 
                 var bestPid: String? = null
                 var bestFaceSim = -1f
@@ -322,11 +327,15 @@ internal object OutingEventGraphEngine {
                         if (bSim > rivalMaxBody) rivalMaxBody = bSim
                     }
                     secondBodySim = rivalMaxBody
+                    val targetForSplit = bestCand
                     for ((pid, cand) in clustersById) {
                         if (pid == bestPid || pid in attendeeIds) continue
                         if (cand.entityKind != PersonClusterEntity.KIND_HUMAN) continue
                         if (cand.centroid.size != bg.embedding.size) continue
                         if (bg.ageBand.isYouth != cand.ageBand.isYouth) continue
+                        if (targetForSplit != null && FaceClusteringEngine.areLikelySameIdentitySplitFragments(targetForSplit, cand, rejectedPairs)) {
+                            continue
+                        }
                         val rivalSim = maxAttendeeFaceSim(bg.embedding, cand, emptyList())
                         if (rivalSim > secondFaceSim) secondFaceSim = rivalSim
                     }
@@ -334,9 +343,27 @@ internal object OutingEventGraphEngine {
 
                 val targetId = bestPid ?: continue
                 val targetCand = bestCand ?: continue
+                // Gate `_bg_masked_` and `_bg_crowd_` INSIDE OutingEventGraphEngine before consuming
+                // promotion slots or emitting Qwen attendee priors!
+                if (bg.bgFaceId.contains("_bg_masked_") && !(targetCand.isNamed || targetCand.isFavorite)) {
+                    continue
+                }
+                if (bg.bgFaceId.contains("_bg_crowd_")) {
+                    val isUserKnown = targetCand.isNamed || targetCand.isFavorite || targetCand.isUserMerged
+                    val spanMs = if (targetCand.maxPhotoEpochMs > 0L && targetCand.minPhotoEpochMs > 0L) {
+                        (targetCand.maxPhotoEpochMs - targetCand.minPhotoEpochMs).coerceAtLeast(0L)
+                    } else 0L
+                    if (!isUserKnown && targetCand.sampleCount < 4 && spanMs < 6L * 3_600_000L) {
+                        continue
+                    }
+                }
                 if (targetId in existingInPhoto) continue
                 if (bg.itemId in targetCand.photoIds) continue
                 if (excludedPhotoIdsByPerson[targetId]?.contains(bg.itemId) == true) continue
+                if (excludedBoxesByPersonPhoto[targetId]?.get(bg.itemId).orEmpty().any {
+                        it.isLegacyWholePhotoPlaceholder || PersonMemoryEngine.isSameFaceLocation(bgBox, it, singleFaceInPhoto = false)
+                    }
+                ) continue
                 if ("${bg.itemId}|$targetId" in claimedBgItemPersons) continue
 
                 // Full subspace-aware negative prototype safety check
@@ -386,6 +413,8 @@ internal object OutingEventGraphEngine {
             // 2. Discover brand-new recurring candid companions across >= 2 distinct non-burst moments
             val unpromotedBg = sessBg.filter {
                 it.bgFaceId !in promotedBgIds &&
+                    !it.bgFaceId.startsWith("bg_user_") &&
+                    !it.bgFaceId.contains("_bg_masked_") &&
                     it.embedding.isNotEmpty() &&
                     !it.ageBand.isYouth &&
                     it.qualityScore >= 0.42f
@@ -594,6 +623,7 @@ internal object OutingEventGraphEngine {
 
             // Populate priors for background sightings as well (for Qwen CONFIDENT_B unlock!)
             for (bg in sessBg) {
+                if (bg.bgFaceId.startsWith("bg_user_")) continue
                 val promoted = allBgPromotions.firstOrNull { it.sighting.bgFaceId == bg.bgFaceId }
                 val bgMoments = when {
                     promoted != null -> (momentsByPerson[promoted.targetPersonId]?.size ?: 2).coerceAtLeast(2)
