@@ -3127,19 +3127,6 @@ object FaceClusteringEngine {
     ): Boolean {
         if (decision.tier != FaceSalienceTier.BACKGROUND_PASSERBY) return false
         if (face.isDarkNightlifeBarScene && face.cameraEyeContactScore in 0f..0.20f) return false
-        val strongFrontalEyeContact = face.cameraEyeContactScore >= 0.65f &&
-            face.absEulerY <= 18f &&
-            face.rawFeatureNorm >= 20.0f &&
-            !face.isLandmarkOrScenicNonPortraitScene &&
-            !face.isAnonymousCrowdSceneCue
-        if (decision.isDistantBystander &&
-            !strongFrontalEyeContact &&
-            (decision.isAnonymousCrowd || face.isAnonymousCrowdSceneCue || face.isStagePerformerSceneCue)
-        ) return false
-        // A giant high-contrast prop/statue/mascot beside a posing human (e.g. cosplayer next to
-        // a giant inflatable Totoro or landmark statue) can capture 100% of U2-Net-P saliency
-        // (`NON_FACE_MAIN_SUBJECT`). Still allow SigLIP role rescue for the single dominant,
-        // centered, full-body, razor-sharp, dead-frontal face making strong eye contact!
         val isDominantPosingSubjectBesideProp =
             !face.isLandmarkOrScenicNonPortraitScene &&
                 !face.isAnonymousCrowdSceneCue &&
@@ -3156,6 +3143,22 @@ object FaceClusteringEngine {
                 face.aiDepthScore >= 0.35f &&
                 face.rawFeatureNorm >= 22.0f &&
                 (face.sharpnessScore <= 0f || face.sharpnessScore >= 16f)
+        val strongFrontalEyeContact = face.cameraEyeContactScore >= 0.65f &&
+            face.absEulerY <= 18f &&
+            face.rawFeatureNorm >= 20.0f &&
+            !face.isLandmarkOrScenicNonPortraitScene &&
+            !face.isAnonymousCrowdSceneCue &&
+            (!decision.isAnonymousCrowd ||
+                face.knownCompanionPrior >= 0.75f ||
+                (decision.sceneType == PhotoSceneType.NON_FACE_MAIN_SUBJECT && isDominantPosingSubjectBesideProp))
+        if (decision.isDistantBystander &&
+            !strongFrontalEyeContact &&
+            (decision.isAnonymousCrowd || face.isAnonymousCrowdSceneCue || face.isStagePerformerSceneCue)
+        ) return false
+        // A giant high-contrast prop/statue/mascot beside a posing human (e.g. cosplayer next to
+        // a giant inflatable Totoro or landmark statue) can capture 100% of U2-Net-P saliency
+        // (`NON_FACE_MAIN_SUBJECT`). Still allow SigLIP role rescue for the single dominant,
+        // centered, full-body, razor-sharp, dead-frontal face making strong eye contact!
         if (decision.sceneType == PhotoSceneType.NON_FACE_MAIN_SUBJECT && !isDominantPosingSubjectBesideProp) {
             return false
         }
@@ -11421,9 +11424,14 @@ object FaceClusteringEngine {
      */
     fun isRecurringKnownPersonForBackgroundMatch(candidate: ClusterCandidate): Boolean {
         if (candidate.entityKind != PersonClusterEntity.KIND_HUMAN) return false
-        if (candidate.isNamed || candidate.isFavorite || candidate.isUserMerged) return true
-        if (candidate.sampleCount < 2) return false
-        if (candidate.photoIds.isNotEmpty() && candidate.photoIds.size < 2) return false
+        if (candidate.isNamed || candidate.isFavorite) return true
+        val distinctCount = if (candidate.photoIds.isNotEmpty()) {
+            minOf(candidate.sampleCount, candidate.photoIds.size)
+        } else {
+            candidate.sampleCount
+        }
+        if (candidate.isUserMerged && distinctCount >= 2) return true
+        if (distinctCount < 2) return false
         if (candidate.minPhotoEpochMs > 0L && candidate.maxPhotoEpochMs > 0L &&
             candidate.maxPhotoEpochMs - candidate.minPhotoEpochMs < RECURRING_PERSON_MIN_SPAN_MS
         ) {
@@ -11435,7 +11443,7 @@ object FaceClusteringEngine {
     /**
      * Returns `true` when a human cluster represents an established known person in the user's
      * library eligible for costumed/bearded/masked (`_bg_masked_`) known-person matching & prompts:
-     * either user-curated (named, favorited, or user-merged), OR an unnamed person appearing in
+     * either user-curated (named, favorited, or 2+ photo user-merged), OR an unnamed person appearing in
      * `>= 4` distinct photos spanning at least 2 minutes (e.g. an unnamed family member or 4-photo
      * single-event subject when the user hasn't typed names), OR `>= 2` distinct photos spanning
      * `>= 6` hours across separate outings/days. Blocks 1–3 photo same-outing strangers and bursts.
@@ -11451,8 +11459,9 @@ object FaceClusteringEngine {
         photoCountOverride: Int = sampleCount
     ): Boolean {
         if (entityKind != PersonClusterEntity.KIND_HUMAN) return false
-        if (isNamed || isFavorite || isUserMerged) return true
+        if (isNamed || isFavorite) return true
         val effectiveCount = minOf(sampleCount, photoCountOverride.coerceAtLeast(0))
+        if (isUserMerged && effectiveCount >= 2) return true
         val spanMs = if (minPhotoEpochMs > 0L && maxPhotoEpochMs > 0L) {
             (maxPhotoEpochMs - minPhotoEpochMs).coerceAtLeast(0L)
         } else {

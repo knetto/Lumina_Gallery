@@ -95,6 +95,7 @@ class RecognitionBenchmark : Instrumentation() {
                 "recovery" -> runBlocking { checkRetroactiveRecovery() }
                 "paradeScenario" -> runBlocking { runParadeScenario() }
                 "unnamedParadeAudit" -> runBlocking { runUnnamedParadeAudit() }
+                "v21017Audit" -> runBlocking { runV21017RealPhoneAudit() }
                 "faceScanMigration" -> runBlocking { checkFaceScanMigration() }
                 else -> runBlocking { scanFixtures() }
             }
@@ -1360,6 +1361,357 @@ class RecognitionBenchmark : Instrumentation() {
                 out.flush()
             }
             return seedPhotos.size + testPhotos.size
+        } finally {
+            manager.releaseHeavyAiModelsIfIdle()
+            db.close()
+            runCatching { Files.deleteIfExists(File(workDir, "models").toPath()) }
+            workDir.deleteRecursively()
+        }
+    }
+
+    /**
+     * Exact end-to-end flagship ONNX verification of all 4 v2.10.17 real-phone scenarios:
+     *  1. Lego car (`IMG_20181022_102214.jpg`) manual Rescan with seeded 11-face unnamed
+     *     `isUserAssigned=true` same-photo combine dump -> must clear to 0 active faces & 0 dump anchors!
+     *  2. Painting with Sara (`IMG_20261211_122448.jpg` + `IMG_20261211_122455.jpg`) manual Rescan
+     *     from seeded `_bg_unlinked` Tap-to-tag -> every visible face gets a real Single-photo cluster!
+     *  3. Purple-haired lady (`20221126_101215.jpg`) manual Rescan with seeded HIDDEN `"bystander lady"`
+     *     -> 0 active faces (purple-haired lady gone, curly-bun lady NOT rescued by ROLE_TIEBREAKER)!
+     *  4. Sinterklaas clean-rebuild -> `renamePerson("Sinterklaas")` on the 2-photo cluster (`101220` +
+     *     `100840`) -> verifies `_bg_masked_` archival, retroactive auto-linking, AND `"Is this Sinterklaas?"`
+     *     possible-match notifications across `101024`, `100922`, `100651`, `100649`, `100759`, `101215`!
+     */
+    private suspend fun runV21017RealPhoneAudit(): Int {
+        val app = targetContext.applicationContext as LuminaApplication
+        val root = File(app.cacheDir, "shared_media/recognition-benchmark")
+        val workDir = Files.createTempDirectory(root.toPath(), "v21017-audit-").toFile()
+        val realModels = File(app.noBackupFilesDir, "models")
+        if (useDownloadedModels && realModels.isDirectory) {
+            runCatching { Files.createSymbolicLink(File(workDir, "models").toPath(), realModels.toPath()) }
+        }
+        val isolated = object : ContextWrapper(app) {
+            override fun getNoBackupFilesDir() = workDir
+            override fun getSharedPreferences(name: String, mode: Int) =
+                app.getSharedPreferences("recognition-benchmark-v21017-$name", Context.MODE_PRIVATE)
+        }
+        val db = Room.inMemoryDatabaseBuilder(app, GalleryDatabase::class.java).build()
+        val c = app.container
+        runCatching { c.smartRecognitionManager.pauseLibraryScan() }
+        runCatching { androidx.work.WorkManager.getInstance(app).cancelAllWork() }
+        val manager = SmartRecognitionManager(
+            isolated, db, c.localMediaRepository, c.offlineMediaManager,
+            c.preferencesManager, c.okHttpClient, c.driveApiService, c.networkMonitor
+        )
+        fun makeItem(file: File, epochMs: Long) = MediaItem(
+            id = "v17-${file.name}",
+            parentId = "camera",
+            name = file.name,
+            mimeType = "image/jpeg",
+            mediaType = MediaType.PHOTO,
+            sizeBytes = file.length(),
+            createdTimeEpochMs = epochMs,
+            monthYearLabel = "Nov 2022",
+            fullDateLabel = "Nov 26, 2022",
+            thumbnailLink = null,
+            width = null,
+            height = null,
+            rotation = null,
+            durationMillis = null,
+            exif = ExifMetadata(null, null, null, null, null, null, null, null),
+            isLocal = true,
+            localContentUri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file).toString(),
+            relativePath = "DCIM/Camera/"
+        )
+        try {
+            val dao = db.smartRecognitionDao()
+            val nowMs = 1_798_640_000_000L
+            File(root, resultsName).bufferedWriter().use { out ->
+                // ── Scenario 1: Lego car with 11-face unnamed same-photo combine dump + Rescan ──
+                val legoFile = File(root, "IMG_20181022_102214.jpg")
+                if (legoFile.isFile) {
+                    val legoItem = makeItem(legoFile, 1_540_196_534_000L)
+                    val dummyEmb = FaceClusteringEngine.encodeEmbedding(FloatArray(512) { if (it == 0) 1f else 0f })
+                    val dumpPid = "person_lego_dump_sim"
+                    val dumpMemId = "mem_lego_dump_sim"
+                    dao.upsertSavedPersonMemory(
+                        SavedPersonMemoryEntity(
+                            memoryId = dumpMemId,
+                            name = "",
+                            isFavorite = false,
+                            isHidden = false,
+                            isUserMerged = true,
+                            updatedAtEpochMs = nowMs,
+                            entityKind = PersonClusterEntity.KIND_HUMAN
+                        )
+                    )
+                    dao.upsertPerson(
+                        PersonClusterEntity(
+                            personId = dumpPid,
+                            name = "",
+                            isHidden = false,
+                            isFavorite = false,
+                            centroidBlob = dummyEmb,
+                            sampleCount = 1,
+                            updatedAtEpochMs = nowMs,
+                            memoryId = dumpMemId,
+                            entityKind = PersonClusterEntity.KIND_HUMAN,
+                            ageBand = PersonClusterEntity.AGE_STANDARD,
+                            embeddingModelVersion = 3
+                        )
+                    )
+                    val dumpBoxes = listOf(
+                        FaceBox(0.663f, 0.089f, 0.690f, 0.133f),
+                        FaceBox(0.158f, 0.047f, 0.182f, 0.087f),
+                        FaceBox(0.205f, 0.089f, 0.236f, 0.138f),
+                        FaceBox(0.112f, 0.169f, 0.142f, 0.213f),
+                        FaceBox(0.579f, 0.130f, 0.606f, 0.166f),
+                        FaceBox(0.392f, 0.176f, 0.415f, 0.217f),
+                        FaceBox(0.462f, 0.173f, 0.485f, 0.214f),
+                        FaceBox(0.168f, 0.186f, 0.196f, 0.229f),
+                        FaceBox(0.758f, 0.079f, 0.783f, 0.124f),
+                        FaceBox(0.730f, 0.075f, 0.750f, 0.111f),
+                        FaceBox(0.091f, 0.062f, 0.121f, 0.112f)
+                    )
+                    dao.upsertFaces(dumpBoxes.mapIndexed { i, b ->
+                        DetectedFaceEntity(
+                            faceId = "${legoItem.id}_f$i",
+                            itemId = legoItem.id,
+                            personId = dumpPid,
+                            embeddingBlob = dummyEmb,
+                            bboxLeft = b.left, bboxTop = b.top, bboxRight = b.right, bboxBottom = b.bottom,
+                            qualityScore = 0.55f, cropPath = null,
+                            detectedAtEpochMs = nowMs, photoEpochMs = legoItem.createdTimeEpochMs,
+                            isUserConfirmed = true, embeddingModelVersion = 3
+                        )
+                    })
+                    dao.upsertSavedPersonAnchors(dumpBoxes.mapIndexed { i, b ->
+                        SavedPersonAnchorEntity(
+                            anchorId = "anc_lego_$i",
+                            memoryId = dumpMemId,
+                            itemId = legoItem.id,
+                            bboxLeft = b.left, bboxTop = b.top, bboxRight = b.right, bboxBottom = b.bottom,
+                            originGroupId = "src_$i",
+                            isUserAssigned = true,
+                            isExcluded = false,
+                            updatedAtEpochMs = nowMs
+                        )
+                    })
+                    val trace = ArrayList<String>(64)
+                    manager.diagnosticTraceSink = { trace.add(it) }
+                    try { manager.rescanPhotoDeep(legoItem) } finally { manager.diagnosticTraceSink = null }
+                    val legoFaces = manager.getActiveFacesForPhotos(listOf(legoItem.id))
+                    val legoBg = dao.getBackgroundFaceMemoriesForItem(legoItem.id)
+                    val remainingDumpAnchors = dao.getAnchorsForMemory(dumpMemId)
+                    out.appendLine(
+                        JSONObject()
+                            .put("scenario", "lego_rescan_from_11face_dump")
+                            .put("activeFaces", legoFaces.size)
+                            .put("bgCount", legoBg.size)
+                            .put("bgMaskedCount", legoBg.count { it.bgFaceId.contains("_bg_masked_") })
+                            .put("remainingDumpAnchors", remainingDumpAnchors.size)
+                            .put("dumpPersonStillExists", dao.getPersonById(dumpPid) != null)
+                            .put("trace", JSONArray(trace))
+                            .toString()
+                    )
+                    out.flush()
+                }
+
+                // ── Scenario 2: Painting photos (blond boy with Sara) rescan from stale _bg_unlinked ──
+                for (paintName in listOf("IMG_20261211_122448.jpg", "IMG_20261211_122455.jpg")) {
+                    val pf = File(root, paintName)
+                    if (!pf.isFile) continue
+                    val pItem = makeItem(pf, 1_796_988_288_000L)
+                    // Seed stale _bg_unlinked Tap-to-tag face just like v2.10.15 DB
+                    dao.upsertFaces(listOf(
+                        DetectedFaceEntity(
+                            faceId = "${pItem.id}_f0$UNLINKED_BACKGROUND_FACE_SUFFIX",
+                            itemId = pItem.id,
+                            personId = null,
+                            embeddingBlob = FaceClusteringEngine.encodeEmbedding(FloatArray(512) { if (it == 1) 1f else 0f }),
+                            bboxLeft = 0.70f, bboxTop = 0.34f, bboxRight = 0.78f, bboxBottom = 0.44f,
+                            qualityScore = 0.55f, cropPath = null,
+                            detectedAtEpochMs = nowMs, photoEpochMs = pItem.createdTimeEpochMs,
+                            isNoDrift = true, embeddingModelVersion = 3
+                        )
+                    ))
+                    val trace = ArrayList<String>(48)
+                    manager.diagnosticTraceSink = { trace.add(it) }
+                    try { manager.rescanPhotoDeep(pItem) } finally { manager.diagnosticTraceSink = null }
+                    val faces = manager.getActiveFacesForPhotos(listOf(pItem.id))
+                    val subs = JSONArray()
+                    for (f in faces) {
+                        subs.put(JSONObject().put("faceId", f.faceId).put("personId", f.personId ?: JSONObject.NULL)
+                            .put("isUnlinked", f.personId == null || f.faceId.endsWith(UNLINKED_BACKGROUND_FACE_SUFFIX))
+                            .put("box", JSONArray(listOf(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom))))
+                    }
+                    out.appendLine(
+                        JSONObject()
+                            .put("scenario", "painting_rescan_$paintName")
+                            .put("activeFaces", faces.size)
+                            .put("linkedFaces", faces.count { it.personId != null })
+                            .put("unlinkedTapToTag", faces.count { it.personId == null })
+                            .put("subjects", subs)
+                            .put("trace", JSONArray(trace))
+                            .toString()
+                    )
+                    out.flush()
+                }
+
+                // ── Scenario 3: Clean Sinterklaas scan (0 named people initially!) -> rename -> prompts! ──
+                // First seed HIDDEN "bystander lady" on 20221126_101215.jpg to also verify hidden rescan cleanup!
+                val paradePhotos = listOf(
+                    "20221126_101215.jpg" to 1_669_453_935_000L,
+                    "20221126_101024.jpg" to 1_669_453_824_000L,
+                    "20221126_100922.jpg" to 1_669_453_762_000L,
+                    "20221126_100759.jpg" to 1_669_453_679_000L,
+                    "20221126_100651.jpg" to 1_669_453_612_000L,
+                    "20221126_100649.jpg" to 1_669_453_610_000L
+                )
+                val paradeFile1215 = File(root, "20221126_101215.jpg")
+                if (paradeFile1215.isFile) {
+                    val item1215 = makeItem(paradeFile1215, 1_669_453_935_000L)
+                    val dummyEmb2 = FaceClusteringEngine.encodeEmbedding(FloatArray(512) { if (it == 2) 1f else 0f })
+                    dao.upsertSavedPersonMemory(
+                        SavedPersonMemoryEntity("mem_hidden_lady", "bystander lady", isHidden = true, updatedAtEpochMs = nowMs)
+                    )
+                    dao.upsertPerson(
+                        PersonClusterEntity(
+                            personId = "person_hidden_lady", name = "bystander lady", isHidden = true,
+                            centroidBlob = dummyEmb2, sampleCount = 1, updatedAtEpochMs = nowMs,
+                            memoryId = "mem_hidden_lady", embeddingModelVersion = 3
+                        )
+                    )
+                    dao.upsertFaces(listOf(
+                        DetectedFaceEntity(
+                            faceId = "${item1215.id}_f1", itemId = item1215.id, personId = "person_hidden_lady",
+                            embeddingBlob = dummyEmb2, bboxLeft = 0.762f, bboxTop = 0.195f, bboxRight = 0.838f, bboxBottom = 0.267f,
+                            qualityScore = 0.62f, cropPath = null, detectedAtEpochMs = nowMs, photoEpochMs = item1215.createdTimeEpochMs,
+                            isUserConfirmed = true, embeddingModelVersion = 3
+                        )
+                    ))
+                    dao.upsertSavedPersonAnchors(listOf(
+                        SavedPersonAnchorEntity(
+                            "anc_hidden_lady", "mem_hidden_lady", item1215.id,
+                            0.762f, 0.195f, 0.838f, 0.267f, "person_hidden_lady",
+                            isUserAssigned = true, isExcluded = false, updatedAtEpochMs = nowMs
+                        )
+                    ))
+                }
+                val paradeItemIds = LinkedHashSet<String>()
+                var sintPersonId: String? = null
+                for ((fname, ep) in paradePhotos) {
+                    val f = File(root, fname)
+                    if (!f.isFile) continue
+                    val item = makeItem(f, ep)
+                    paradeItemIds.add(item.id)
+                    val trace = ArrayList<String>(64)
+                    manager.diagnosticTraceSink = { trace.add(it) }
+                    try { manager.rescanPhotoDeep(item) } finally { manager.diagnosticTraceSink = null }
+                    val faces = manager.getActiveFacesForPhotos(listOf(item.id))
+                    val bgRows = dao.getBackgroundFaceMemoriesForItem(item.id)
+                    if (fname == "20221126_101220.jpg") {
+                        sintPersonId = faces.firstOrNull()?.personId
+                    }
+                    val subs = JSONArray()
+                    for (fc in faces) {
+                        val p = fc.personId?.let { dao.getPersonById(it) }
+                        subs.put(JSONObject().put("faceId", fc.faceId).put("personId", fc.personId ?: JSONObject.NULL)
+                            .put("personName", p?.name ?: JSONObject.NULL)
+                            .put("isHidden", p?.isHidden ?: false)
+                            .put("box", JSONArray(listOf(fc.bboxLeft, fc.bboxTop, fc.bboxRight, fc.bboxBottom))))
+                    }
+                    val bgArr = JSONArray()
+                    for (bg in bgRows) {
+                        bgArr.put(JSONObject().put("bgFaceId", bg.bgFaceId).put("quality", bg.qualityScore.toDouble())
+                            .put("box", JSONArray(listOf(bg.bboxLeft, bg.bboxTop, bg.bboxRight, bg.bboxBottom))))
+                    }
+                    out.appendLine(
+                        JSONObject()
+                            .put("scenario", "parade_scan_$fname")
+                            .put("activeFaces", faces.size)
+                            .put("subjects", subs)
+                            .put("bgRows", bgArr)
+                            .put("trace", JSONArray(trace))
+                            .toString()
+                    )
+                    out.flush()
+                }
+                // Now seed the user's exact 2-photo unnamed Sinterklaas cluster (101220 + 100840,
+                // just like person_f1eaa772-933 on the user's phone BEFORE renaming to "Sinterklaas"),
+                // then call manager.renamePerson(sintPersonId, "Sinterklaas") and check BOTH
+                // retroactive auto-links AND "Is this Sinterklaas?" possible-match prompts!
+                for ((seedName, seedEp, seedPt) in listOf(
+                    Triple("20221126_101220.jpg", 1_669_453_940_000L, 0.54f to 0.38f),
+                    Triple("20221126_100840.jpg", 1_669_453_721_000L, 0.70f to 0.53f)
+                )) {
+                    val sf = File(root, seedName)
+                    if (!sf.isFile) continue
+                    val sItem = makeItem(sf, seedEp)
+                    val tap = manager.rescanFaceOrPetRegion(sItem, tapNormX = seedPt.first, tapNormY = seedPt.second, allowManualBoxLink = true)
+                    if (tap != null && tap.canLink) {
+                        val pid = if (sintPersonId == null) {
+                            manager.linkScannedFaceToPerson(sItem, tap, targetPersonId = null, newName = "")
+                        } else {
+                            manager.linkScannedFaceToPerson(sItem, tap, targetPersonId = sintPersonId)
+                        }
+                        if (sintPersonId == null) sintPersonId = pid
+                    }
+                }
+                if (sintPersonId != null) {
+                    dao.getPersonById(sintPersonId)?.let { cur ->
+                        dao.upsertPerson(cur.copy(name = "", isFavorite = false, memoryId = null))
+                    }
+                }
+                // Now rename Sinterklaas (exact action user took on phone!) and inspect cameos + prompts!
+                val renameCameos = if (sintPersonId != null) manager.renamePerson(sintPersonId, "Sinterklaas") else -1
+                val sintFacesAfterRename = if (sintPersonId != null) dao.getFacesForPerson(sintPersonId) else emptyList()
+                val sintPrompts = if (sintPersonId != null) {
+                    manager.getPossibleMatchesForPerson(sintPersonId, visibleItemIds = paradeItemIds)
+                } else emptyList()
+                // Also compute raw cosine similarities between Sinterklaas centroid and EVERY bg row across all parade photos!
+                val sintEntity = sintPersonId?.let { dao.getPersonById(it) }
+                val sintCent = sintEntity?.let { FaceClusteringEngine.decodeEmbedding(it.centroidBlob) } ?: FloatArray(0)
+                val sintBgSims = JSONArray()
+                for (iid in paradeItemIds) {
+                    for (bg in dao.getBackgroundFaceMemoriesForItem(iid)) {
+                        val emb = FaceClusteringEngine.decodeEmbedding(bg.embeddingBlob)
+                        val sim = if (sintCent.size == emb.size && emb.isNotEmpty()) {
+                            FaceClusteringEngine.cosineSimilarity(emb, sintCent)
+                        } else -1f
+                        sintBgSims.put(
+                            JSONObject()
+                                .put("itemId", iid)
+                                .put("bgFaceId", bg.bgFaceId)
+                                .put("sim", sim.toDouble())
+                                .put("quality", bg.qualityScore.toDouble())
+                                .put("box", JSONArray(listOf(bg.bboxLeft, bg.bboxTop, bg.bboxRight, bg.bboxBottom)))
+                        )
+                    }
+                }
+                val promptArr = JSONArray()
+                for (m in sintPrompts) {
+                    promptArr.put(
+                        JSONObject()
+                            .put("itemId", m.itemId)
+                            .put("faceId", m.faceId)
+                            .put("sim", m.similarity.toDouble())
+                            .put("rawSim", m.rawVisualSimilarity.toDouble())
+                    )
+                }
+                out.appendLine(
+                    JSONObject()
+                        .put("scenario", "sinterklaas_after_rename")
+                        .put("sintPersonId", sintPersonId ?: JSONObject.NULL)
+                        .put("renameCameos", renameCameos)
+                        .put("sintPhotoItems", JSONArray(sintFacesAfterRename.map { it.itemId }))
+                        .put("possibleMatchPromptsCount", sintPrompts.size)
+                        .put("possibleMatchPrompts", promptArr)
+                        .put("remainingBgSimsToSint", sintBgSims)
+                        .toString()
+                )
+                out.flush()
+            }
+            return 1
         } finally {
             manager.releaseHeavyAiModelsIfIdle()
             db.close()

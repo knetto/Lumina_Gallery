@@ -1,6 +1,8 @@
 package com.luminagallery.drive
 
+import com.luminagallery.drive.data.local.entity.DetectedFaceEntity
 import com.luminagallery.drive.data.local.entity.PersonClusterEntity
+import com.luminagallery.drive.data.local.entity.SavedPersonAnchorEntity
 import com.luminagallery.drive.data.repository.ai.DepthSubjectScorer
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.ClusterCandidate
@@ -1749,5 +1751,186 @@ class CrowdAndForegroundIsolationTest {
                 matchedPersonHeight = 0.31f
             )
         )
+    }
+
+    @Test
+    fun deepRescanReplacesHiddenOwnersAndUnnamedSamePhotoMultiFaceMergeDumps() {
+        val nowMs = 1_730_000_000_000L
+        val dumpOwner = PersonClusterEntity(
+            personId = "p_lego_dump",
+            name = "",
+            isFavorite = false,
+            isHidden = false,
+            centroidBlob = ByteArray(0),
+            sampleCount = 1,
+            updatedAtEpochMs = nowMs,
+            memoryId = "mem_lego_dump"
+        )
+        val hiddenOwner = PersonClusterEntity(
+            personId = "p_hidden",
+            name = "bystander lady",
+            isFavorite = false,
+            isHidden = true,
+            centroidBlob = ByteArray(0),
+            sampleCount = 1,
+            updatedAtEpochMs = nowMs,
+            memoryId = "mem_hidden"
+        )
+        val namedOwner = PersonClusterEntity(
+            personId = "p_sara",
+            name = "Sara",
+            isFavorite = true,
+            isHidden = false,
+            centroidBlob = ByteArray(0),
+            sampleCount = 20,
+            updatedAtEpochMs = nowMs,
+            memoryId = "mem_sara"
+        )
+        // 3 auto-detected Lego car bystanders mistakenly combined into 1 unnamed cluster on the same photo
+        val dumpFaces = listOf(
+            DetectedFaceEntity("local_5780_f0", "local_5780", "p_lego_dump", byteArrayOf(1), 0.10f, 0.08f, 0.13f, 0.13f, 0.5f, null, detectedAtEpochMs = nowMs),
+            DetectedFaceEntity("local_5780_f1", "local_5780", "p_lego_dump", byteArrayOf(1), 0.20f, 0.09f, 0.23f, 0.14f, 0.5f, null, detectedAtEpochMs = nowMs),
+            DetectedFaceEntity("local_5780_f2", "local_5780", "p_lego_dump", byteArrayOf(1), 0.40f, 0.17f, 0.43f, 0.22f, 0.5f, null, detectedAtEpochMs = nowMs)
+        )
+        val dumpAnchors = dumpFaces.mapIndexed { idx, f ->
+            SavedPersonAnchorEntity(
+                anchorId = "anc_dump_$idx",
+                memoryId = "mem_lego_dump",
+                itemId = f.itemId,
+                bboxLeft = f.bboxLeft,
+                bboxTop = f.bboxTop,
+                bboxRight = f.bboxRight,
+                bboxBottom = f.bboxBottom,
+                originGroupId = "src_$idx",
+                isUserAssigned = true,
+                isExcluded = false,
+                updatedAtEpochMs = nowMs
+            )
+        }
+        val hiddenFace = DetectedFaceEntity(
+            "local_5780_f3", "local_5780", "p_hidden", byteArrayOf(1),
+            0.76f, 0.19f, 0.84f, 0.27f, 0.6f, null, detectedAtEpochMs = nowMs
+        )
+        val hiddenAnchor = SavedPersonAnchorEntity(
+            "anc_hidden", "mem_hidden", "local_5780", 0.76f, 0.19f, 0.84f, 0.27f,
+            "p_hidden", isUserAssigned = true, isExcluded = false, updatedAtEpochMs = nowMs
+        )
+        val saraFace = DetectedFaceEntity(
+            "local_5780_f4", "local_5780", "p_sara", byteArrayOf(1),
+            0.50f, 0.40f, 0.62f, 0.55f, 0.85f, null, detectedAtEpochMs = nowMs
+        )
+        val saraAnchor = SavedPersonAnchorEntity(
+            "anc_sara", "mem_sara", "local_5780", 0.50f, 0.40f, 0.62f, 0.55f,
+            "reassigned", isUserAssigned = true, isExcluded = false, updatedAtEpochMs = nowMs
+        )
+
+        val plan = SmartRecognitionManager.planDeepRescan(
+            faces = dumpFaces + hiddenFace + saraFace,
+            anchors = dumpAnchors + hiddenAnchor + saraAnchor,
+            owners = listOf(dumpOwner, hiddenOwner, namedOwner),
+            preserveExisting = false
+        )
+        assertEquals(
+            "All unnamed same-photo merge-dump faces and hidden-owner faces must be replaceable on manual Rescan",
+            setOf("local_5780_f0", "local_5780_f1", "local_5780_f2", "local_5780_f3"),
+            plan.replaceable.map { it.faceId }.toSet()
+        )
+        assertEquals(
+            "Genuine visible user-assigned face on named Sara must stay preserved",
+            setOf("p_sara"),
+            plan.personIds
+        )
+        assertEquals(1, plan.activeHumanCount)
+    }
+
+    @Test
+    fun roleTieBreakerNeverRescuesUnknownStrangerInAnonymousCrowdDespiteEyeContact() {
+        // Exact telemetry from 20221126_101215.jpg seq 65: unnamed curly-bun bystander (comp=0.00)
+        // in an anonymous parade crowd glancing at the camera (gaze=0.67, yaw=7.5, norm=25.1).
+        val strangerInParade = FaceSalienceInput(
+            index = 0,
+            box = FaceBox(0.250f, 0.152f, 0.315f, 0.225f),
+            sharpnessScore = 20.6f,
+            edgeAcuityScore = 42.2f,
+            matchedPersonHeight = 0.46f,
+            absEulerY = 7.5f,
+            aiSubjectSaliency = 0.96f,
+            aiDepthScore = 0.31f,
+            scenePersonCount = 9,
+            yoloPersonScore = 0.80f,
+            rawFeatureNorm = 25.1f,
+            cameraEyeContactScore = 0.67f,
+            torsoEngagementScore = 1.00f,
+            knownCompanionPrior = 0.00f
+        )
+        val crowdDecision = FaceClusteringEngine.FaceSalienceDecision(
+            tier = FaceSalienceTier.BACKGROUND_PASSERBY,
+            isDistantBystander = true,
+            isAnonymousCrowd = true,
+            isPosedGroupMember = false,
+            sceneType = PhotoSceneType.STANDARD_OR_CROWD
+        )
+        assertFalse(
+            "Unknown stranger in anonymous parade crowd must NEVER be rescued by ROLE_TIEBREAKER",
+            FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(
+                strangerInParade,
+                crowdDecision,
+                maxPhotoRelWidth = 0.083f
+            )
+        )
+        assertEquals(
+            FaceClusteringEngine.SemanticGroupRoleAction.NONE,
+            FaceClusteringEngine.evaluateSemanticGroupRoleTieBreaker(
+                face = strangerInParade,
+                decision = crowdDecision,
+                maxPhotoRelWidth = 0.083f,
+                roleMargin = 0.015f
+            )
+        )
+        // Control: an actual known companion (knownCompanionPrior >= 0.75) making frontal eye contact CAN rescue!
+        val knownFriendInParade = strangerInParade.copy(knownCompanionPrior = 0.95f)
+        assertTrue(
+            "Known companion making frontal eye contact in a parade stays eligible for rescue",
+            FaceClusteringEngine.isSemanticGroupRoleRescueCandidate(
+                knownFriendInParade,
+                crowdDecision,
+                maxPhotoRelWidth = 0.083f
+            )
+        )
+    }
+
+    @Test
+    fun singlePhotoUnnamedUserMergedDumpNeverQualifiesAsRecurringOrEstablishedForBgPromotion() {
+        val onePhotoUnnamedDump = ClusterCandidate(
+            personId = "person_8f46ae1e-af3",
+            isNamed = false,
+            isFavorite = false,
+            isUserMerged = true,
+            centroid = arcVec(0 to 1f),
+            sampleCount = 1,
+            photoIds = setOf("local_5780"),
+            entityKind = PersonClusterEntity.KIND_HUMAN
+        )
+        assertFalse(
+            "1-photo unnamed user-merged same-photo dump must NOT promote background bystanders",
+            FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(onePhotoUnnamedDump)
+        )
+        assertFalse(
+            "1-photo unnamed user-merged dump must NOT satisfy isEstablishedKnownHuman",
+            FaceClusteringEngine.isEstablishedKnownHuman(onePhotoUnnamedDump)
+        )
+        assertFalse(
+            "1-photo unnamed user-merged dump must NOT promote _bg_crowd_ sightings",
+            SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("local_5779_bg_crowd_0", onePhotoUnnamedDump)
+        )
+
+        // Control: 2-photo unnamed user-merged person OR 1-photo named person DOES qualify!
+        val twoPhotoMerged = onePhotoUnnamedDump.copy(sampleCount = 2, photoIds = setOf("p1", "p2"))
+        val onePhotoNamed = onePhotoUnnamedDump.copy(isNamed = true)
+        assertTrue(FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(twoPhotoMerged))
+        assertTrue(FaceClusteringEngine.isEstablishedKnownHuman(twoPhotoMerged))
+        assertTrue(FaceClusteringEngine.isRecurringKnownPersonForBackgroundMatch(onePhotoNamed))
+        assertTrue(FaceClusteringEngine.isEstablishedKnownHuman(onePhotoNamed))
+        assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("local_3963_bg_masked_4", onePhotoNamed))
     }
 }

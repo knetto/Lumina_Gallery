@@ -4968,6 +4968,10 @@ class PersonDetailViewModel(
                 }
             }
             val cameosFound = smartRecognitionManager.renamePerson(personId, clean)
+            if (clean.isNotEmpty()) {
+                possibleMatchesDismissedFlow.value = false
+                possibleMatchesRefreshTick.update { it + 1 }
+            }
             snackbarFlow.value = when {
                 clean.isEmpty() -> "Name cleared"
                 cameosFound > 0 -> "Named \"$clean\" · found $cameosFound background ${if (cameosFound == 1) "cameo" else "cameos"}!"
@@ -5023,6 +5027,10 @@ class PersonDetailViewModel(
                 }
             }
             val cameosFound = smartRecognitionManager.renamePerson(personId, clean)
+            if (clean.isNotEmpty()) {
+                possibleMatchesDismissedFlow.value = false
+                possibleMatchesRefreshTick.update { it + 1 }
+            }
             snackbarFlow.value = when {
                 clean.isEmpty() && speciesChanged && newSpecies != null -> "Updated pet type to ${newSpecies.displayLabel}"
                 clean.isEmpty() -> "Name cleared"
