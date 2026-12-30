@@ -1933,4 +1933,241 @@ class CrowdAndForegroundIsolationTest {
         assertTrue(FaceClusteringEngine.isEstablishedKnownHuman(onePhotoNamed))
         assertTrue(SmartRecognitionManager.isAnonymousCrowdPromotionAllowed("local_3963_bg_masked_4", onePhotoNamed))
     }
+
+    @Test
+    fun paintingPhoto_saraSideProfileAndBlondBoyCompanionBothDetectedAndSurviveConsolidation() {
+        // 1. Sara's ~60 deg side-profile (0.7336 AdaFace IR101 cosine) MUST attach to her unnamed
+        //    1-photo singleton cluster (no longer blocked by candidate.sampleCount >= 2!), while
+        //    a weak 0.50 side-profile still stays blocked on unnamed singletons.
+        val saraVec = arcVec(0 to 0.90f, 1 to 0.43589f)
+        val saraProfileVec = arcVec(0 to 0.99f, 1 to 0.14107f) // cos ~= 0.95 > 0.62
+        val weakProfileVec = arcVec(0 to 0.52f, 2 to 0.85417f) // cos ~= 0.47 < 0.62
+        val saraSingleton = ClusterCandidate(
+            personId = "person_sara_1",
+            isNamed = false,
+            isFavorite = false,
+            centroid = saraVec,
+            sampleCount = 1,
+            photoIds = setOf("other_photo_1"),
+            entityKind = PersonClusterEntity.KIND_HUMAN,
+            embeddingModelVersion = 4
+        )
+        val strongSideFace = FaceClusteringEngine.PhotoFaceForAssignment(
+            faceIndex = 1,
+            embedding = saraProfileVec,
+            qualityScore = 0.45f,
+            ageBand = FaceAgeBand.STANDARD,
+            photoEpochMs = 1_798_650_000_000L,
+            isSideProfileOnly = true,
+            isBackgroundPasserby = false,
+            allowStrongUnnamedSingleton = true
+        )
+        val assigned = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(strongSideFace),
+            candidates = listOf(saraSingleton)
+        )
+        assertEquals(
+            "Unmistakable non-passerby side-profile (>=0.62) must link to unnamed 1-photo singleton",
+            "person_sara_1",
+            assigned[1]?.personId
+        )
+        val weakAssigned = FaceClusteringEngine.assignPhotoFacesToClusters(
+            faces = listOf(strongSideFace.copy(embedding = weakProfileVec)),
+            candidates = listOf(saraSingleton)
+        )
+        assertTrue(
+            "Borderline side-profile (<0.62) must still NOT attach to unnamed 1-photo singleton",
+            weakAssigned.isEmpty()
+        )
+
+        // 2. Even with 0 other photos in the library, Sara's full-body foreground painting profile
+        //    (relW=0.0445, pH=0.56, yolo=0.93, norm=16.9, real=0.95, scenePersons=2) must NOT be
+        //    suppressed by suppressUnlinkedStrangerBox and MUST spawn a small-group single-photo profile.
+        val saraShown = SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+            hasAssignedPerson = false,
+            isVideo = false,
+            isDistantBystander = false,
+            sceneType = PhotoSceneType.STANDARD_OR_CROWD,
+            isViewerOnlyRecovery = true,
+            isBackgroundPasserby = false,
+            confirmedFace = true,
+            isSideProfileOnly = true,
+            isUnclearBlurryOnly = false,
+            aiSubjectSaliency = 0.03f,
+            aiDepthScore = 0.13f,
+            isDepictedIdentityOnly = false,
+            isNonCameraClutterPhoto = false,
+            isPrintedPortraitLayout = false,
+            yoloPersonScore = 0.93f,
+            relWidth = 0.0445f,
+            absEulerY = 59.8f,
+            isDegradedNoDrift = true,
+            rawFeatureNorm = 16.9f,
+            scrfdConfidence = 0.784f,
+            juryRealHumanProb = 0.908f,
+            roleProb = 0.59f,
+            scenePersonCount = 2,
+            isAnonymousCrowdSceneCue = false,
+            isForegroundProfileRecovery = true
+        )
+        assertTrue("Full-body painting profile in 2-person non-crowd scene must stay visible", saraShown)
+        assertTrue(
+            "Full-body painting profile in 2-person non-crowd scene must spawn single-photo profile",
+            SmartRecognitionManager.shouldSpawnSmallGroupSinglePhotoCluster(
+                smallGroupForegroundCount = 2,
+                isVideo = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                isBackgroundPasserby = false,
+                isDistantBystander = false,
+                isMaskedOrHeavilyOccluded = false,
+                isDepictedIdentityOnly = false,
+                isUnclearBlurryOnly = false,
+                confirmedFace = true,
+                hasEmbedding = true,
+                absEulerY = 59.8f,
+                relWidth = 0.0445f,
+                maxForegroundRelWidth = 0.0611f,
+                quality = 0.451f,
+                rawFeatureNorm = 16.9f,
+                juryRealHumanProb = 0.908f,
+                roleProb = 0.59f,
+                wouldShowInViewer = saraShown,
+                totalPhotoFaceCount = 2,
+                scenePersonCount = 2,
+                hasKnownPersonInPhoto = false,
+                isAnonymousCrowdSceneCue = false,
+                yoloPersonScore = 0.93f,
+                matchedPersonHeight = 0.56f
+            )
+        )
+        // Control: distant small bystander (pH=0.18, scenePersons=6) still stays strictly blocked!
+        assertFalse(
+            SmartRecognitionManager.shouldShowUnlinkedBackgroundFace(
+                hasAssignedPerson = false,
+                isVideo = false,
+                isDistantBystander = false,
+                sceneType = PhotoSceneType.STANDARD_OR_CROWD,
+                isViewerOnlyRecovery = true,
+                isBackgroundPasserby = false,
+                confirmedFace = true,
+                isSideProfileOnly = true,
+                isUnclearBlurryOnly = false,
+                aiSubjectSaliency = 0.03f,
+                aiDepthScore = 0.13f,
+                isDepictedIdentityOnly = false,
+                isNonCameraClutterPhoto = false,
+                isPrintedPortraitLayout = false,
+                yoloPersonScore = 0.70f,
+                relWidth = 0.0445f,
+                absEulerY = 59.8f,
+                isDegradedNoDrift = true,
+                rawFeatureNorm = 16.9f,
+                scrfdConfidence = 0.784f,
+                juryRealHumanProb = 0.908f,
+                roleProb = 0.59f,
+                scenePersonCount = 6,
+                isAnonymousCrowdSceneCue = true,
+                isForegroundProfileRecovery = false
+            )
+        )
+
+        // 3. Blond boy (NEW_CLUSTER_SMALL_GROUP, isDegradedNoDrift=true, roleProb=0.435,
+        //    relW=0.0611, quality=0.5383, deep torso descriptor) in 2-person non-crowd photo
+        //    with recurring Sara MUST survive demoteUncorroboratedSingleShotBystanders!
+        val deepTorso = FloatArray(FaceClusteringEngine.DEEP_TORSO_COMBINED_DIM) { i -> if (i == 0 || i == 32) 1f else 0.05f }
+        val deepTorsoBlob = FaceClusteringEngine.encodeTorsoDescriptor(deepTorso)
+        val blondBoyCandidate = FaceClusteringEngine.SingleShotBystanderCandidate(
+            personId = "person_blond_boy",
+            faceId = "local_22135_f0",
+            itemId = "local_22135",
+            embedding = arcVec(3 to 1f),
+            bboxLeft = 0.235f,
+            bboxTop = 0.402f,
+            bboxRight = 0.296f,
+            bboxBottom = 0.455f,
+            qualityScore = 0.5383f,
+            torsoBlob = deepTorsoBlob,
+            photoActiveFaceCount = 2,
+            isCrowdOrStageOrVenueScene = false,
+            isDegradedNoDrift = true,
+            photoMaxFaceRelWidth = 0.0611f,
+            roleProb = 0.4350f,
+            hasKnownCoOccurringPerson = true
+        )
+        val paradeStranger = blondBoyCandidate.copy(
+            personId = "person_parade_stranger",
+            isCrowdOrStageOrVenueScene = true,
+            hasKnownCoOccurringPerson = false
+        )
+        val demoted = FaceClusteringEngine.findUncorroboratedSingleShotBystanderClusters(
+            candidates = listOf(blondBoyCandidate, paradeStranger),
+            referenceEmbeddings = listOf(arcVec(3 to 1f), arcVec(4 to 1f)),
+            totalIndexedPhotos = 100
+        )
+        assertFalse(
+            "Foreground painting companion with known co-occurring person + deep torso must NOT be demoted",
+            demoted.any { it.personId == "person_blond_boy" }
+        )
+        assertTrue(
+            "Crowd/parade stranger must STILL be demoted",
+            demoted.any { it.personId == "person_parade_stranger" }
+        )
+    }
+
+    @Test
+    fun giantSoloSelfie_emitsZeroWastedHeadTilesAndSnapdragonSM8975Recognized() {
+        // Real solo selfie geometry from phone rebuild (20250826_154356.jpg / 20250826_154414.jpg):
+        // shoulders span [0.00..1.00], giant face fills [0.08..0.73, 0.14..0.77] (or [0.00..0.77, 0.02..0.95]).
+        val selfiePerson = SemanticSegmentationEngine.ScenePerson(
+            box = FaceBox(0.00f, 0.00f, 1.00f, 1.00f),
+            score = 0.96f
+        )
+        val centeredSelfieFace = FaceBox(0.086f, 0.139f, 0.733f, 0.768f)
+        val tilesCentered = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = listOf(selfiePerson),
+            existingFaceBoxes = listOf(centeredSelfieFace),
+            imageWidth = 1440,
+            imageHeight = 1920,
+            maxTiles = 6
+        )
+        assertTrue(
+            "Giant matched solo selfie must NOT generate wasted outer-border/couple HEAD_TILES: $tilesCentered",
+            tilesCentered.isEmpty()
+        )
+        val giantLowerSelfieFace = FaceBox(0.001f, 0.017f, 0.775f, 0.948f)
+        val tilesGiant = SemanticSegmentationEngine.computeUnmatchedPersonHeadTilesClassified(
+            persons = listOf(selfiePerson),
+            existingFaceBoxes = listOf(giantLowerSelfieFace),
+            imageWidth = 1440,
+            imageHeight = 1920,
+            maxTiles = 6
+        )
+        assertTrue(
+            "Giant close-up solo selfie with centerY ~0.48 must match its own person and emit 0 HEAD_TILES: $tilesGiant",
+            tilesGiant.isEmpty()
+        )
+        // Verify Qualcomm Snapdragon 8 Elite Gen 6 (SM8975 / platform 'art') detection & WebGPU speed gate
+        assertTrue(
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.isQualcommSnapdragonSoC(
+                socManufacturer = "QTI",
+                hardware = "qcom",
+                board = "art",
+                supportedAbis = arrayOf("arm64-v8a")
+            )
+        )
+        assertTrue(
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.isHardwareSpeedupWorthwhile(
+                cpuMs = 150.0,
+                accelMs = 18.0
+            )
+        )
+        assertFalse(
+            "Slower WebGPU (210ms vs 150ms CPU) must be rejected cleanly",
+            com.luminagallery.drive.data.repository.ai.OnnxRuntimeSupport.isHardwareSpeedupWorthwhile(
+                cpuMs = 150.0,
+                accelMs = 210.0
+            )
+        )
+    }
 }

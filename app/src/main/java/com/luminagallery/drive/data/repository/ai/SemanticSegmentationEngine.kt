@@ -3295,11 +3295,19 @@ class SemanticSegmentationEngine(private val context: Context) {
                 }
                 val matchingFaces = existingFaceBoxes.filter { fb ->
                     fb.centerX in (pb.left - pw * 0.06f)..(pb.right + pw * 0.06f) &&
-                        fb.centerY in headT..matchMaxY
+                        (fb.centerY in headT..matchMaxY ||
+                            (fb.width >= pw * 0.36f && fb.height >= ph * 0.30f && fb.centerY in pb.top..pb.bottom))
                 }
-                val needsOuterBorderHalfFaceTile =
-                    (touchesOuterLeft && matchingFaces.none { it.left <= 0.05f }) ||
-                        (touchesOuterRight && matchingFaces.none { it.right >= 0.95f })
+                val hasOwnedMatchedFace = matchingFaces.isNotEmpty() && owners.any { it.person === p }
+                val isGiantMatchedSelfie = hasOwnedMatchedFace &&
+                    matchingFaces.any { it.width >= 0.24f && it.width >= pw * 0.35f }
+                // Only request an outer-border half-face rescue tile when an edge-hugging person
+                // lacks a matched border face — NEVER on a full-frame centered solo selfie whose
+                // shoulders touch both frame edges while their large face is already matched!
+                val needsOuterBorderHalfFaceTile = !isGiantMatchedSelfie &&
+                    !(touchesOuterLeft && touchesOuterRight && hasOwnedMatchedFace) &&
+                    ((touchesOuterLeft && matchingFaces.none { it.left <= 0.05f }) ||
+                        (touchesOuterRight && matchingFaces.none { it.right >= 0.95f }))
                 if (matchingFaces.isEmpty() || owners.none { it.person === p } || needsOuterBorderHalfFaceTile) {
                     val leftPad = when {
                         touchesOuterLeft -> pb.left
@@ -3318,7 +3326,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                         bNorm = headB,
                         isSmallScenic = isSmallScenic
                     )
-                } else if (matchingFaces.size == 1 && pw >= 0.14f && (pw * imageWidth) >= (ph * imageHeight) * 0.46f) {
+                } else if (matchingFaces.size == 1 && !isGiantMatchedSelfie && pw >= 0.14f && (pw * imageWidth) >= (ph * imageHeight) * 0.46f) {
                     // Wide merged couple/hug box (e.g. two women hugging on beach!): if the only detected
                     // face sits cleanly on one side, crop the opposite half so the partner isn't missed!
                     val onlyFace = matchingFaces[0]

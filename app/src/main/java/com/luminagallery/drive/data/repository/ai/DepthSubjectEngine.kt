@@ -1177,6 +1177,7 @@ internal class DepthSubjectEngine(private val context: Context) {
                         modelPath = file.absolutePath,
                         accelSession = qnnSess,
                         extractVector = ::extractDepthProbe,
+                        isQuantizedInt8 = true,
                         minCosine = 0.995f,
                         maxNormRelDiff = 0.03f
                     )

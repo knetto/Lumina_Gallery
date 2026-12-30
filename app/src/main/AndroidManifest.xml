@@ -85,6 +85,21 @@
         android:theme="@style/Theme.LuminaGallery"
         tools:targetApi="35">
 
+        <!-- Android 12+ (targetSdk >= 31) linker-namespace access to Qualcomm Hexagon HTP NPU
+             FastRPC and Adreno OpenCL vendor public libraries (optional on non-Qualcomm devices). -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libadsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libsdsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"

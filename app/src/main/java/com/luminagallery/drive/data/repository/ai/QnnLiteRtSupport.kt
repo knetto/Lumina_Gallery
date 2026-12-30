@@ -21,8 +21,14 @@ import java.util.Locale
 internal object QnnLiteRtSupport {
 
     private const val TAG = "QnnLiteRtSupport"
-    private const val BACKEND_TAG = "qnn_litert_htp_v1"
+    private const val BACKEND_TAG = "qnn_litert_htp_v2"
     private val activeModelKeys = Collections.synchronizedSet(HashSet<String>())
+
+    val isAnyQnnActive: Boolean get() = activeModelKeys.isNotEmpty()
+
+    fun activeModelKeysSnapshot(): Set<String> = synchronized(activeModelKeys) {
+        activeModelKeys.toSet()
+    }
 
     fun isQnnActiveFor(modelKey: String): Boolean =
         modelKey.isNotBlank() && activeModelKeys.contains(modelKey)

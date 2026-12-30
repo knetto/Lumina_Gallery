@@ -1536,7 +1536,9 @@ class RecognitionBenchmark : Instrumentation() {
                     ))
                     val trace = ArrayList<String>(48)
                     manager.diagnosticTraceSink = { trace.add(it) }
+                    val t0 = System.nanoTime()
                     try { manager.rescanPhotoDeep(pItem) } finally { manager.diagnosticTraceSink = null }
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
                     val faces = manager.getActiveFacesForPhotos(listOf(pItem.id))
                     val subs = JSONArray()
                     for (f in faces) {
@@ -1547,11 +1549,46 @@ class RecognitionBenchmark : Instrumentation() {
                     out.appendLine(
                         JSONObject()
                             .put("scenario", "painting_rescan_$paintName")
+                            .put("elapsedMs", elapsedMs)
                             .put("activeFaces", faces.size)
                             .put("linkedFaces", faces.count { it.personId != null })
                             .put("unlinkedTapToTag", faces.count { it.personId == null })
                             .put("subjects", subs)
                             .put("trace", JSONArray(trace))
+                            .toString()
+                    )
+                    out.flush()
+                }
+                // Verify both painting subjects (blond boy + Sara) survive global consolidation
+                // (including demoteUncorroboratedSingleShotBystanders with >= 25 indexed photos!).
+                val paint48 = File(root, "IMG_20261211_122448.jpg")
+                if (paint48.isFile) {
+                    val p48Id = "v17-${paint48.name}"
+                    val dummyIdx = (1..25).map { k ->
+                        PhotoSmartIndexEntity(
+                            itemId = "dummy_idx_$k",
+                            dateModifiedMs = nowMs - k * 1_000L,
+                            faceCount = 0,
+                            labelsCsv = "Landscape",
+                            labelSearchTokens = "landscape",
+                            isDriveItem = false,
+                            indexedAtEpochMs = nowMs
+                        )
+                    }
+                    dao.upsertSmartIndex(dummyIdx)
+                    manager.optimizeAllClustersGlobally()
+                    val afterConsFaces = manager.getActiveFacesForPhotos(listOf(p48Id))
+                    val subsAfter = JSONArray()
+                    for (f in afterConsFaces) {
+                        subsAfter.put(JSONObject().put("faceId", f.faceId).put("personId", f.personId ?: JSONObject.NULL)
+                            .put("box", JSONArray(listOf(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom))))
+                    }
+                    out.appendLine(
+                        JSONObject()
+                            .put("scenario", "painting_after_global_consolidation")
+                            .put("activeFaces", afterConsFaces.size)
+                            .put("linkedFaces", afterConsFaces.count { it.personId != null })
+                            .put("subjects", subsAfter)
                             .toString()
                     )
                     out.flush()

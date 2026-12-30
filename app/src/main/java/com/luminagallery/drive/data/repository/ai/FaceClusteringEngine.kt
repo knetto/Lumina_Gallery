@@ -11661,7 +11661,8 @@ object FaceClusteringEngine {
             val candAdultDelta = if (!faceAgeBand.isYouth && !candidate.ageBand.isYouth && !eval.matchedBand.isYouth) {
                 adultCosineDeltaForModelVersion(embedding.size, candidate.embeddingModelVersion)
             } else 0f
-            val allowTargetAttachment = (!isSideProfileOnly || candidate.sampleCount >= 2 || (arcFace && (candidate.isNamed || candidate.isFavorite))) &&
+            val allowTargetAttachment = (!isSideProfileOnly || candidate.sampleCount >= 2 || (arcFace && (candidate.isNamed || candidate.isFavorite)) ||
+                (allowStrongUnnamedSingleton && arcFace && !isBackgroundPasserby && eval.rawSim >= 0.66f)) &&
                 (!isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
                     (allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
                 (!isBackgroundPasserby || isRecurringKnownPersonForBackgroundMatch(candidate))
@@ -12302,7 +12303,8 @@ object FaceClusteringEngine {
                     val candAdultDelta = if (!face.ageBand.isYouth && !candidate.ageBand.isYouth && !eval.matchedBand.isYouth) {
                         adultCosineDeltaForModelVersion(face.embedding.size, candidate.embeddingModelVersion)
                     } else 0f
-                    val allowTargetAttachment = (!face.isSideProfileOnly || candidate.sampleCount >= 2 || (arcFace && (candidate.isNamed || candidate.isFavorite))) &&
+                    val allowTargetAttachment = (!face.isSideProfileOnly || candidate.sampleCount >= 2 || (arcFace && (candidate.isNamed || candidate.isFavorite)) ||
+                        (face.allowStrongUnnamedSingleton && arcFace && !face.isBackgroundPasserby && eval.rawSim >= 0.66f)) &&
                         (!face.isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
                             (face.allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
                         (!face.isBackgroundPasserby || isRecurringKnownPersonForBackgroundMatch(candidate))
@@ -20049,6 +20051,25 @@ object FaceClusteringEngine {
             if (isCrispForegroundGroupPeer) continue
             // Clear, same-scale foreground companions in small 2–3 person non-crowd photos WITH an
             // already-known/recurring person stay in Single-photo people instead of being demoted!
+            // Also protect candid activity companions (e.g. painting/working side-by-side at ~60° yaw)
+            // who look away from the camera (moderate roleProb 0.30..0.52) while sharing the foreground
+            // scale with a known person and carrying a verified full-body deep torso descriptor.
+            val hasDeepBodyForCompanion = c.torsoBlob.size >= 32 &&
+                isDeepTorsoDescriptor(decodeTorsoDescriptor(c.torsoBlob))
+            val smallGroupCompanionRoleOk = (c.roleProb < 0f || c.roleProb >= 0.52f) ||
+                (c.roleProb >= 0.30f &&
+                    c.qualityScore >= 0.48f &&
+                    relW >= 0.042f &&
+                    c.photoMaxFaceRelWidth > 0f &&
+                    relW >= c.photoMaxFaceRelWidth * 0.65f &&
+                    hasDeepBodyForCompanion) ||
+                (c.photoActiveFaceCount == 2 &&
+                    c.roleProb >= 0.10f &&
+                    c.qualityScore >= 0.50f &&
+                    relW >= 0.050f &&
+                    c.photoMaxFaceRelWidth > 0f &&
+                    relW >= c.photoMaxFaceRelWidth * 0.75f &&
+                    hasDeepBodyForCompanion)
             val isClearSmallGroupCompanion = !c.isCrowdOrStageOrVenueScene &&
                 !isSmallBorderSliver &&
                 c.hasKnownCoOccurringPerson &&
@@ -20057,7 +20078,7 @@ object FaceClusteringEngine {
                 relW >= c.photoMaxFaceRelWidth * 0.48f &&
                 relW >= 0.032f &&
                 c.qualityScore >= 0.42f &&
-                (c.roleProb < 0f || c.roleProb >= 0.52f)
+                smallGroupCompanionRoleOk
             if (isClearSmallGroupCompanion) continue
             val unknownPhotoModerateRoleProb = !c.hasKnownCoOccurringPerson &&
                 !c.isVlmRescuedSubject &&

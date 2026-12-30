@@ -684,7 +684,7 @@ internal class ScrfdFaceDetector(private val context: Context, private val compa
         if (file.name != FLAGSHIP_MODEL_ASSET_NAME) return null
         val qnnKey = "${file.name}#qnn640"
         // Avoid allocating and immediately discarding a throwaway 16.9 MB CPU session if QNN is already blocked.
-        val probeState = OnnxRuntimeSupport.readAcceleratorProbeState(context, qnnKey, "qnn_htp_v2", file.length())
+        val probeState = OnnxRuntimeSupport.readAcceleratorProbeState(context, qnnKey, OnnxRuntimeSupport.QNN_HTP_BACKEND_TAG, file.length())
         if (probeState == OnnxRuntimeSupport.AcceleratorProbeState.BLOCKED) return null
         return runCatching {
             val created = OnnxRuntimeSupport.createSessionWithFallback(
