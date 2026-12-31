@@ -483,6 +483,67 @@ object PetRecognitionEngine {
         "cow", "cattle", "sheep", "goat"
     )
 
+    internal fun dualConfirmedIndoorPetProposal(
+        crop: AnimalTaxonomy.Analysis,
+        labels: List<Pair<String, Float>>,
+        cocoClass: Int,
+        score: Float
+    ): PetDetection? {
+        if (cocoClass != SemanticSegmentationEngine.COCO_CLASS_CAT &&
+            cocoClass != SemanticSegmentationEngine.COCO_CLASS_DOG
+        ) return null
+        // Strict wildlife/livestock/toy/human guards: only fires on clean indoor/cozy cat/dog crops
+        // that go straight into SigLIP-2 Pet Jury for independent visual verification!
+        if (crop.humanCueMass >= 0.25f || crop.fakeFaceMass >= 0.10f || crop.primateMass >= 0.08f ||
+            crop.pigMass >= 0.03f || crop.hoofedOrPigMass >= 0.06f || crop.piggyBankProb >= 0.10f ||
+            crop.massOf(AnimalTaxonomy.Group.HORSE) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) >= 0.06f ||
+            crop.massOf(AnimalTaxonomy.Group.PANDA) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.ELEPHANT) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.ZEBRA) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.MARINE_MAMMAL) >= 0.04f ||
+            crop.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.06f ||
+            crop.massOf(AnimalTaxonomy.Group.BEAR) >= 0.05f ||
+            crop.massOf(AnimalTaxonomy.Group.BIRD) >= 0.08f ||
+            crop.massOf(AnimalTaxonomy.Group.REPTILE) >= 0.06f ||
+            crop.wildCanineOrFoxMass >= 0.20f
+        ) return null
+        if (labels.any { (label, confidence) ->
+                val low = label.trim().lowercase(java.util.Locale.US)
+                (low in WILDLIFE_VETO_MLKIT_LABELS && confidence >= 0.45f) ||
+                    (low in TOY_OR_STATUE_MLKIT_LABELS && confidence >= 0.45f) ||
+                    (low in setOf("insect", "invertebrate", "arthropod", "crocodile", "lizard", "snake", "cartoon", "drawing", "illustration", "poster") && confidence >= 0.45f)
+            }
+        ) return null
+        fun mlMax(vararg names: String): Float {
+            var best = 0f
+            for ((lbl, conf) in labels) {
+                val low = lbl.trim().lowercase(java.util.Locale.US)
+                if (names.any { it == low } && conf > best) best = conf
+            }
+            return best
+        }
+        return when (cocoClass) {
+            SemanticSegmentationEngine.COCO_CLASS_CAT -> {
+                val mlCat = mlMax("cat", "kitten")
+                val mlSupport = mlMax("pet", "fur")
+                if (score >= 0.55f && mlCat >= 0.90f && mlSupport >= 0.65f) {
+                    PetDetection(PetSpecies.CAT, minOf(score, mlCat))
+                } else null
+            }
+            SemanticSegmentationEngine.COCO_CLASS_DOG -> {
+                val mlDog = mlMax("dog", "puppy")
+                val mlSupport = mlMax("pet", "fur", "ear")
+                if (score >= 0.50f && mlDog >= 0.85f &&
+                    (mlSupport >= 0.70f || crop.massOf(AnimalTaxonomy.Group.DOG) >= 0.08f)
+                ) {
+                    PetDetection(PetSpecies.DOG, minOf(score, mlDog))
+                } else null
+            }
+            else -> null
+        }
+    }
+
     internal fun closeUpProposal(
         crop: AnimalTaxonomy.Analysis,
         labels: List<Pair<String, Float>>,
@@ -574,14 +635,21 @@ object PetRecognitionEngine {
         ) {
             return false
         }
-        if (lowerMl.any { (lbl, conf) ->
-                conf >= 0.38f && (
-                    lbl in MULTI_PET_TRIGGER_MLKIT_LABELS ||
-                        (allowHorse && lbl in HORSE_MLKIT_LABELS) ||
-                        (allowReptile && lbl in REPTILE_MLKIT_LABELS)
-                    )
-            }
-        ) {
+        // Fast skip unmistakable insect/invertebrate macro scenes when no domestic pet ML cue exists
+        val hasStrongInsectCue = lowerMl.any { (lbl, conf) ->
+            conf >= 0.60f && lbl in setOf("insect", "invertebrate", "arthropod", "butterfly", "spider", "beetle", "bee")
+        }
+        val hasExplicitDomesticMlCue = lowerMl.any { (lbl, conf) ->
+            conf >= 0.38f && (
+                lbl in MULTI_PET_TRIGGER_MLKIT_LABELS ||
+                    (allowHorse && lbl in HORSE_MLKIT_LABELS) ||
+                    (allowReptile && lbl in REPTILE_MLKIT_LABELS)
+                )
+        }
+        if (hasStrongInsectCue && !hasExplicitDomesticMlCue) {
+            return false
+        }
+        if (hasExplicitDomesticMlCue) {
             return true
         }
         // Sum ONLY ImageNet mass from enabled domestic pet groups so wild birds, insects, fish,
@@ -608,8 +676,16 @@ object PetRecognitionEngine {
             m
         }
         if (enabledPetMass >= 0.12f) return true
-        // When people are in the photo (e.g. holding a bunny or cat), even a modest 7% enabled pet mass triggers localization!
-        if (humanFaceCount >= 1 && enabledPetMass >= 0.07f) return true
+        // When people are in the photo with zero YOLO animal boxes and no ML Kit pet cue, require
+        // >= 0.10 enabled pet mass (or >= 0.07 for non-COCO rabbits/rodents, which YOLO lacks) so
+        // beach/outdoor clothing doesn't trigger 5+ wasted multi-crop pet evaluations!
+        val nonCocoSmallPetMass = if (wholeAnimal == null) 0f else {
+            (if (PetSpecies.RABBIT in enabledSpecies) wholeAnimal.massOf(AnimalTaxonomy.Group.RABBIT) else 0f) +
+                (if (PetSpecies.GUINEA_PIG in enabledSpecies || PetSpecies.SMALL_PET in enabledSpecies) {
+                    wholeAnimal.massOf(AnimalTaxonomy.Group.RODENT)
+                } else 0f)
+        }
+        if (humanFaceCount >= 1 && (enabledPetMass >= 0.10f || nonCocoSmallPetMass >= 0.07f)) return true
         return false
     }
 
@@ -728,7 +804,14 @@ object PetRecognitionEngine {
                 wholeAnimal.massOf(AnimalTaxonomy.Group.RODENT) >= 0.08f ||
                 (PetSpecies.REPTILE in enabledSpecies && wholeAnimal.massOf(AnimalTaxonomy.Group.REPTILE) >= 0.08f)
             )
-        val needSplitRegions = (proposals.size <= 1 && (semanticAnimalBoxes.isEmpty() || proposals.isEmpty())) ||
+        val hasWeakUnlocalizedSignal = semanticAnimalBoxes.isEmpty() &&
+            mlKitObjectBoxes.isNotEmpty() &&
+            !hasMixedAnimalMass &&
+            !hasNonCocoPetCue &&
+            wholeAnimal != null &&
+            wholeAnimal.animalMass < 0.18f
+        val needSplitRegions = (!hasWeakUnlocalizedSignal &&
+            proposals.size <= 1 && (semanticAnimalBoxes.isEmpty() || proposals.isEmpty())) ||
             hasMixedAnimalMass ||
             hasNonCocoPetCue ||
             (humanFaceBoxes.isNotEmpty() && proposals.isEmpty())
