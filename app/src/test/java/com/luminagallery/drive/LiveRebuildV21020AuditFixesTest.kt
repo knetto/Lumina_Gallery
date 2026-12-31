@@ -9,6 +9,7 @@ import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine.SingleSho
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine.PetSpecies
+import com.luminagallery.drive.data.repository.ai.QwenRoleReasonerCore
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
 import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury.FaceConcept
@@ -438,5 +439,98 @@ class LiveRebuildV21020AuditFixesTest {
         val pBStrong = pB.copy(personId = "p_b_strong", centroid = blendedVec512(base, orth, 0.42f))
         val strongSuggestions = FaceClusteringEngine.findInteractiveMergeSuggestions(listOf(pA, pBStrong))
         assertEquals("Genuine 0.42 similarity between established clusters must still suggest merge", 1, strongSuggestions.size)
+    }
+
+    @Test
+    fun `Qwen secondLook never vetoes high-SRS2 foreground co-subject on Efteling rollercoaster or small-group photos`() {
+        // Real 20230501_174140.jpg (Efteling Baron 1898 rollercoaster): idx=0 (0.0558) and idx=1 (0.0552)
+        // sit side by side in the front row; Qwen got confused by the ride-screen frame (pSubject=0.0879)
+        // even though SRS2 was 85.4% sure idx=1 was a primary subject!
+        val ridePartner = QwenRoleReasonerCore.VlmFaceEvidence(
+            faceIndex = 0, somNumber = 1, faceId = "local_4046_f0",
+            left = 0.354f, top = 0.479f, right = 0.410f, bottom = 0.536f,
+            gate = QwenRoleReasonerCore.VlmFaceGate.CONFIDENT_S.name,
+            beforePrimary = true, relW = 0.0558f, aiDepth = 0.72f, aiSaliency = 0.88f,
+            matchedPersonHeight = 0.34f, sharpness = 22f, absEulerY = 14.4f,
+            setTransformerProb = 0.896f
+        )
+        val rideCoSubject = QwenRoleReasonerCore.VlmFaceEvidence(
+            faceIndex = 1, somNumber = 2, faceId = "local_4046_f1",
+            left = 0.553f, top = 0.517f, right = 0.608f, bottom = 0.568f,
+            gate = QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name,
+            beforePrimary = true, relW = 0.0552f, aiDepth = 0.70f, aiSaliency = 0.86f,
+            matchedPersonHeight = 0.32f, sharpness = 24.2f, absEulerY = 2.5f,
+            secondLook = true, setTransformerProb = 0.8537f
+        )
+        val transientOutingPrior = QwenRoleReasonerCore.FaceGalleryPrior(
+            knownPhotoCount = 1, isOutingTransientStranger = true, outingTotalMoments = 6
+        )
+        assertEquals(
+            "Efteling Baron 1898 front-row co-subject must NOT be vetoed by Qwen secondLook",
+            QwenRoleReasonerCore.VlmRoleDecision.KEEP,
+            QwenRoleReasonerCore.residualRoleDecision(
+                face = rideCoSubject,
+                allFaces = listOf(ridePartner, rideCoSubject),
+                scenePersonCount = 3,
+                probability = 0.0879f,
+                galleryPrior = transientOutingPrior,
+                isCrowdOrPosterScene = false,
+                isAlreadyPlattCalibrated = true
+            )
+        )
+
+        // Real IMG_20170419_112745.jpg: two boys posing in wooden stocks; idx=0 is the largest face!
+        val stocksCenterBoy = rideCoSubject.copy(
+            faceIndex = 0, somNumber = 1, left = 0.498f, right = 0.535f,
+            relW = 0.0366f, setTransformerProb = 0.9356f
+        )
+        val stocksLeftBoy = ridePartner.copy(
+            faceIndex = 1, somNumber = 2, left = 0.345f, right = 0.377f,
+            relW = 0.0319f, setTransformerProb = 0.9748f
+        )
+        assertEquals(
+            "Center boy posing in wooden stocks must NOT be vetoed by Qwen secondLook",
+            QwenRoleReasonerCore.VlmRoleDecision.KEEP,
+            QwenRoleReasonerCore.residualRoleDecision(
+                face = stocksCenterBoy,
+                allFaces = listOf(stocksCenterBoy, stocksLeftBoy),
+                scenePersonCount = 3,
+                probability = 0.1892f,
+                galleryPrior = transientOutingPrior,
+                isCrowdOrPosterScene = false,
+                isAlreadyPlattCalibrated = true
+            )
+        )
+
+        // Negative control 1: distant smaller photobomber behind a foreground subject MUST still be vetoed!
+        val mainSubject = ridePartner.copy(relW = 0.18f, setTransformerProb = 0.95f)
+        val distantPhotobomber = rideCoSubject.copy(relW = 0.040f, setTransformerProb = 0.58f)
+        assertEquals(
+            "Small distant photobomber behind foreground subject must still be vetoed",
+            QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER,
+            QwenRoleReasonerCore.residualRoleDecision(
+                face = distantPhotobomber,
+                allFaces = listOf(mainSubject, distantPhotobomber),
+                scenePersonCount = 2,
+                probability = 0.04f,
+                isCrowdOrPosterScene = false,
+                isAlreadyPlattCalibrated = true
+            )
+        )
+
+        // Negative control 2: crowd/poster bystander MUST still be vetoed even if comparable width!
+        val crowdBystander = rideCoSubject.copy(setTransformerProb = 0.65f)
+        assertEquals(
+            "Crowd/poster bystander must still be vetoed",
+            QwenRoleReasonerCore.VlmRoleDecision.VETO_TO_BYSTANDER,
+            QwenRoleReasonerCore.residualRoleDecision(
+                face = crowdBystander,
+                allFaces = listOf(ridePartner, crowdBystander),
+                scenePersonCount = 8,
+                probability = 0.04f,
+                isCrowdOrPosterScene = true,
+                isAlreadyPlattCalibrated = true
+            )
+        )
     }
 }

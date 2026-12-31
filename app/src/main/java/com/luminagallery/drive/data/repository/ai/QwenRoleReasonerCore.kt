@@ -893,6 +893,48 @@ object QwenRoleReasonerCore {
             ) {
                 return VlmRoleDecision.KEEP
             }
+            // Never let a single-model `secondLook` Qwen blip (e.g. an amusement-park ride screen
+            // border like Efteling Baron 1898, or kids posing in wooden stocks) silently erase a
+            // live Pass-1 primary subject that SRS2 rated >= 80% Subject at foreground-peer scale
+            // in a small non-crowd photo, OR where the calibrated SRS2 + Qwen ensemble still votes
+            // Subject overall! (Legacy seeded/replay rows with `setTransformerProb < 0f` unchanged.)
+            if (baseDec == VlmRoleDecision.VETO_TO_BYSTANDER &&
+                face.secondLook &&
+                !seededFromLibrary &&
+                face.setTransformerProb in 0f..1f
+            ) {
+                val maxRelW = allFaces.maxOfOrNull { it.relW } ?: face.relW
+                val strongForegroundPeerConsensus = !isCrowdOrPosterScene &&
+                    !hasDominantPetOrNonFace &&
+                    !face.isEdgeClipped &&
+                    scenePersonCount <= 4 &&
+                    face.setTransformerProb >= 0.80f &&
+                    (maxRelW <= 0f || face.relW >= maxRelW * 0.65f)
+                if (strongForegroundPeerConsensus) {
+                    return VlmRoleDecision.KEEP
+                }
+                val spRaw = if (face.isEdgeClipped) face.setTransformerProb.coerceIn(0.15f, 0.95f) else face.setTransformerProb
+                val sp = spRaw.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+                val qp = probability.coerceIn(1e-4f, 1f - 1e-4f).toDouble()
+                val sLogit = kotlin.math.ln(sp / (1.0 - sp))
+                val qLogitRaw = kotlin.math.ln(qp / (1.0 - qp))
+                val qLogit = (if (isAlreadyPlattCalibrated) qLogitRaw else qLogitRaw / 1.45).coerceIn(-4.0, 4.0)
+                val wQ = when {
+                    face.relW < 0.025f -> 0.25
+                    isAlreadyPlattCalibrated -> 0.40
+                    else -> 0.30
+                }
+                val wS = 1.0 - wQ
+                val clampedPersonalShift = personalRoleResidualLogit.coerceIn(
+                    -PersonalRoleAdapter.MAX_RESIDUAL_LOGIT,
+                    PersonalRoleAdapter.MAX_RESIDUAL_LOGIT
+                )
+                val blended = (wS * sLogit + wQ * qLogit).toFloat() +
+                    galleryPriorLogitShift(galleryPrior) + correctionLogitShift(correctionStats) + clampedPersonalShift
+                if (blended >= 0f) {
+                    return VlmRoleDecision.KEEP
+                }
+            }
             return baseDec
         }
         // When calibrated SRS probability is present, blend SRS logit with clamped Qwen logit.
