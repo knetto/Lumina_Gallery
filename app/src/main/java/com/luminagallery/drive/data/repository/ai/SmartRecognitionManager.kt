@@ -9293,6 +9293,7 @@ class SmartRecognitionManager(
         val isForegroundProfileRecovery: Boolean = false,
         val recoveredShadowDetail: Boolean = false,
         val requiresStrongIdentityMatch: Boolean = false,
+        val allowEstablishedSharpRescue: Boolean = false,
         val isVerifiedGroupPeer: Boolean = false,
         val isDepictedIdentityOnly: Boolean = false,
         val scrfdConfidence: Float = 0f,
@@ -14057,9 +14058,12 @@ class SmartRecognitionManager(
         val prioritized = candidates.sortedByDescending { (_, c) ->
             (c.scrfdConfidence ?: 0.5f) * minOf(c.width, c.height)
         }
+        val sparseScenePersonCount = activeScene?.persons?.count { it.score >= 0.30f } ?: 0
+        val sparseBgPrefix = if (sparseScenePersonCount >= 5) "_bg_crowd_" else "_bg"
+        val maxSparseToSave = if (sparseScenePersonCount >= 5) 3 else 2
         var saved = 0
         for ((idx, cand) in prioritized) {
-            if (saved >= 2) break
+            if (saved >= maxSparseToSave) break
             val candBox = sparseBoxesByIdx[idx] ?: continue
             val overlapsExisting = emittedHumanBoxes.any {
                 PersonMemoryEngine.isSameFaceLocation(candBox, it, singleFaceInPhoto = false)
@@ -14130,7 +14134,7 @@ class SmartRecognitionManager(
             ) + FaceClusteringEngine.neuralNormQualityBonus(embResult.rawFeatureNorm, embResult.isFlagshipR50)).coerceIn(0.24f, 0.62f)
             outBackgroundMemories.add(
                 BackgroundFaceMemoryEntity(
-                    bgFaceId = "${item.id}_bg${idx}$frameSuffix",
+                    bgFaceId = "${item.id}${sparseBgPrefix}${idx}$frameSuffix",
                     itemId = item.id,
                     embeddingBlob = FaceClusteringEngine.encodeEmbedding(embResult.embedding),
                     bboxLeft = candBox.left,
@@ -14436,7 +14440,8 @@ class SmartRecognitionManager(
                         yoloPersonScore = candYoloScore,
                         matchedPersonHeight = candPersonH,
                         preGateScenePersonCount = preGateScenePersonCount,
-                        totalCandidateCount = totalCandidateCount
+                        totalCandidateCount = totalCandidateCount,
+                        corroborated = cand.corroborated
                     )
                 ) {
                     backgroundMemoryOnlyCandidates.add(idx to cand)
@@ -18727,6 +18732,18 @@ class SmartRecognitionManager(
             val useStrictIdentityMatch = pf.requiresStrongIdentityMatch || isSemanticRescued || recoverGroupProfile || recoverSeatedPeer ||
                 recoverDiningProfile || recoverVerifiedPeer || showGroupProfile || showForegroundProfile ||
                 (borderClippedSelfieCompanion && !borderClippedLinkable) || probablePeer || compactPeer
+            val sharpEstablishedRescue = isSharpEstablishedRescueEligible(
+                isSemanticRescued = isSemanticRescued,
+                showForegroundProfile = showForegroundProfile,
+                isUnclearBlurryOnly = pf.isUnclearBlurryOnly,
+                isMaskedOrHeavilyOccluded = pf.isMaskedOrHeavilyOccluded,
+                isPasserby = isPasserby,
+                confirmedFace = pf.confirmedFace,
+                sharpnessScore = pf.sharpnessScore,
+                edgeAcuityScore = pf.edgeAcuityScore,
+                rawFeatureNorm = pf.rawFeatureNorm,
+                scrfdConfidence = pf.scrfdConfidence
+            )
             pf.copy(
                 isViewerOnlyRecovery = !scenicRescueStrictBystander && !secureGroupMember && !borderClippedLinkable && (pf.isViewerOnlyRecovery || showGroupProfile ||
                     showForegroundProfile || borderClippedSelfieCompanion || probablePeer || compactPeer ||
@@ -18743,6 +18760,7 @@ class SmartRecognitionManager(
                 isDegradedNoDrift = pf.isDegradedNoDrift || useStrictIdentityMatch || borderClippedLinkable ||
                     (pf.faceIndex in srsClearedFalseMaskIds) || (promoteThreeQuarter && pf.absEulerY >= 45f),
                 requiresStrongIdentityMatch = useStrictIdentityMatch,
+                allowEstablishedSharpRescue = sharpEstablishedRescue,
                 isVerifiedGroupPeer = recoverVerifiedPeer,
                 relativeDepthInGroup = relativeDepthByFaceIdx[pf.faceIndex] ?: -1f,
                 inForegroundDepthPlane = inFgPlaneByFaceIdx[pf.faceIndex] ?: true
@@ -19260,7 +19278,8 @@ class SmartRecognitionManager(
                             isYouth = pf.ageBand.isYouth,
                             scrfdConfidence = pf.scrfdConfidence,
                             roleProb = salienceByFaceIdx[pf.faceIndex]?.roleProb ?: -1f
-                        )
+                        ),
+                    allowEstablishedSharpRescue = pf.allowEstablishedSharpRescue
                 )
             }
             val optimalMatches = FaceClusteringEngine.assignPhotoFacesToClusters(
@@ -20096,7 +20115,10 @@ class SmartRecognitionManager(
                     pf.isFlagshipR50OrR100 &&
                     pf.confirmedFace &&
                     ((pf.rawFeatureNorm >= 20.5f && pf.scrfdConfidence >= 0.78f && pf.minSidePx >= 28f) ||
-                        (pf.rawFeatureNorm >= 18.0f && pf.scrfdConfidence >= 0.72f && pf.minSidePx >= 24f && pf.juryRealHumanProb >= 0.72f))
+                        (pf.rawFeatureNorm >= 18.0f && pf.scrfdConfidence >= 0.72f && pf.minSidePx >= 24f && pf.juryRealHumanProb >= 0.72f) ||
+                        (pf.rawFeatureNorm >= 16.0f && pf.scrfdConfidence >= 0.80f && pf.minSidePx >= 36f &&
+                            pf.sharpnessScore >= 20f && pf.edgeAcuityScore >= 28f &&
+                            pf.yoloPersonScore >= 0.75f && pf.juryRealHumanProb >= 0.85f))
                 val allowSmallScenicBackgroundSave = pf.fromSmallScenicHeadRescue &&
                     !pf.isDepictedIdentityOnly &&
                     isReadableSmallScenicRescueForKnownOrOutfit(pf)
@@ -41371,7 +41393,20 @@ class SmartRecognitionManager(
                     box.height >= 0.016f &&
                     verifiedFaceMinSidePx >= 20f &&
                     sharpnessScore >= 10f
-                return legacyCrispWide || neuralFiqaSmall || readableSmallRoomOrGroup
+                val crispPortraitMidSize = rawFeatureNorm >= 15.8f &&
+                    verifiedFaceMinSidePx >= 32f &&
+                    box.width >= 0.024f &&
+                    box.height >= 0.020f &&
+                    sharpnessScore >= 18f &&
+                    edgeAcuityScore >= 16f
+                val crispHighNormSmall = rawFeatureNorm >= 20.0f &&
+                    verifiedFaceMinSidePx >= 16f &&
+                    box.width >= 0.015f &&
+                    box.height >= 0.012f &&
+                    sharpnessScore >= 36f &&
+                    edgeAcuityScore >= 45f
+                return legacyCrispWide || neuralFiqaSmall || readableSmallRoomOrGroup ||
+                    crispPortraitMidSize || crispHighNormSmall
             }
             val darkSceneHighNormBypass = rawFeatureNorm >= 20.5f &&
                 meanLuma in 1f..58f &&
@@ -42132,6 +42167,26 @@ class SmartRecognitionManager(
                     "monkey", "primate", "ape", "wildlife", "bird", "reptile", "amphibian", "insect", "fish"
                 )
             }
+
+        internal fun isSharpEstablishedRescueEligible(
+            isSemanticRescued: Boolean,
+            showForegroundProfile: Boolean,
+            isUnclearBlurryOnly: Boolean,
+            isMaskedOrHeavilyOccluded: Boolean,
+            isPasserby: Boolean,
+            confirmedFace: Boolean,
+            sharpnessScore: Float,
+            edgeAcuityScore: Float,
+            rawFeatureNorm: Float,
+            scrfdConfidence: Float
+        ): Boolean = !isUnclearBlurryOnly &&
+            !isMaskedOrHeavilyOccluded &&
+            !isPasserby &&
+            confirmedFace &&
+            sharpnessScore >= 18f &&
+            edgeAcuityScore >= 24f &&
+            ((isSemanticRescued && rawFeatureNorm >= 17.5f && scrfdConfidence >= 0.75f) ||
+                (showForegroundProfile && rawFeatureNorm >= 19.0f && scrfdConfidence >= 0.78f))
 
         internal fun shouldAllowStrongSideProfileUnnamedSingleton(
             isBackgroundPasserby: Boolean,

@@ -1067,7 +1067,8 @@ object FaceClusteringEngine {
         val isSideProfileOnly: Boolean = false,
         val isBackgroundPasserby: Boolean = false,
         val isUnclearBlurryOnly: Boolean = false,
-        val allowStrongUnnamedSingleton: Boolean = false
+        val allowStrongUnnamedSingleton: Boolean = false,
+        val allowEstablishedSharpRescue: Boolean = false
     )
 
     data class MatchResult(
@@ -1386,9 +1387,16 @@ object FaceClusteringEngine {
             faceWidthPx >= 44f &&
             faceHeightPx >= 56f &&
             relWidth >= 0.024f
+        val wideGroupCorroboratedProfile = isConfirmedLargeGroup &&
+            isCorroborated &&
+            sc >= 0.74f &&
+            yoloPersonScore >= 0.72f &&
+            faceWidthPx >= 32f &&
+            faceHeightPx >= 30f &&
+            relWidth >= 0.017f
         return borderClippedProfile || standardProfile || strongGroupProfile || hiResCrispProfile ||
             crispCompactGroupProfile || confirmedLargePosedGroupPeerProfile || corroboratedYoloProfile ||
-            corroboratedTallProfile
+            corroboratedTallProfile || wideGroupCorroboratedProfile
     }
 
     /**
@@ -1918,21 +1926,35 @@ object FaceClusteringEngine {
         yoloPersonScore: Float,
         matchedPersonHeight: Float,
         preGateScenePersonCount: Int,
-        totalCandidateCount: Int
+        totalCandidateCount: Int,
+        corroborated: Boolean = false
     ): Boolean {
-        if (preGateScenePersonCount !in 1..4 || totalCandidateCount > 5) return false
-        if (yoloPersonScore < 0.68f || matchedPersonHeight < 0.13f) return false
-        if (scrfdConfidence < 0.54f || landmarkCount < 4) return false
         val w = bboxRight - bboxLeft
         val h = bboxBottom - bboxTop
-        if (w < 13f || h < 18f || max(w, h) < 20f) return false
-        if (abs(eulerY) > 72f || abs(eulerX) > 46f) return false
         val aspect = w / h.coerceAtLeast(1f)
         if (aspect !in 0.36f..1.65f) return false
+        if (abs(eulerX) > 46f) return false
         if (isTopEdgeSlicedFace(bboxTop, bboxBottom, w, h, imageHeightPx, eyeA, eyeB, isSidewaysOrDiagonal = false)) {
             return false
         }
-        return true
+        val sparseBase = preGateScenePersonCount in 1..4 &&
+            totalCandidateCount <= 5 &&
+            yoloPersonScore >= 0.68f &&
+            matchedPersonHeight >= 0.13f &&
+            scrfdConfidence >= 0.54f &&
+            landmarkCount >= 4 &&
+            w >= 13f && h >= 18f && max(w, h) >= 20f &&
+            abs(eulerY) <= 72f
+        val corroboratedMediumGroupKnownOnly = corroborated &&
+            preGateScenePersonCount in 1..12 &&
+            totalCandidateCount <= 14 &&
+            yoloPersonScore >= 0.72f &&
+            matchedPersonHeight >= 0.10f &&
+            scrfdConfidence >= 0.72f &&
+            landmarkCount >= 4 &&
+            w >= 18f && h >= 19f && max(w, h) >= 20f &&
+            abs(eulerY) <= 68f
+        return sparseBase || corroboratedMediumGroupKnownOnly
     }
 
     /** Maps absolute head yaw to a compact human pose viewpoint bucket for prototype diversity. */
@@ -11545,7 +11567,7 @@ object FaceClusteringEngine {
             arcFace -> ARCFACE_BACKGROUND_PASSERBY_MIN_EFF_SIM + adultDelta
             else -> BACKGROUND_PASSERBY_MIN_EFF_SIM
         }
-        val strongContextAdultCorroboration = isCuratedUserPerson &&
+        val strongContextAdultCorroboration = (isCuratedUserPerson || isEstablishedRecurringPerson) &&
             !infant &&
             !child &&
             arcFace &&
@@ -11589,7 +11611,8 @@ object FaceClusteringEngine {
         allowStrongUnnamedSingleton: Boolean = false,
         maxCalibrationRelaxationOverride: Float = MAX_CALIBRATION_RELAXATION,
         minAdultAllowedOverride: Float? = null,
-        outingIndex: OutingClusterIndex? = null
+        outingIndex: OutingClusterIndex? = null,
+        allowEstablishedSharpRescue: Boolean = false
     ): MatchResult? {
         if (embedding.isEmpty() || candidates.isEmpty()) return null
         val baseContext = if (context.photoEpochMs <= 0L && photoEpochMs > 0L) {
@@ -11679,11 +11702,13 @@ object FaceClusteringEngine {
         var bestEffSim = -1f
         var bestRawSim = -1f
         var bestRequiredThreshold = 0f
+        var bestRescueMinMargin = 0f
         var bestEstablishedCandidate: ClusterCandidate? = null
         var bestEstablishedMatchedBand = FaceAgeBand.STANDARD
         var bestEstablishedEffSim = -1f
         var bestEstablishedRawSim = -1f
         var bestEstablishedRequiredThreshold = 0f
+        var bestEstablishedRescueMinMargin = 0f
         var runnerUpCandidate: ClusterCandidate? = null
         var runnerUpEffSim = -1f
         var bestCandidatePeakRaw = -1f
@@ -11718,10 +11743,27 @@ object FaceClusteringEngine {
                 (!isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
                     (allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
                 (!isBackgroundPasserby || isRecurringKnownPersonForBackgroundMatch(candidate))
-            val passesSideProfile = !isSideProfileOnly ||
-                (eval.rawSim >= sideMinRaw + candAdultDelta && eval.effectiveSim >= sideMinEff + candAdultDelta)
+            val occCalPenalty = max(0f, eval.calibrationDelta)
+            val occlusionReq = ((if (candidate.isNamed || candidate.isFavorite) 0.40f else 0.42f) + candAdultDelta + occCalPenalty)
+                .coerceIn(0.36f, 0.72f)
+            val occlusionEffSim = maxOf(eval.effectiveSim, eval.rawSim + eval.recentDeepTorsoBonus)
             val isCuratedUserPerson = candidate.isNamed || candidate.isFavorite || candidate.isUserMerged
             val isEstablishedRecurringPerson = candidate.sampleCount >= 4 && isEstablishedKnownHuman(candidate)
+            val isEstablishedAdultKnown = !eval.wasNegativeVeto &&
+                arcFace &&
+                !faceAgeBand.isYouth &&
+                !candidate.ageBand.isYouth &&
+                !eval.matchedBand.isYouth &&
+                isEstablishedKnownHuman(candidate)
+            val sideBodyReq = (0.46f + candAdultDelta + occCalPenalty).coerceIn(0.40f, 0.72f)
+            val bodyCorroboratedSideProfile = isSideProfileOnly &&
+                isEstablishedAdultKnown &&
+                eval.hasRecentDeepBodyMatch &&
+                eval.rawSim >= 0.38f + candAdultDelta + occCalPenalty &&
+                occlusionEffSim >= sideBodyReq
+            val passesSideProfile = !isSideProfileOnly ||
+                bodyCorroboratedSideProfile ||
+                (eval.rawSim >= sideMinRaw + candAdultDelta && eval.effectiveSim >= sideMinEff + candAdultDelta)
             val passesBackgroundPasserby = !isBackgroundPasserby ||
                 passesBackgroundIdentityFloor(
                     faceBand = faceAgeBand,
@@ -11733,10 +11775,6 @@ object FaceClusteringEngine {
                     hasStrongRecentSameOutfitBody = eval.hasRecentDeepBodyMatch,
                     isEstablishedRecurringPerson = isEstablishedRecurringPerson
                 )
-            val occCalPenalty = max(0f, eval.calibrationDelta)
-            val occlusionReq = ((if (candidate.isNamed || candidate.isFavorite) 0.40f else 0.42f) + candAdultDelta + occCalPenalty)
-                .coerceIn(0.36f, 0.72f)
-            val occlusionEffSim = maxOf(eval.effectiveSim, eval.rawSim + eval.recentDeepTorsoBonus)
             val bodyCorroboratedOcclusion = isUnclearBlurryOnly &&
                 !eval.wasNegativeVeto &&
                 arcFace &&
@@ -11747,17 +11785,42 @@ object FaceClusteringEngine {
                 eval.hasRecentDeepBodyMatch &&
                 eval.rawSim >= 0.30f + candAdultDelta + occCalPenalty &&
                 occlusionEffSim >= occlusionReq
+            val sharpEstablishedReq = (0.46f + candAdultDelta + occCalPenalty).coerceIn(0.42f, 0.72f)
+            val sharpEstablishedRescue = allowEstablishedSharpRescue &&
+                isUnclearBlurryOnly &&
+                !isBackgroundPasserby &&
+                isEstablishedAdultKnown &&
+                eval.rawSim >= 0.42f + candAdultDelta + occCalPenalty &&
+                eval.effectiveSim >= sharpEstablishedReq
             val passesUnclearBlurry = !isUnclearBlurryOnly ||
                 bodyCorroboratedOcclusion ||
+                sharpEstablishedRescue ||
                 (eval.rawSim >= unclearMinRaw + candAdultDelta && eval.effectiveSim >= unclearMinEff + candAdultDelta)
-            if (allowTargetAttachment && (eval.eligible || bodyCorroboratedOcclusion) && passesSideProfile && passesBackgroundPasserby && passesUnclearBlurry) {
-                val effectiveReq = if (eval.eligible) eval.requiredThreshold else occlusionReq
-                val candidateEffSim = if (eval.eligible) eval.effectiveSim else occlusionEffSim
+            val eligibleOrRescued = eval.eligible || bodyCorroboratedOcclusion || bodyCorroboratedSideProfile || sharpEstablishedRescue
+            if (allowTargetAttachment && eligibleOrRescued && passesSideProfile && passesBackgroundPasserby && passesUnclearBlurry) {
+                val neededBodySideRescue = bodyCorroboratedSideProfile &&
+                    !(eval.rawSim >= sideMinRaw + candAdultDelta && eval.effectiveSim >= sideMinEff + candAdultDelta)
+                val neededSharpRescue = sharpEstablishedRescue &&
+                    !bodyCorroboratedOcclusion &&
+                    !(eval.rawSim >= unclearMinRaw + candAdultDelta && eval.effectiveSim >= unclearMinEff + candAdultDelta)
+                val candRescueMinMargin = when {
+                    neededBodySideRescue -> 0.14f
+                    neededSharpRescue -> 0.12f
+                    else -> 0f
+                }
+                val effectiveReq = when {
+                    eval.eligible -> eval.requiredThreshold
+                    bodyCorroboratedOcclusion -> occlusionReq
+                    bodyCorroboratedSideProfile -> sideBodyReq
+                    else -> sharpEstablishedReq
+                }
+                val candidateEffSim = if (eval.eligible) eval.effectiveSim else maxOf(eval.effectiveSim, occlusionEffSim)
                 val isEstablishedEligible = candidate.sampleCount >= 4 || candidate.isNamed || candidate.isFavorite
                 if (isEstablishedEligible && candidateEffSim > bestEstablishedEffSim) {
                     bestEstablishedEffSim = candidateEffSim
                     bestEstablishedRawSim = eval.rawSim
                     bestEstablishedRequiredThreshold = effectiveReq
+                    bestEstablishedRescueMinMargin = candRescueMinMargin
                     bestEstablishedCandidate = candidate
                     bestEstablishedMatchedBand = eval.matchedBand
                 }
@@ -11771,6 +11834,7 @@ object FaceClusteringEngine {
                     bestEffSim = candidateEffSim
                     bestRawSim = eval.rawSim
                     bestRequiredThreshold = effectiveReq
+                    bestRescueMinMargin = candRescueMinMargin
                     bestCandidate = candidate
                     bestMatchedBand = eval.matchedBand
                 } else {
@@ -11894,6 +11958,7 @@ object FaceClusteringEngine {
         val winnerRawSim = if (preferEstablishedOverSingletonSplit) bestEstablishedRawSim else bestRawSim
         val winnerRequiredThreshold = if (preferEstablishedOverSingletonSplit) bestEstablishedRequiredThreshold else bestRequiredThreshold
         val winnerMatchedBand = if (preferEstablishedOverSingletonSplit) bestEstablishedMatchedBand else bestMatchedBand
+        val winnerRescueMinMargin = if (preferEstablishedOverSingletonSplit) bestEstablishedRescueMinMargin else bestRescueMinMargin
         if (!runnerUpIsSameSplit && runnerUpCandidate != null && runnerUpEffSim >= closeFisherFloor) {
             val fisherScore = computeRivalFisherPreference(embedding, winner, runnerUpCandidate)
             if (fisherScore < -0.25f) return null
@@ -11909,10 +11974,10 @@ object FaceClusteringEngine {
         if (requireAmbiguityMargin && runnerUpEffSim > 0f) {
             val (minMargin, bypassSim) = ambiguityRuleFor(faceAgeBand, winnerMatchedBand, embedding.size)
             val extraMargin = effectiveCalibrations?.invoke(winner)?.extraAmbiguityMargin ?: 0f
-            val effectiveMinMargin = minMargin + extraMargin
+            val effectiveMinMargin = maxOf(minMargin + extraMargin, winnerRescueMinMargin)
             val infantMatch = faceAgeBand == FaceAgeBand.INFANT_OR_TODDLER || winnerMatchedBand == FaceAgeBand.INFANT_OR_TODDLER
             val childMatch = !infantMatch && (faceAgeBand == FaceAgeBand.YOUNG_CHILD || winnerMatchedBand == FaceAgeBand.YOUNG_CHILD)
-            val allowBypass = !isBackgroundPasserby && !allowStrongUnnamedSingleton && extraMargin <= 0f
+            val allowBypass = !isBackgroundPasserby && !allowStrongUnnamedSingleton && extraMargin <= 0f && winnerRescueMinMargin <= 0f
 
             if (runnerUpIsSameSplit) {
                 // Runner-up is just an unmerged split fragment of the same identity; still guard
@@ -11955,15 +12020,16 @@ object FaceClusteringEngine {
                 }
                 if (thirdEff > 0f) {
                     if (infantMatch && winnerRawSim - thirdRaw < effectiveMinMargin) return null
-                    if (childMatch && winnerRawSim < bypassSim && thirdRaw > 0f && winnerRawSim - thirdRaw < effectiveMinMargin) {
+                    if ((winnerRescueMinMargin > 0f || (childMatch && winnerRawSim < bypassSim)) &&
+                        thirdRaw > 0f && winnerRawSim - thirdRaw < effectiveMinMargin) {
                         return null
                     }
                     if ((!allowBypass || winnerRawSim < bypassSim) && (winnerEffSim - thirdEff) < effectiveMinMargin) {
-                        val fisherRescue = !infantMatch && !childMatch &&
+                        val fisherRescue = winnerRescueMinMargin <= 0f && !infantMatch && !childMatch &&
                             thirdRival != null &&
                             winnerRawSim >= winnerRequiredThreshold + 0.04f &&
                             computeRivalFisherPreference(embedding, winner, thirdRival) >= fisherThreshold
-                        val personalRescue = !fisherRescue && !infantMatch && !childMatch &&
+                        val personalRescue = winnerRescueMinMargin <= 0f && !fisherRescue && !infantMatch && !childMatch &&
                             winnerRawSim >= winnerRequiredThreshold + 0.03f &&
                             run {
                                 val personalModel = getPersonalModel() ?: return@run false
@@ -11989,7 +12055,7 @@ object FaceClusteringEngine {
                 if (infantMatch && bestRawSim - runnerUpRawSim < effectiveMinMargin) return null
                 // Also enforce raw-visual ambiguity margin for YOUNG_CHILD so shared daycare/burst/parent
                 // context bonuses can NEVER fabricate a margin to steal Kid B into Kid A!
-                if ((isBackgroundPasserby || (childMatch && bestRawSim < bypassSim)) &&
+                if ((isBackgroundPasserby || winnerRescueMinMargin > 0f || (childMatch && bestRawSim < bypassSim)) &&
                     runnerUpRawSim > 0f && bestRawSim - runnerUpRawSim < effectiveMinMargin) {
                     return null
                 }
@@ -11997,11 +12063,11 @@ object FaceClusteringEngine {
                 if ((!allowBypass || bestRawSim < bypassSim) && (bestEffSim - runnerUpEffSim) < effectiveMinMargin) {
                     // Disambiguation rescue: when Fisher hyperplane OR personal multi-class ridge head
                     // strongly confirms `winner` over lookalike rivals on clear non-youth non-background faces!
-                    val fisherRescue = !isBackgroundPasserby && !infantMatch && !childMatch &&
+                    val fisherRescue = winnerRescueMinMargin <= 0f && !isBackgroundPasserby && !infantMatch && !childMatch &&
                         runnerUpCandidate != null &&
                         bestRawSim >= bestRequiredThreshold + 0.04f &&
                         computeRivalFisherPreference(embedding, winner, runnerUpCandidate) >= fisherThreshold
-                    val personalRescue = !fisherRescue && !isBackgroundPasserby && !infantMatch && !childMatch &&
+                    val personalRescue = winnerRescueMinMargin <= 0f && !fisherRescue && !isBackgroundPasserby && !infantMatch && !childMatch &&
                         bestRawSim >= bestRequiredThreshold + 0.03f &&
                         run {
                             val personalModel = getPersonalModel() ?: return@run false
@@ -12224,7 +12290,8 @@ object FaceClusteringEngine {
                 isUnclearBlurryOnly = face.isUnclearBlurryOnly,
                 calibrations = calibrations,
                 rejectedPairs = rejectedPairs,
-                allowStrongUnnamedSingleton = face.allowStrongUnnamedSingleton
+                allowStrongUnnamedSingleton = face.allowStrongUnnamedSingleton,
+                allowEstablishedSharpRescue = face.allowEstablishedSharpRescue
             )
             if (match != null) assigned[face.faceIndex] = match
             return assigned
@@ -12243,6 +12310,7 @@ object FaceClusteringEngine {
             val colIds = ArrayList<String>()
             val colIndexById = HashMap<String, Int>()
             val evalMatrix = Array(fCount) { HashMap<String, CandidateEval>() }
+            val rescueMinMarginMatrix = Array(fCount) { HashMap<String, Float>() }
             val runnerUpRawOutsideClaimed = Array(fCount) { ArrayList<Pair<String, Float>>() }
             val runnerUpEffNonEligible = FloatArray(fCount) { -1f }
             val runnerUpNonEligibleCand = arrayOfNulls<ClusterCandidate>(fCount)
@@ -12394,19 +12462,35 @@ object FaceClusteringEngine {
                         (!face.isUnclearBlurryOnly || candidate.isNamed || candidate.sampleCount >= 2 ||
                             (face.allowStrongUnnamedSingleton && eval.rawSim >= if (arcFace) 0.66f else 0.75f)) &&
                         (!face.isBackgroundPasserby || isRecurringKnownPersonForBackgroundMatch(candidate))
-                    val passesSide = !face.isSideProfileOnly ||
-                        (eval.rawSim >= sideMinRaw + candAdultDelta && eval.effectiveSim >= sideMinEff + candAdultDelta)
-                    val isCuratedUserPerson = candidate.isNamed || candidate.isFavorite || candidate.isUserMerged
-                    val passesBg = !face.isBackgroundPasserby ||
-                        passesBackgroundIdentityFloor(
-                            face.ageBand, candidate.ageBand, face.embedding.size, eval,
-                            isCuratedUserPerson = isCuratedUserPerson,
-                            embeddingModelVersion = candidate.embeddingModelVersion
-                        )
                     val occCalPenalty = max(0f, eval.calibrationDelta)
                     val occlusionReq = ((if (candidate.isNamed || candidate.isFavorite) 0.40f else 0.42f) + candAdultDelta + occCalPenalty)
                         .coerceIn(0.36f, 0.72f)
                     val occlusionEffSim = maxOf(eval.effectiveSim, eval.rawSim + eval.recentDeepTorsoBonus)
+                    val isCuratedUserPerson = candidate.isNamed || candidate.isFavorite || candidate.isUserMerged
+                    val isEstablishedRecurringPerson = candidate.sampleCount >= 4 && isEstablishedKnownHuman(candidate)
+                    val isEstablishedAdultKnown = !eval.wasNegativeVeto &&
+                        arcFace &&
+                        !face.ageBand.isYouth &&
+                        !candidate.ageBand.isYouth &&
+                        !eval.matchedBand.isYouth &&
+                        isEstablishedKnownHuman(candidate)
+                    val sideBodyReq = (0.46f + candAdultDelta + occCalPenalty).coerceIn(0.40f, 0.72f)
+                    val bodyCorroboratedSide = face.isSideProfileOnly &&
+                        isEstablishedAdultKnown &&
+                        eval.hasRecentDeepBodyMatch &&
+                        eval.rawSim >= 0.38f + candAdultDelta + occCalPenalty &&
+                        occlusionEffSim >= sideBodyReq
+                    val passesSide = !face.isSideProfileOnly ||
+                        bodyCorroboratedSide ||
+                        (eval.rawSim >= sideMinRaw + candAdultDelta && eval.effectiveSim >= sideMinEff + candAdultDelta)
+                    val passesBg = !face.isBackgroundPasserby ||
+                        passesBackgroundIdentityFloor(
+                            face.ageBand, candidate.ageBand, face.embedding.size, eval,
+                            isCuratedUserPerson = isCuratedUserPerson,
+                            embeddingModelVersion = candidate.embeddingModelVersion,
+                            hasStrongRecentSameOutfitBody = eval.hasRecentDeepBodyMatch,
+                            isEstablishedRecurringPerson = isEstablishedRecurringPerson
+                        )
                     val bodyCorroboratedOcclusion = face.isUnclearBlurryOnly &&
                         !eval.wasNegativeVeto &&
                         arcFace &&
@@ -12417,15 +12501,39 @@ object FaceClusteringEngine {
                         eval.hasRecentDeepBodyMatch &&
                         eval.rawSim >= 0.30f + candAdultDelta + occCalPenalty &&
                         occlusionEffSim >= occlusionReq
+                    val sharpEstablishedReq = (0.46f + candAdultDelta + occCalPenalty).coerceIn(0.42f, 0.72f)
+                    val sharpEstablishedRescue = face.allowEstablishedSharpRescue &&
+                        face.isUnclearBlurryOnly &&
+                        !face.isBackgroundPasserby &&
+                        isEstablishedAdultKnown &&
+                        eval.rawSim >= 0.42f + candAdultDelta + occCalPenalty &&
+                        eval.effectiveSim >= sharpEstablishedReq
                     val passesUnclear = !face.isUnclearBlurryOnly ||
                         bodyCorroboratedOcclusion ||
+                        sharpEstablishedRescue ||
                         (eval.rawSim >= unclearMinRaw + candAdultDelta && eval.effectiveSim >= unclearMinEff + candAdultDelta)
-                    if (allowTargetAttachment && (eval.eligible || bodyCorroboratedOcclusion) && passesSide && passesBg && passesUnclear) {
-                        val effectiveEval = if (eval.eligible) eval else eval.copy(
-                            effectiveSim = occlusionEffSim,
-                            requiredThreshold = occlusionReq
-                        )
+                    val eligibleOrRescued = eval.eligible || bodyCorroboratedOcclusion || bodyCorroboratedSide || sharpEstablishedRescue
+                    if (allowTargetAttachment && eligibleOrRescued && passesSide && passesBg && passesUnclear) {
+                        val neededBodySideRescue = bodyCorroboratedSide &&
+                            !(eval.rawSim >= sideMinRaw + candAdultDelta && eval.effectiveSim >= sideMinEff + candAdultDelta)
+                        val neededSharpRescue = sharpEstablishedRescue &&
+                            !bodyCorroboratedOcclusion &&
+                            !(eval.rawSim >= unclearMinRaw + candAdultDelta && eval.effectiveSim >= unclearMinEff + candAdultDelta)
+                        val candRescueMinMargin = when {
+                            neededBodySideRescue -> 0.14f
+                            neededSharpRescue -> 0.12f
+                            else -> 0f
+                        }
+                        val effectiveEval = when {
+                            eval.eligible -> eval
+                            bodyCorroboratedOcclusion -> eval.copy(effectiveSim = occlusionEffSim, requiredThreshold = occlusionReq)
+                            bodyCorroboratedSide -> eval.copy(effectiveSim = occlusionEffSim, requiredThreshold = sideBodyReq)
+                            else -> eval.copy(effectiveSim = eval.effectiveSim, requiredThreshold = sharpEstablishedReq)
+                        }
                         evalMatrix[i][candidate.personId] = effectiveEval
+                        if (candRescueMinMargin > 0f) {
+                            rescueMinMarginMatrix[i][candidate.personId] = candRescueMinMargin
+                        }
                         if (candidate.personId !in colIndexById) {
                             colIndexById[candidate.personId] = colIds.size
                             colIds.add(candidate.personId)
@@ -12582,16 +12690,19 @@ object FaceClusteringEngine {
                     val face = waveFaces[r]
                     val (minMargin, bypassSim) = ambiguityRuleFor(face.ageBand, eval.matchedBand, face.embedding.size)
                     val extraMargin = calibrations(candidatesById.getValue(pid)).extraAmbiguityMargin
-                    val effectiveMinMargin = minMargin + extraMargin
+                    val rescueMinMargin = rescueMinMarginMatrix[r][pid] ?: 0f
+                    val effectiveMinMargin = maxOf(minMargin + extraMargin, rescueMinMargin)
 
                     // Never allow a strictly higher-scoring non-eligible rival to be overridden by bypassSim
                     // (unless that rival is a strictly weaker unmerged split fragment of the same identity)!
                     val nonEligRival = runnerUpNonEligibleCand[r]
+                    val pidCandObj = candidatesById.getValue(pid)
                     val nonEligIsSameSplit = !face.isBackgroundPasserby &&
                         !face.allowStrongUnnamedSingleton &&
                         nonEligRival != null &&
                         runnerUpEffNonEligible[r] < eval.effectiveSim - 1e-4f &&
-                        areLikelySameIdentitySplitFragments(candidatesById.getValue(pid), nonEligRival, rejectedPairs)
+                        (areLikelySameIdentitySplitFragments(pidCandObj, nonEligRival, rejectedPairs) ||
+                            isSameOutingSingletonSplitOfEstablished(pidCandObj, nonEligRival, rejectedPairs))
                     if (!nonEligIsSameSplit && runnerUpEffNonEligible[r] >= eval.effectiveSim) {
                         acceptedRows[r] = false
                         changed = true
@@ -12600,20 +12711,20 @@ object FaceClusteringEngine {
 
                     val infantMatch = face.ageBand == FaceAgeBand.INFANT_OR_TODDLER || eval.matchedBand == FaceAgeBand.INFANT_OR_TODDLER
                     val childMatch = !infantMatch && (face.ageBand == FaceAgeBand.YOUNG_CHILD || eval.matchedBand == FaceAgeBand.YOUNG_CHILD)
-                    if (face.isBackgroundPasserby || infantMatch || (childMatch && eval.rawSim < bypassSim)) {
+                    if (face.isBackgroundPasserby || rescueMinMargin > 0f || infantMatch || (childMatch && eval.rawSim < bypassSim)) {
                         val claimedByOthers = HashSet<String>()
                         for (o in 0 until fCount) {
                             if (o != r && acceptedRows[o] && curAssign[o] in 0 until mCols) {
                                 claimedByOthers.add(colIds[curAssign[o]])
                             }
                         }
-                        val pidCand = candidatesById.getValue(pid)
                         val bestOtherRaw = runnerUpRawOutsideClaimed[r]
                             .filter {
                                 it.first != pid &&
                                     it.first !in claimedByOthers &&
                                     (face.isBackgroundPasserby || face.allowStrongUnnamedSingleton || candidatesById[it.first]?.let { c ->
-                                        !areLikelySameIdentitySplitFragments(pidCand, c, rejectedPairs)
+                                        !areLikelySameIdentitySplitFragments(pidCandObj, c, rejectedPairs) &&
+                                            !isSameOutingSingletonSplitOfEstablished(pidCandObj, c, rejectedPairs)
                                     } != false)
                             }
                             .maxOfOrNull { it.second } ?: -1f
@@ -12624,7 +12735,8 @@ object FaceClusteringEngine {
                         }
                     }
 
-                    val allowBypass = !face.isBackgroundPasserby && !face.allowStrongUnnamedSingleton && extraMargin <= 0f
+                    val allowBypass = !face.isBackgroundPasserby && !face.allowStrongUnnamedSingleton &&
+                        extraMargin <= 0f && rescueMinMargin <= 0f
                     val saved = prunedProfits[r][col]
                     prunedProfits[r][col] = negInf
                     val altAssign = solveMaxWeightBipartiteAssignment(prunedProfits)
@@ -12641,7 +12753,8 @@ object FaceClusteringEngine {
                         !anotherFaceWantsCol &&
                         (curWeight - altWeight) > 1e-4 &&
                         altCol in 0 until mCols &&
-                        areLikelySameIdentitySplitFragments(candidatesById.getValue(pid), candidatesById.getValue(colIds[altCol]), rejectedPairs)
+                        (areLikelySameIdentitySplitFragments(pidCandObj, candidatesById.getValue(colIds[altCol]), rejectedPairs) ||
+                            isSameOutingSingletonSplitOfEstablished(pidCandObj, candidatesById.getValue(colIds[altCol]), rejectedPairs))
                     val altMatchedSomethingElse = (altCol in 0 until mCols && !altIsOwnSplit) || anotherFaceWantsCol
                     // A high score cannot break an exact tie between two profile assignments.
                     val mustCheckAmbiguity = !allowBypass || eval.rawSim < bypassSim || anotherFaceWantsCol ||
