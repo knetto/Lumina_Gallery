@@ -114,9 +114,9 @@ class SmartLibraryScanWorker(
 
         // Promote to a dataSync Foreground Service when allowed so Android / HyperOS keeps scanning
         // while locked. When invoked from background overnight (screen off), Android 12+ may refuse
-        // FGS start if battery optimization is enabled — catch gracefully and keep scanning inside
-        // the charging JobScheduler window!
-        runCatching {
+        // FGS start if battery optimization is enabled — catch gracefully, avoid spamming
+        // SystemForegroundService on every progress tick, and keep scanning inside JobScheduler!
+        var foregroundPromoted = runCatching {
             setForeground(
                 buildForegroundInfo(
                     indexed = 0,
@@ -130,7 +130,8 @@ class SmartLibraryScanWorker(
                     indeterminate = true
                 )
             )
-        }
+            true
+        }.getOrDefault(false)
 
         val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = runCatching {
@@ -175,7 +176,7 @@ class SmartLibraryScanWorker(
                     }
                     if ((now - lastNotificationUpdateMs) >= NOTIFICATION_UPDATE_INTERVAL_MS) {
                         lastNotificationUpdateMs = now
-                        updateProgressNotification(prog, requireWifi)
+                        foregroundPromoted = updateProgressNotification(prog, requireWifi, foregroundPromoted)
                     }
                 },
                 userInitiatedResume = false
@@ -232,7 +233,8 @@ class SmartLibraryScanWorker(
                 requireWifi = requireWifi,
                 isWatchdog = isWatchdog
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("SmartLibraryScanWorker", "Library scan worker failed", e)
             handleCompletedSlice(
                 outcome = SmartRecognitionManager.ScanRunOutcome.PARTIAL_BATCH,
                 requireWifi = requireWifi,
@@ -261,7 +263,7 @@ class SmartLibraryScanWorker(
         attempt: Int
     ): Result {
         ensureNotificationChannel()
-        runCatching {
+        var foregroundPromoted = runCatching {
             setForeground(
                 buildForegroundInfo(
                     indexed = 0,
@@ -271,7 +273,8 @@ class SmartLibraryScanWorker(
                     title = "Refining People & Groups"
                 )
             )
-        }
+            true
+        }.getOrDefault(false)
         val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val wakeLock = runCatching {
             powerManager?.newWakeLock(
@@ -295,17 +298,14 @@ class SmartLibraryScanWorker(
                     val now = System.currentTimeMillis()
                     if ((now - lastNotificationUpdateMs) >= NOTIFICATION_UPDATE_INTERVAL_MS) {
                         lastNotificationUpdateMs = now
-                        runCatching {
-                            setForeground(
-                                buildForegroundInfo(
-                                    indexed = reviewed,
-                                    total = total,
-                                    statusText = statusText,
-                                    indeterminate = total <= 0,
-                                    title = "Refining People & Groups"
-                                )
-                            )
-                        }
+                        foregroundPromoted = postProgressNotification(
+                            indexed = reviewed,
+                            total = total,
+                            statusText = statusText,
+                            indeterminate = total <= 0,
+                            title = "Refining People & Groups",
+                            foregroundPromoted = foregroundPromoted
+                        )
                     }
                 }
             )
@@ -522,8 +522,9 @@ class SmartLibraryScanWorker(
 
     private suspend fun updateProgressNotification(
         progress: SmartIndexProgress,
-        requireWifi: Boolean
-    ) {
+        requireWifi: Boolean,
+        foregroundPromoted: Boolean
+    ): Boolean {
         val total = progress.totalEligiblePhotos.coerceAtLeast(progress.totalInRun)
         val indexed = progress.totalIndexedPhotos.coerceIn(0, total.coerceAtLeast(1))
         val charging = smartRecognitionManager.isDeviceCharging()
@@ -541,16 +542,54 @@ class SmartLibraryScanWorker(
         } else {
             progress.statusText ?: "Scanning photos & videos…"
         }
+        return postProgressNotification(
+            indexed = indexed,
+            total = total,
+            statusText = text,
+            indeterminate = total <= 0 || progress.isDownloadingModels,
+            foregroundPromoted = foregroundPromoted
+        )
+    }
+
+    private suspend fun postProgressNotification(
+        indexed: Int,
+        total: Int,
+        statusText: String,
+        indeterminate: Boolean,
+        title: String = "Scanning People & Objects",
+        foregroundPromoted: Boolean
+    ): Boolean {
+        if (foregroundPromoted) {
+            val stillFg = runCatching {
+                setForeground(
+                    buildForegroundInfo(
+                        indexed = indexed,
+                        total = total,
+                        statusText = statusText,
+                        indeterminate = indeterminate,
+                        title = title
+                    )
+                )
+                true
+            }.getOrDefault(false)
+            if (stillFg) return true
+        }
+        // When Android 12+ denied background FGS promotion, update the notification directly
+        // via NotificationManager instead of repeatedly invoking SystemForegroundService!
         runCatching {
-            setForeground(
-                buildForegroundInfo(
+            val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(
+                NOTIFICATION_ID,
+                buildNotification(
                     indexed = indexed,
                     total = total,
-                    statusText = text,
-                    indeterminate = total <= 0 || progress.isDownloadingModels
+                    statusText = statusText,
+                    indeterminate = indeterminate,
+                    title = title
                 )
             )
         }
+        return false
     }
 
     private fun buildForegroundInfo(

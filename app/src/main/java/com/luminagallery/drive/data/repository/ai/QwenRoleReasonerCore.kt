@@ -84,6 +84,14 @@ object QwenRoleReasonerCore {
     private val tolerantJson = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        allowSpecialFloatingPointValues = true
+    }
+
+    /** Shared serializer for Room-persisted [VlmPhotoReviewPayload] rows (tolerates optional NaN sentinels). */
+    val payloadJsonCodec: Json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        allowSpecialFloatingPointValues = true
     }
 
     enum class VlmFaceGate {
@@ -134,6 +142,24 @@ object QwenRoleReasonerCore {
         val seedStd: Float = -1f
     ) {
         val isEdgeClipped: Boolean get() = left <= 0.03f || right >= 0.97f
+
+        fun sanitizedForJson(): VlmFaceEvidence = copy(
+            left = if (left.isFinite()) left else 0f,
+            top = if (top.isFinite()) top else 0f,
+            right = if (right.isFinite()) right else 0f,
+            bottom = if (bottom.isFinite()) bottom else 0f,
+            relW = if (relW.isFinite()) relW else 0f,
+            aiDepth = if (aiDepth.isFinite()) aiDepth else -1f,
+            aiSaliency = if (aiSaliency.isFinite()) aiSaliency else -1f,
+            matchedPersonHeight = if (matchedPersonHeight.isFinite()) matchedPersonHeight else 0f,
+            sharpness = if (sharpness.isFinite()) sharpness else 0f,
+            absEulerY = if (absEulerY.isFinite()) absEulerY else 0f,
+            pSubject = pSubject?.takeIf { it.isFinite() },
+            relativeDepth = if (relativeDepth.isFinite()) relativeDepth else -1f,
+            sceneForegroundDepth = if (sceneForegroundDepth.isFinite()) sceneForegroundDepth else -1f,
+            setTransformerProb = if (setTransformerProb.isFinite()) setTransformerProb else -1f,
+            seedStd = if (seedStd.isFinite()) seedStd else -1f
+        )
     }
 
     /**
@@ -180,7 +206,13 @@ object QwenRoleReasonerCore {
         val dominantFgObjArea: Float = 0f,
         /** True when a high-res zoomed face-crop strip was appended along the bottom edge. */
         val hasZoomedCropStrip: Boolean = false
-    )
+    ) {
+        fun sanitizedForJson(): VlmPhotoReviewPayload = copy(
+            faces = faces.map { it.sanitizedForJson() },
+            sceneCrowdMargin = if (sceneCrowdMargin.isFinite()) sceneCrowdMargin else Float.NaN,
+            dominantFgObjArea = if (dominantFgObjArea.isFinite()) dominantFgObjArea else 0f
+        )
+    }
 
     sealed interface VlmRunAllowance {
         data object AllowFullSpeed : VlmRunAllowance

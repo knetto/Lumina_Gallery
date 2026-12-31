@@ -954,4 +954,76 @@ class QwenRoleReasonerTest {
         val roundTripped = json.decodeFromString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), encoded)
         assertEquals(1420L, roundTripped.inferenceMs)
     }
+
+    @Test
+    fun payloadJsonCodec_handlesNaNSceneCrowdMarginAndSanitizesNonFiniteFaceFloats() {
+        val raw = QwenRoleReasonerCore.VlmPhotoReviewPayload(
+            itemId = "local_8276",
+            totalFaces = 1,
+            scenePersonCount = 1,
+            hasNoFg = false,
+            posterCue = false,
+            faces = listOf(
+                QwenRoleReasonerCore.VlmFaceEvidence(
+                    faceIndex = 0,
+                    somNumber = 1,
+                    bgFaceId = "local_8276_bg_masked_0",
+                    left = 0.30f,
+                    top = 0.43f,
+                    right = 0.51f,
+                    bottom = 0.57f,
+                    gate = QwenRoleReasonerCore.VlmFaceGate.UNCERTAIN.name,
+                    beforePrimary = false,
+                    relW = 0.21f,
+                    aiDepth = Float.NaN,
+                    aiSaliency = Float.NEGATIVE_INFINITY,
+                    matchedPersonHeight = 0.65f,
+                    sharpness = Float.POSITIVE_INFINITY,
+                    absEulerY = 48.0f,
+                    pSubject = Float.NaN,
+                    relativeDepth = Float.NaN,
+                    sceneForegroundDepth = Float.NaN,
+                    setTransformerProb = Float.NaN,
+                    seedStd = Float.POSITIVE_INFINITY
+                )
+            ),
+            sceneCrowdMargin = Float.NaN,
+            dominantFgObjArea = Float.POSITIVE_INFINITY
+        )
+
+        val encoded = QwenRoleReasonerCore.payloadJsonCodec.encodeToString(
+            QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
+            raw.sanitizedForJson()
+        )
+        val decoded = QwenRoleReasonerCore.payloadJsonCodec.decodeFromString(
+            QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
+            encoded
+        )
+        assertEquals("local_8276", decoded.itemId)
+        assertTrue(decoded.sceneCrowdMargin.isNaN())
+        assertEquals(0f, decoded.dominantFgObjArea, 1e-6f)
+        assertEquals(1, decoded.faces.size)
+        val f = decoded.faces.single()
+        assertEquals(-1f, f.aiDepth, 1e-6f)
+        assertEquals(-1f, f.aiSaliency, 1e-6f)
+        assertEquals(0f, f.sharpness, 1e-6f)
+        assertEquals(null, f.pSubject)
+        assertEquals(-1f, f.relativeDepth, 1e-6f)
+        assertEquals(-1f, f.sceneForegroundDepth, 1e-6f)
+        assertEquals(-1f, f.setTransformerProb, 1e-6f)
+        assertEquals(-1f, f.seedStd, 1e-6f)
+        assertEquals(48.0f, f.absEulerY, 1e-6f)
+
+        // Finite sceneCrowdMargin still round-trips cleanly
+        val finitePayload = raw.copy(sceneCrowdMargin = 0.24f).sanitizedForJson()
+        val finiteEncoded = QwenRoleReasonerCore.payloadJsonCodec.encodeToString(
+            QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
+            finitePayload
+        )
+        val finiteDecoded = QwenRoleReasonerCore.payloadJsonCodec.decodeFromString(
+            QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
+            finiteEncoded
+        )
+        assertEquals(0.24f, finiteDecoded.sceneCrowdMargin, 1e-6f)
+    }
 }

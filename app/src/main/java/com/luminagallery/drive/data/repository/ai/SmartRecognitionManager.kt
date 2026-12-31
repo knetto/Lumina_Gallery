@@ -547,10 +547,13 @@ class SmartRecognitionManager(
     private val frontSelfieCountsLock = Any()
     private var frontSelfieCountsCache: HashMap<String, Int>? = null
     private val profileJson = Json { ignoreUnknownKeys = true }
-    private val vlmJson = Json {
-        ignoreUnknownKeys = true
-        encodeDefaults = true
-    }
+    private val vlmJson = QwenRoleReasonerCore.payloadJsonCodec
+
+    private fun encodeVlmPayloadJson(payload: QwenRoleReasonerCore.VlmPhotoReviewPayload): String =
+        vlmJson.encodeToString(
+            QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
+            payload.sanitizedForJson()
+        )
 
     val offlineReviewWork = smartDao.observeOfflineReviewWork()
     val driveOnlyReviewWork = smartDao.observeDriveOnlyReviewWork()
@@ -789,7 +792,7 @@ class SmartRecognitionManager(
         val personsById = smartDao.getAllPersons().associateBy { it.personId }
         val albumByItemId = loadAlbumByItemIdMap()
         val now = System.currentTimeMillis()
-        val rows = itemIds.map { itemId ->
+        val rows = itemIds.mapNotNull { itemId ->
             val index = indexes[itemId]
             val faces = facesByItem[itemId].orEmpty().filter { !it.isExcludedByUser && !isPetFaceId(it.faceId) }
             val removedBoxes = facesByItem[itemId].orEmpty().filter { it.isExcludedByUser }.map {
@@ -870,12 +873,17 @@ class SmartRecognitionManager(
                 faces.maxOfOrNull { it.photoEpochMs } ?: 0L,
                 itemBgs.maxOfOrNull { it.photoEpochMs } ?: 0L
             )
+            val payloadJson = runCatching { encodeVlmPayloadJson(finalPayload) }
+                .onFailure { err ->
+                    android.util.Log.w("SmartRecognition", "Failed to encode seeded Qwen payload for $itemId", err)
+                }
+                .getOrNull() ?: return@mapNotNull null
             PendingVlmRoleReviewEntity(
                 itemId = itemId,
                 photoEpochMs = maxEpoch,
                 albumId = albumByItemId[itemId].orEmpty(),
                 isDriveItem = index?.isDriveItem == true,
-                payloadJson = vlmJson.encodeToString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), finalPayload),
+                payloadJson = payloadJson,
                 status = if (worthAsking) QwenRoleReasonerCore.STATUS_PENDING else QwenRoleReasonerCore.STATUS_SKIPPED,
                 updatedAtEpochMs = now
             )
@@ -2898,7 +2906,7 @@ class SmartRecognitionManager(
                                             })
                                             smartDao.upsertPendingVlmReviews(listOf(row.copy(
                                                 status = status, updatedAtEpochMs = System.currentTimeMillis(), dHash64 = 0L,
-                                                payloadJson = vlmJson.encodeToString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), partial)
+                                                payloadJson = encodeVlmPayloadJson(partial)
                                             )))
                                             continue
                                         }
@@ -3314,7 +3322,7 @@ class SmartRecognitionManager(
         )
         smartDao.completeVlmReview(
             itemId = payload.itemId,
-            payloadJson = vlmJson.encodeToString(QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(), reviewed),
+            payloadJson = encodeVlmPayloadJson(reviewed),
             updatedAt = System.currentTimeMillis()
         )
     }
@@ -8936,6 +8944,19 @@ class SmartRecognitionManager(
                         } catch (oom: OutOfMemoryError) {
                             android.util.Log.w("SmartRecognition", "Recoverable OOM on item ${item.id}; releasing transient AI models", oom)
                             onSystemMemoryPressure(critical = true)
+                            deferredItemIds.add(item.id)
+                            recordScanItemFailure(item.id, item.createdTimeEpochMs)
+                            processedInQueue++
+                        } catch (e: Exception) {
+                            android.util.Log.w("SmartRecognition", "Recoverable scan error on item ${item.id}; deferring item", e)
+                            if (liveMonitor.isEnabled) {
+                                liveMonitor.record("SCAN_ITEM_ERROR") {
+                                    str("itemId", item.id)
+                                    str("file", item.name)
+                                    str("err", e.javaClass.simpleName)
+                                    str("msg", e.message.orEmpty().take(240))
+                                }
+                            }
                             deferredItemIds.add(item.id)
                             recordScanItemFailure(item.id, item.createdTimeEpochMs)
                             processedInQueue++
@@ -20317,22 +20338,23 @@ class SmartRecognitionManager(
                     alreadyPromotedBgBoxes = emptyList()
                 )
                 if (prunedPayload != null) {
-                    val payloadJson = vlmJson.encodeToString(
-                        QwenRoleReasonerCore.VlmPhotoReviewPayload.serializer(),
-                        prunedPayload
-                    )
-                    outPendingVlmReviews.add(
-                        PendingVlmRoleReviewEntity(
-                            itemId = item.id,
-                            photoEpochMs = photoEpochMs,
-                            albumId = item.parentId.orEmpty(),
-                            dHash64 = if (photoDHash64 != 0L) photoDHash64 else computeBitmapPerceptualDHash64(sourceBitmap),
-                            isDriveItem = !item.isLocal,
-                            payloadJson = payloadJson,
-                            status = 0,
-                            updatedAtEpochMs = now
+                    runCatching {
+                        val payloadJson = encodeVlmPayloadJson(prunedPayload)
+                        outPendingVlmReviews.add(
+                            PendingVlmRoleReviewEntity(
+                                itemId = item.id,
+                                photoEpochMs = photoEpochMs,
+                                albumId = item.parentId.orEmpty(),
+                                dHash64 = if (photoDHash64 != 0L) photoDHash64 else computeBitmapPerceptualDHash64(sourceBitmap),
+                                isDriveItem = !item.isLocal,
+                                payloadJson = payloadJson,
+                                status = 0,
+                                updatedAtEpochMs = now
+                            )
                         )
-                    )
+                    }.onFailure { err ->
+                        android.util.Log.w("SmartRecognition", "Skipped malformed Qwen review payload for ${item.id}", err)
+                    }
                 }
             }
         }

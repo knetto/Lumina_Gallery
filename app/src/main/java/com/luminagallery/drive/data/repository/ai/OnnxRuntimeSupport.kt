@@ -39,9 +39,9 @@ internal object OnnxRuntimeSupport {
     private const val TAG = "OnnxRuntimeSupport"
     private const val PREFS_ACCEL_GUARD = "lumina_ort_accel_guard"
     /** Stable cache epoch — bump ONLY when ORT/QNN SDK or probe contract changes, never per app patch! */
-    internal const val ACCEL_PROBE_EPOCH = "e3"
-    internal const val QNN_HTP_BACKEND_TAG = "qnn_htp_v3"
-    internal const val WEBGPU_BACKEND_TAG = "webgpu_v3"
+    internal const val ACCEL_PROBE_EPOCH = "e4"
+    internal const val QNN_HTP_BACKEND_TAG = "qnn_htp_v4"
+    internal const val WEBGPU_BACKEND_TAG = "webgpu_v4"
     private const val VULKAN_1_1_VERSION = 0x00401000
     internal const val QNN_HTP_SUSTAINED_MODE = "sustained_high_performance"
     internal const val QNN_HTP_BURST_MODE = "burst"
@@ -463,7 +463,7 @@ internal object OnnxRuntimeSupport {
         qnnPerformanceMode = qnnPerformanceMode
     ) { opts -> env.createSession(modelBytes, opts) }
 
-    private inline fun createSessionInternal(
+    private fun createSessionInternal(
         env: OrtEnvironment,
         modelPathForCache: String?,
         intraOpThreads: Int,
@@ -475,10 +475,10 @@ internal object OnnxRuntimeSupport {
         enableWebGpu: Boolean = false,
         context: Context? = null,
         modelKey: String = "",
-        noinline gpuVerifier: ((OrtSession) -> Boolean)? = null,
+        gpuVerifier: ((OrtSession) -> Boolean)? = null,
         enableQnnHtp: Boolean = false,
         qnnSymbolicDims: Map<String, Long> = emptyMap(),
-        noinline qnnVerifier: ((OrtSession) -> Boolean)? = null,
+        qnnVerifier: ((OrtSession) -> Boolean)? = null,
         qnnPerformanceMode: String = QNN_HTP_SUSTAINED_MODE,
         factory: (OrtSession.SessionOptions) -> OrtSession
     ): OrtSession {
@@ -521,12 +521,14 @@ internal object OnnxRuntimeSupport {
                         // first-run graph finalization compile time dramatically vs mode 3.
                         put("htp_graph_finalization_optimization_mode", "2")
                     }
+                    val minimalQnnOpts = buildMap {
+                        put("backend_path", htpBackendFile.absolutePath)
+                        if (!isQuantizedInt8) put("enable_htp_fp16_precision", "1")
+                    }
                     try {
-                        // Fast path: load previously compiled HTP context binary (~50 ms startup)
-                        val created = if (prevState == AcceleratorProbeState.VERIFIED_OK &&
-                            ctxFile != null && ctxFile.isFile && ctxFile.length() > 1024L
-                        ) {
-                            runCatching {
+                        fun tryOpenCachedContext(optsMap: Map<String, String>): OrtSession? {
+                            if (ctxFile == null || !ctxFile.isFile || ctxFile.length() <= 1024L) return null
+                            return runCatching {
                                 OrtSession.SessionOptions().use { opts ->
                                     configureSessionOptions(
                                         opts = opts,
@@ -536,55 +538,100 @@ internal object OnnxRuntimeSupport {
                                         hasStaticShape = true,
                                         minimizeMemory = minimizeMemory
                                     )
-                                    opts.addExecutionProvider(epDevices, qnnOpts)
+                                    opts.addExecutionProvider(epDevices, optsMap)
                                     env.createSession(ctxFile.absolutePath, opts)
                                 }
-                            }.getOrElse {
-                                runCatching { ctxFile.delete() }
-                                null
-                            }
-                        } else null
-
-                        val session = created ?: OrtSession.SessionOptions().use { opts ->
-                            configureSessionOptions(
-                                opts = opts,
-                                intraOpThreads = intraOpThreads,
-                                enableXnnpack = false,
-                                isQuantizedInt8 = isQuantizedInt8,
-                                hasStaticShape = true,
-                                minimizeMemory = minimizeMemory
-                            )
-                            for ((symName, symVal) in qnnSymbolicDims) {
-                                runCatching { opts.setSymbolicDimensionValue(symName, symVal) }
-                            }
-                            if (ctxFile != null) {
-                                runCatching { ctxFile.delete() }
-                                runCatching { opts.addConfigEntry("ep.context_enable", "1") }
-                                runCatching { opts.addConfigEntry("ep.context_embed_mode", "1") }
-                                runCatching { opts.addConfigEntry("ep.context_file_path", ctxFile.absolutePath) }
-                            }
-                            opts.addExecutionProvider(epDevices, qnnOpts)
-                            factory(opts)
+                            }.getOrNull()
                         }
 
-                        val verified = if (qnnVerifier != null && prevState == AcceleratorProbeState.UNTESTED) {
-                            runCatching { qnnVerifier(session) }.getOrDefault(false)
+                        fun compileFreshQnnSession(optsMap: Map<String, String>): OrtSession =
+                            OrtSession.SessionOptions().use { opts ->
+                                configureSessionOptions(
+                                    opts = opts,
+                                    intraOpThreads = intraOpThreads,
+                                    enableXnnpack = false,
+                                    isQuantizedInt8 = isQuantizedInt8,
+                                    hasStaticShape = true,
+                                    minimizeMemory = minimizeMemory
+                                )
+                                for ((symName, symVal) in qnnSymbolicDims) {
+                                    runCatching { opts.setSymbolicDimensionValue(symName, symVal) }
+                                }
+                                if (ctxFile != null) {
+                                    runCatching { ctxFile.delete() }
+                                    runCatching { opts.addConfigEntry("ep.context_enable", "1") }
+                                    runCatching { opts.addConfigEntry("ep.context_embed_mode", "1") }
+                                    runCatching { opts.addConfigEntry("ep.context_file_path", ctxFile.absolutePath) }
+                                }
+                                opts.addExecutionProvider(epDevices, optsMap)
+                                factory(opts)
+                            }
+
+                        // Fast path: load previously compiled HTP context binary (~50 ms startup)
+                        val created = if (prevState == AcceleratorProbeState.VERIFIED_OK &&
+                            ctxFile != null && ctxFile.isFile && ctxFile.length() > 1024L
+                        ) {
+                            tryOpenCachedContext(qnnOpts)
+                                ?: tryOpenCachedContext(minimalQnnOpts)
+                                ?: run {
+                                    runCatching { ctxFile.delete() }
+                                    null
+                                }
+                        } else null
+
+                        var session: OrtSession? = created
+                        var compiledRealQnnGraph = created != null || ctxFile == null
+                        if (session == null) {
+                            val primary = compileFreshQnnSession(qnnOpts)
+                            if (ctxFile == null || (ctxFile.isFile && ctxFile.length() > 1024L)) {
+                                session = primary
+                                compiledRealQnnGraph = true
+                            } else {
+                                // ORT silently falls back 100% to CPU without throwing when
+                                // QnnDevice_create fails (e.g. NPU scheduler rejecting custom
+                                // htp_performance_mode). Retry once with minimal options!
+                                runCatching { primary.close() }
+                                runCatching { ctxFile.delete() }
+                                val minimal = compileFreshQnnSession(minimalQnnOpts)
+                                if (ctxFile.isFile && ctxFile.length() > 1024L) {
+                                    session = minimal
+                                    compiledRealQnnGraph = true
+                                } else {
+                                    runCatching { minimal.close() }
+                                    runCatching { ctxFile.delete() }
+                                    compiledRealQnnGraph = false
+                                }
+                            }
+                        }
+
+                        val activeSession = session
+                        val verified = if (!compiledRealQnnGraph || activeSession == null) {
+                            false
+                        } else if (qnnVerifier != null && prevState == AcceleratorProbeState.UNTESTED) {
+                            runCatching { qnnVerifier(activeSession) }.getOrDefault(false)
                         } else {
                             true
                         }
-                        if (verified) {
+                        if (verified && activeSession != null) {
                             if (prevState != AcceleratorProbeState.VERIFIED_OK) {
                                 writeAcceleratorProbeStateSync(context, modelKey, QNN_HTP_BACKEND_TAG, AcceleratorProbeState.VERIFIED_OK, srcFileLen)
                             }
                             qnnHtpActive.set(true)
                             qnnHtpActiveModelKeys.add(modelKey)
                             Log.i(TAG, "Created verified Qualcomm QNN HTP NPU session for $modelKey")
-                            return session
+                            return activeSession
                         } else {
-                            runCatching { session.close() }
+                            runCatching { activeSession?.close() }
                             runCatching { ctxFile?.delete() }
                             writeAcceleratorProbeStateSync(context, modelKey, QNN_HTP_BACKEND_TAG, AcceleratorProbeState.BLOCKED, srcFileLen)
-                            Log.w(TAG, "QNN HTP verifier failed parity/speed check for $modelKey; falling back")
+                            Log.w(
+                                TAG,
+                                if (!compiledRealQnnGraph) {
+                                    "QNN HTP compiled 0 NPU nodes for $modelKey (silent CPU fallback); blocking QNN and falling back"
+                                } else {
+                                    "QNN HTP verifier failed parity/speed check for $modelKey; falling back"
+                                }
+                            )
                         }
                     } catch (err: Throwable) {
                         if (err is VirtualMachineError && err !is OutOfMemoryError) throw err
@@ -753,7 +800,8 @@ internal object OnnxRuntimeSupport {
         minCosine: Float = 0.995f,
         maxNormRelDiff: Float = 0.03f,
         requireSpeedup: Boolean = true,
-        maxSpeedRatio: Double = 0.90
+        maxSpeedRatio: Double = 0.90,
+        minimizeMemory: Boolean = false
     ): Boolean {
         val warmGpu = runCatching { extractVector(gpuSession) }.getOrNull() ?: return false
         if (warmGpu.isEmpty()) return false
@@ -773,7 +821,7 @@ internal object OnnxRuntimeSupport {
                     intraOpThreads = optimalInferenceThreads(),
                     enableXnnpack = false,
                     isQuantizedInt8 = isQuantizedInt8,
-                    minimizeMemory = true
+                    minimizeMemory = minimizeMemory
                 )
                 env.createSession(modelPath, opts).use { cpuSession ->
                     if (requireSpeedup) {
@@ -822,7 +870,8 @@ internal object OnnxRuntimeSupport {
         isQuantizedInt8: Boolean = false,
         minCosine: Float = 0.995f,
         maxNormRelDiff: Float = 0.03f,
-        maxSpeedRatio: Double = 0.90
+        maxSpeedRatio: Double = 0.90,
+        minimizeMemory: Boolean = false
     ): Boolean {
         // Warmup + 2 timed runs on QNN HTP
         val warmupAccel = runCatching { extractVector(accelSession) }.getOrNull() ?: return false
@@ -842,7 +891,7 @@ internal object OnnxRuntimeSupport {
                     intraOpThreads = optimalInferenceThreads(),
                     enableXnnpack = false,
                     isQuantizedInt8 = isQuantizedInt8,
-                    minimizeMemory = true
+                    minimizeMemory = minimizeMemory
                 )
                 env.createSession(modelPath, opts).use { cpuSession ->
                     extractVector(cpuSession) ?: return@use null
