@@ -584,10 +584,32 @@ object PetRecognitionEngine {
         ) {
             return true
         }
-        val animalMass = wholeAnimal?.animalMass ?: 0f
-        if (animalMass >= 0.12f) return true
-        // When people are in the photo (e.g. holding a bunny or cat), even a modest 7% animal mass triggers localization!
-        if (humanFaceCount >= 1 && animalMass >= 0.07f) return true
+        // Sum ONLY ImageNet mass from enabled domestic pet groups so wild birds, insects, fish,
+        // reptiles, underwater scenes, and zoo wildlife never waste 3-5 multi-crop evaluations!
+        val enabledPetMass = if (wholeAnimal == null) 0f else {
+            var m = 0f
+            if (PetSpecies.DOG in enabledSpecies) m += wholeAnimal.massOf(AnimalTaxonomy.Group.DOG)
+            if (PetSpecies.CAT in enabledSpecies) m += wholeAnimal.massOf(AnimalTaxonomy.Group.CAT)
+            if (PetSpecies.RABBIT in enabledSpecies) m += wholeAnimal.massOf(AnimalTaxonomy.Group.RABBIT)
+            if (PetSpecies.GUINEA_PIG in enabledSpecies || PetSpecies.SMALL_PET in enabledSpecies) {
+                m += wholeAnimal.massOf(AnimalTaxonomy.Group.RODENT)
+            }
+            if (PetSpecies.BIRD in enabledSpecies) m += wholeAnimal.massOf(AnimalTaxonomy.Group.BIRD)
+            if (allowHorse) m += wholeAnimal.massOf(AnimalTaxonomy.Group.HORSE)
+            if (allowReptile) m += wholeAnimal.massOf(AnimalTaxonomy.Group.REPTILE)
+            // Keep minor confusable furry mammal bleed (e.g. Husky/Shiba/fluffy cat) when at least
+            // 4% enabled domestic mass already exists.
+            if (m >= 0.04f && (PetSpecies.DOG in enabledSpecies || PetSpecies.CAT in enabledSpecies ||
+                    PetSpecies.RABBIT in enabledSpecies || PetSpecies.GUINEA_PIG in enabledSpecies ||
+                    PetSpecies.SMALL_PET in enabledSpecies)
+            ) {
+                m += wholeAnimal.wildCanineOrFoxMass * 0.5f + wholeAnimal.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) * 0.5f
+            }
+            m
+        }
+        if (enabledPetMass >= 0.12f) return true
+        // When people are in the photo (e.g. holding a bunny or cat), even a modest 7% enabled pet mass triggers localization!
+        if (humanFaceCount >= 1 && enabledPetMass >= 0.07f) return true
         return false
     }
 

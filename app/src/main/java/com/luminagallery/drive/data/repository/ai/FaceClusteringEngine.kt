@@ -10728,8 +10728,21 @@ object FaceClusteringEngine {
                     if (targetSampleCount <= 1) INFANT_SINGLETON_MATCH_THRESHOLD else INFANT_CLUSTER_MATCH_THRESHOLD
                 }
             (faceAgeBand == FaceAgeBand.YOUNG_CHILD && targetAgeBand == FaceAgeBand.STANDARD && targetSampleCount >= 2) ||
-                (faceAgeBand == FaceAgeBand.STANDARD && targetAgeBand == FaceAgeBand.YOUNG_CHILD && targetSampleCount >= 2) ->
-                if (arcFace) ARCFACE_ADULT_CHILD_CROSS_THRESHOLD else ADULT_CHILD_CROSS_THRESHOLD
+                (faceAgeBand == FaceAgeBand.STANDARD && targetAgeBand == FaceAgeBand.YOUNG_CHILD && targetSampleCount >= 2) -> {
+                val sameEraCrossBand = photoEpochMs > 0L &&
+                    (targetMinEpochMs > 0L || targetMaxEpochMs > 0L) &&
+                    isTemporalSpanCompatible(
+                        photoEpochMs = photoEpochMs,
+                        clusterMinEpochMs = targetMinEpochMs,
+                        clusterMaxEpochMs = targetMaxEpochMs,
+                        maxSpanMs = CHILD_MAX_AUTO_MATCH_SPAN_MS
+                    )
+                when {
+                    arcFace && sameEraCrossBand -> 0.62f
+                    arcFace -> ARCFACE_ADULT_CHILD_CROSS_THRESHOLD
+                    else -> ADULT_CHILD_CROSS_THRESHOLD
+                }
+            }
             faceAgeBand == FaceAgeBand.YOUNG_CHILD || targetAgeBand == FaceAgeBand.YOUNG_CHILD ->
                 if (arcFace) {
                     if (targetSampleCount <= 1) ARCFACE_CHILD_SINGLETON_MATCH_THRESHOLD else ARCFACE_CHILD_CLUSTER_MATCH_THRESHOLD
@@ -12812,7 +12825,7 @@ object FaceClusteringEngine {
                     val hasLinkedChild = stdC.prototypes.any {
                         it.ageBand == FaceAgeBand.YOUNG_CHILD && it.embedding.isNotEmpty()
                     }
-                    val allowedCross = hasLinkedChild || (a.sampleCount == 1 && b.sampleCount == 1)
+                    val allowedCross = hasLinkedChild || (a.sampleCount == 1 && b.sampleCount == 1) || sim >= 0.76f
                     allowedCross &&
                         a.minPhotoEpochMs > 0L && b.minPhotoEpochMs > 0L &&
                         areClusterTimeSpansCompatible(
@@ -15020,9 +15033,12 @@ object FaceClusteringEngine {
                     continue
                 }
 
+                val bothEstablishedAdults = !oneInfant && !oneChild &&
+                    a.sampleCount >= 4 && b.sampleCount >= 4 && sharedFamily == 0
                 val minStandardSuggest = when {
                     oneInfant -> infantSuggestMin
                     oneChild -> childSuggestMin
+                    bothEstablishedAdults -> standardSuggestMin + (if (arcFace) 0.04f else 0.03f)
                     else -> standardSuggestMin
                 }
                 val companionContextCeiling = if (arcFace) 0.50f else 0.62f
@@ -20033,6 +20049,23 @@ object FaceClusteringEngine {
                 c.qualityScore < 0.60f ||
                     (c.photoMaxFaceRelWidth > 0f && relW < c.photoMaxFaceRelWidth * 0.60f)
                 )
+            // Protect unmistakable foreground subjects even when flagged no-drift (e.g. a crisp
+            // small-group / solo portrait or mildly border-grazing posed friend), plus front-row
+            // small-group ride/dark-room subjects (1..4 active faces, roleProb >= 0.90) while
+            // keeping 5+ person crowd/parade bystanders strictly eligible for demotion!
+            val isStrongForegroundNonCrowd = !c.isCrowdOrStageOrVenueScene &&
+                !isSmallBorderSliver && (
+                (c.roleProb >= 0.84f && c.qualityScore >= 0.55f && relW >= 0.055f) ||
+                    (c.photoActiveFaceCount == 1 && relW >= 0.12f && c.qualityScore >= 0.52f && c.roleProb >= 0.65f)
+                )
+            if (isStrongForegroundNonCrowd) continue
+            val isUnmistakableSmallGroupSubject = !c.isDegradedNoDrift &&
+                !isSmallBorderSliver &&
+                c.roleProb >= 0.90f &&
+                c.photoActiveFaceCount in 1..4 &&
+                relW >= 0.060f &&
+                (c.photoMaxFaceRelWidth <= 0f || relW >= c.photoMaxFaceRelWidth * 0.65f)
+            if (isUnmistakableSmallGroupSubject) continue
             val isCrispForegroundSoloPortrait = c.photoActiveFaceCount == 1 &&
                 !c.isDegradedNoDrift &&
                 !c.isCrowdOrStageOrVenueScene &&
@@ -20986,7 +21019,7 @@ object FaceClusteringEngine {
                 it.centroid.size == ARCFACE_EMBEDDING_DIM
         }
         val adults = allHumans.filter { it.ageBand == FaceAgeBand.STANDARD && it.sampleCount >= 4 }
-        val smallChildren = allHumans.filter { it.ageBand == FaceAgeBand.YOUNG_CHILD && it.sampleCount in 1..3 }
+        val smallChildren = allHumans.filter { it.ageBand == FaceAgeBand.YOUNG_CHILD && it.sampleCount in 1..10 }
         if (adults.isEmpty() || smallChildren.isEmpty() || maxCandidates <= 0) return emptyList()
         val out = ArrayList<LvFaceYouthConsolidationCandidate>()
         for (child in smallChildren) {
@@ -21014,7 +21047,8 @@ object FaceClusteringEngine {
             val adult = bestAdult ?: continue
             if (focusPersonId != null && child.personId != focusPersonId && adult.personId != focusPersonId) continue
             val pairDelta = pairYouthCosineDelta(adult.centroid.size, adult.embeddingModelVersion, child.embeddingModelVersion)
-            if (bestSim < 0.42f + pairDelta || bestSim - secondSim < 0.085f) continue
+            val minSimForChildCount = if (child.sampleCount <= 3) 0.42f + pairDelta else 0.64f + pairDelta
+            if (bestSim < minSimForChildCount || bestSim - secondSim < 0.085f) continue
             if (child.isNamed && adult.isNamed) continue
             if (isRejectedPair(adult, child, rejectedPairs)) continue
             if (child.personId in adult.cannotLinkPersonIds || adult.personId in child.cannotLinkPersonIds) continue
@@ -21070,6 +21104,38 @@ object FaceClusteringEngine {
         }
         if (lvFaceSim >= 0.56f && consensus >= 0.535f) return true
         return (hasSameOutingDeepBody || sharedCompanions >= 2) && lvFaceSim >= 0.52f && consensus >= 0.510f
+    }
+
+    /**
+     * Detects when two detections in the same photo are almost certainly a person holding up their
+     * own ID card / passport / phone screen photo (tiny body-less face < 28% the width of a large
+     * foreground portrait) or a near-identical depiction/mirror duplicate (`cos >= 0.78`), so
+     * same-photo `cannotLink` and mutual hard-negative mining never poison the person's own cluster!
+     */
+    internal fun isLikelyHeldPhotoOrIdCardSelfPair(
+        widthA: Float,
+        yoloScoreA: Float,
+        personHeightA: Float,
+        embeddingA: FloatArray,
+        widthB: Float,
+        yoloScoreB: Float,
+        personHeightB: Float,
+        embeddingB: FloatArray
+    ): Boolean {
+        val (largeW, smallW, smallYolo, smallPersonH) = if (widthA >= widthB) {
+            listOf(widthA, widthB, yoloScoreB, personHeightB)
+        } else {
+            listOf(widthB, widthA, yoloScoreA, personHeightA)
+        }
+        val pairCos = if (embeddingA.size == embeddingB.size && isArcFace512(embeddingA.size)) {
+            cosineSimilarity(embeddingA, embeddingB)
+        } else -1f
+        if (pairCos >= 0.78f) return true
+        return largeW >= 0.22f &&
+            smallYolo < 0.20f &&
+            smallPersonH < 0.10f &&
+            smallW <= largeW * 0.28f &&
+            (pairCos < 0f || pairCos >= 0.36f)
     }
 
     /** Unmatched salient YOLO11-seg person in a photo (e.g. back of head / turned away at sunset). */

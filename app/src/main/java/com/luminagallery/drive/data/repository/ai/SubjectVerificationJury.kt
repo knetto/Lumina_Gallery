@@ -317,7 +317,8 @@ internal object SubjectVerificationJury {
         isConfirmedLargePosedGroupPeer: Boolean = false,
         dualDetectorCorroborated: Boolean = false,
         isInFocusRelativeToSoftPhoto: Boolean = false,
-        aiSubjectSaliency: Float = -1f
+        aiSubjectSaliency: Float = -1f,
+        nonFaceObjectScore: Float = Float.NaN
     ): Boolean {
         if (isMaskedOrHeavilyOccluded || landmarkCompletenessCount < 4) return false
         // Branch 1: existing exact peace-sign / hand-near-cheek guard (unchanged thresholds)
@@ -355,6 +356,27 @@ internal object SubjectVerificationJury {
             clearFaceOccProb >= 0.50f &&
             dominantOccProb <= 0.28f &&
             clearFaceOccProb >= dominantOccProb * 2.0f
+        ) {
+            return true
+        }
+        // Branch 2c: partially occluded living foreground human (e.g. holding a phone during a
+        // mirror selfie, brushing teeth, drinking from a cup, or resting a hand near mouth) where
+        // the foreground object slightly lifts nonFaceObjectScore over tightRealHumanScore despite
+        // overwhelming real-human consensus (real >= 0.86, topNonHuman <= 0.08), BOTH neural and
+        // ML Kit face detectors corroborating >= 4 landmarks, and a strong YOLO standing body.
+        val nfoMarginSafe = !nonFaceObjectScore.isFinite() ||
+            (nonFaceObjectScore - tightRealHumanScore) <= 0.015f
+        if (dualDetectorCorroborated &&
+            scrfdConfidence >= 0.72f &&
+            yoloPersonScore >= 0.80f &&
+            matchedPersonHeight >= 0.30f &&
+            realHumanProb >= 0.86f &&
+            topNonHumanProb <= 0.08f &&
+            dominantOccProb >= 0.25f &&
+            clearFaceOccProb >= 0.45f &&
+            clearFaceOccProb > dominantOccProb &&
+            tightRealHumanScore >= 0.068f &&
+            nfoMarginSafe
         ) {
             return true
         }
@@ -636,9 +658,21 @@ internal object SubjectVerificationJury {
         }
         var tightInherentWin: FaceConcept? = null
         var tightInherentWinProb = 0f
+        val wideRealForTightGuard = pWide?.get(FaceConcept.REAL_HUMAN.ordinal) ?: 0f
+        val tightRealRawForGuard = validTight?.get(FaceConcept.REAL_HUMAN.ordinal) ?: Float.NEGATIVE_INFINITY
+        val protectCorroboratedRealCloseUpFromStyleSpike = hasStrongLivingCorroboration &&
+            !isDepthFlatPlane &&
+            real >= 0.70f &&
+            wideRealForTightGuard >= 0.85f &&
+            (!tightRealRawForGuard.isFinite() || tightRealRawForGuard >= 0.095f)
         if (pTight != null) {
             val tightReal = pTight[FaceConcept.REAL_HUMAN.ordinal]
             for (c in INHERENT_NON_HUMAN_FACE_CONCEPTS) {
+                if (protectCorroboratedRealCloseUpFromStyleSpike &&
+                    (c == FaceConcept.CARTOON || c == FaceConcept.ILLUSTRATION)
+                ) {
+                    continue
+                }
                 val cp = pTight[c.ordinal]
                 if (cp >= FACE_TIGHT_INHERENT_WIN_PROB && (cp - tightReal) >= FACE_TIGHT_INHERENT_WIN_MARGIN && cp > tightInherentWinProb) {
                     tightInherentWin = c
@@ -690,6 +724,17 @@ internal object SubjectVerificationJury {
     private val SMALL_MAMMAL_MIMIC_WILD_LABELS = setOf(
         "Squirrel", "Prairie Dog", "Hedgehog", "Beaver", "Capybara", "Wombat", "Ferret"
     )
+    /**
+     * Small furry wildlife whose top-down/curled silhouettes resemble a sleeping tabby cat or
+     * curled dog in a laundry basket, blanket, or pet bed. When BOTH YOLO and ImageNet/ML Kit
+     * confirm an indoor cat/dog with zero zoo/wildlife cues, require decisive dual-view agreement
+     * (matching breed-mimic rigor) instead of vetoing on a tiny single-view cosine blip!
+     */
+    private val INDOOR_CURLED_FUR_MIMIC_LABELS = setOf(
+        "Sloth", "Hedgehog", "Beaver", "Wombat", "Skunk", "Otter",
+        "Badger", "Squirrel", "Raccoon", "Capybara", "Prairie Dog",
+        "Ferret", "Marten", "Weasel", "Mongoose"
+    )
     private val PRIMATE_TAGGER_LABELS = setOf("Monkey", "Lemur", "Gorilla")
 
     private fun mimicSetFor(claimed: PetConcept): Set<String> = when (claimed) {
@@ -719,12 +764,18 @@ internal object SubjectVerificationJury {
      */
     fun evaluateWildAnimalRivalVeto(
         claimed: PetConcept,
-        evidence: WildRivalEvidence?
+        evidence: WildRivalEvidence?,
+        strongDualDetectorConfirmation: Boolean = false,
+        hasLivestockOrZooInScene: Boolean = false
     ): String? {
         if (evidence == null || !claimed.isDomesticPet) return null
         val sigLip = evidence.isSigLip2
         val minCos = if (sigLip) 0.088f else 0.225f
-        val mimics = mimicSetFor(claimed)
+        val baseMimics = mimicSetFor(claimed)
+        val allowIndoorCurledFurMimic = strongDualDetectorConfirmation &&
+            !hasLivestockOrZooInScene &&
+            (claimed == PetConcept.CAT || claimed == PetConcept.DOG)
+        val mimics = if (allowIndoorCurledFurMimic) baseMimics + INDOOR_CURLED_FUR_MIMIC_LABELS else baseMimics
 
         val hasTight = evidence.tightRivalLabel != null &&
             evidence.tightRivalCos.isFinite() && evidence.tightClaimedCos.isFinite()
@@ -822,7 +873,12 @@ internal object SubjectVerificationJury {
                 reason = "printed-or-screen"
             )
         }
-        val wildRivalReason = evaluateWildAnimalRivalVeto(claimed, wildRival)
+        val wildRivalReason = evaluateWildAnimalRivalVeto(
+            claimed = claimed,
+            evidence = wildRival,
+            strongDualDetectorConfirmation = strongDualDetectorConfirmation,
+            hasLivestockOrZooInScene = hasLivestockOrZooInScene
+        )
         if (wildRivalReason != null) {
             val lbl = wildRivalReason.removePrefix("wild-rival-wide-").removePrefix("wild-rival-")
             return PetVerdict(
@@ -1216,7 +1272,12 @@ internal object SubjectVerificationJury {
         if (hasLivestockOrZooInScene || isDepthFlatPlane) return null
         if (!rawVerdict.isClutterOnlyRejection) return null
         if (claimed != PetConcept.CAT && claimed != PetConcept.DOG) return null
-        val wildRivalReason = evaluateWildAnimalRivalVeto(claimed, wildRival)
+        val wildRivalReason = evaluateWildAnimalRivalVeto(
+            claimed = claimed,
+            evidence = wildRival,
+            strongDualDetectorConfirmation = strongDualDetectorConfirmation,
+            hasLivestockOrZooInScene = hasLivestockOrZooInScene
+        )
         if (wildRivalReason != null) {
             val lbl = wildRivalReason.removePrefix("wild-rival-wide-").removePrefix("wild-rival-")
             return PetVerdict(
@@ -1408,8 +1469,13 @@ internal object SubjectVerificationJury {
                     detectorCorroboratesClaimed && claimed == PetRecognitionEngine.PetSpecies.DOG -> 0.010f
                     else -> 0.007f
                 }
-                if (winnerP >= 0.28f && winnerShare >= 0.62f && effectiveMargin >= 0.26f &&
-                    winnerP >= rivalP * ratioFloor &&
+                val dualViewCrushingCatOverDog = claimed == PetRecognitionEngine.PetSpecies.DOG &&
+                    bothViewsAgreeWithWinner && tightTop != null && wideTop != null &&
+                    winnerP >= 0.40f && winnerShare >= 0.56f && effectiveMargin >= 0.30f &&
+                    winnerP >= rivalP * 3.0f && winnerP >= claimedP * 4.0f
+                if ((dualViewCrushingCatOverDog ||
+                        (winnerP >= 0.28f && winnerShare >= 0.62f && effectiveMargin >= 0.26f &&
+                            winnerP >= rivalP * ratioFloor)) &&
                     (rawRunnerMargin == null || rawRunnerMargin >= minRaw) &&
                     (rawClaimedMargin == null || rawClaimedMargin >= minRaw)
                 ) {

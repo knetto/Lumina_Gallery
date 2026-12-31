@@ -2303,6 +2303,7 @@ class SmartRecognitionManager(
         ignoreChargingRequirement: Boolean = false,
         bypassScanPause: Boolean = false,
         allowChargingLibrarySeed: Boolean = true,
+        isMidScanRollingPass: Boolean = false,
         shouldStop: () -> Boolean = { false },
         onProgressUpdate: (suspend (reviewed: Int, total: Int, statusText: String) -> Unit)? = null
     ): QwenPassStats = withContext(Dispatchers.IO) {
@@ -3123,9 +3124,11 @@ class SmartRecognitionManager(
             if (rescuedFaces > 0 || vetoedFaces > 0) {
                 bumpReviewAuditMutationEpoch()
                 runCatching { reconcileSavedPersonMemoriesLocked() }
-                runCatching { consolidateSplitClusters() }
+                runCatching { consolidateSplitClusters(isPeriodicMidScanPass = isMidScanRollingPass) }
                 runCatching { promoteBackgroundMatchesForRecurringPeople() }
-                runCatching { demoteUncorroboratedSingleShotBystanders() }
+                if (!isMidScanRollingPass) {
+                    runCatching { demoteUncorroboratedSingleShotBystanders() }
+                }
             }
 
             val stats = qwenPassStats(
@@ -8823,6 +8826,7 @@ class SmartRecognitionManager(
                                             ignoreChargingRequirement = !preferencesManager.latestPreferences.qwenChargingOnly,
                                             bypassScanPause = false,
                                             allowChargingLibrarySeed = false,
+                                            isMidScanRollingPass = true,
                                             shouldStop = shouldStop,
                                             onProgressUpdate = { _, _, qStatus ->
                                                 emitActiveProgressIfAllowed(
@@ -16266,7 +16270,8 @@ class SmartRecognitionManager(
             isConfirmedLargePosedGroupPeer = isConfirmedLargePosedGroupPeer,
             dualDetectorCorroborated = cand.corroborated,
             isInFocusRelativeToSoftPhoto = juryInFocusSoftPhoto,
-            aiSubjectSaliency = aiSubjectSaliency
+            aiSubjectSaliency = aiSubjectSaliency,
+            nonFaceObjectScore = juryEval.nonFaceObjectScore
         )
         val nonFaceObjectVeto = !verdict.reject &&
             SubjectVerificationJury.isNonFaceObjectPareidolia(
@@ -18309,6 +18314,18 @@ class SmartRecognitionManager(
                         inp.edgeAcuityScore >= 20.0f &&
                         inp.sharpnessScore >= 8.5f &&
                         inp.absEulerY <= 30f
+                    // A close-up face filling >= 25% of the entire photo width in a 1-3 person
+                    // non-crowd shot (e.g. dimly/purple-lit intimate selfie where U2Net saliency
+                    // dips) can physically NEVER be a distant background bystander!
+                    val isDominantCloseupFace = preSrsInputs.size in 1..3 &&
+                        crowdM < 0f &&
+                        !isAnonymousCrowdSceneCue &&
+                        !isStagePerformerSceneCue &&
+                        inp.box.width >= 0.25f &&
+                        inp.absEulerY <= 38f &&
+                        inp.rawFeatureNorm >= 18.0f &&
+                        inp.sharpnessScore >= 10.0f &&
+                        (pf == null || pf.juryRealHumanProb < 0f || pf.juryRealHumanProb >= 0.65f)
                     val stagePerformerVeto = isStagePerformerSceneCue &&
                         curDec.tier == FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT &&
                         inp.box.width < 0.075f &&
@@ -18329,6 +18346,7 @@ class SmartRecognitionManager(
                         !inp.ageBand.isYouth &&
                         !isStandingFullBodyCoSubject &&
                         !isSalientForegroundSelfiePeer &&
+                        !isDominantCloseupFace &&
                         !(curDec.isPosedGroupMember && crowdM < 0.015f) &&
                         inp.knownCompanionPrior < 0.75f &&
                         curDec.tier == FaceClusteringEngine.FaceSalienceTier.PRIMARY_SUBJECT &&
@@ -19828,12 +19846,36 @@ class SmartRecognitionManager(
             )
         }
         // Record live same-photo Cannot-Link co-occurrences ONLY among confident non-no-drift faces
-        // (skip verified multi-panel grid collages where the same person routinely appears in multiple panels!)
+        // (skip verified multi-panel grid collages AND held ID-card / passport / self-depiction pairs
+        // so holding up your own ID card never poisons your cluster with cannotLink or hard negatives!)
+        val largestAssignedFaceByPersonId = HashMap<String, PreparedPhotoFace>(prepared.size)
+        for (pf in prepared) {
+            val pid = assignedPersonByFaceIdx[pf.faceIndex] ?: continue
+            val prev = largestAssignedFaceByPersonId[pid]
+            if (prev == null || pf.box.width > prev.box.width) largestAssignedFaceByPersonId[pid] = pf
+        }
         if (!isGridCollagePhoto && confidentPhotoPersonIds.size >= 2) {
             for (pidA in confidentPhotoPersonIds) {
                 val stA = clusters[pidA] ?: continue
+                val pfA = largestAssignedFaceByPersonId[pidA]
                 for (pidB in confidentPhotoPersonIds) {
-                    if (pidA != pidB) stA.cannotLinkPersonIds.add(pidB)
+                    if (pidA == pidB) continue
+                    val pfB = largestAssignedFaceByPersonId[pidB]
+                    if (pfA != null && pfB != null &&
+                        FaceClusteringEngine.isLikelyHeldPhotoOrIdCardSelfPair(
+                            widthA = pfA.box.width,
+                            yoloScoreA = pfA.yoloPersonScore,
+                            personHeightA = pfA.matchedPersonHeight,
+                            embeddingA = pfA.embedding,
+                            widthB = pfB.box.width,
+                            yoloScoreB = pfB.yoloPersonScore,
+                            personHeightB = pfB.matchedPersonHeight,
+                            embeddingB = pfB.embedding
+                        )
+                    ) {
+                        continue
+                    }
+                    stA.cannotLinkPersonIds.add(pidB)
                 }
             }
         }
@@ -19871,6 +19913,19 @@ class SmartRecognitionManager(
                     val pidA = stA.entity.personId
                     val pidB = stB.entity.personId
                     if (pidA == pidB) continue
+                    if (FaceClusteringEngine.isLikelyHeldPhotoOrIdCardSelfPair(
+                            widthA = pfA.box.width,
+                            yoloScoreA = pfA.yoloPersonScore,
+                            personHeightA = pfA.matchedPersonHeight,
+                            embeddingA = pfA.embedding,
+                            widthB = pfB.box.width,
+                            yoloScoreB = pfB.yoloPersonScore,
+                            personHeightB = pfB.matchedPersonHeight,
+                            embeddingB = pfB.embedding
+                        )
+                    ) {
+                        continue
+                    }
                     stA.cannotLinkPersonIds.add(pidB)
                     stB.cannotLinkPersonIds.add(pidA)
                     if (pfA.quality >= 0.55f && pfB.quality >= 0.55f &&
@@ -41176,17 +41231,22 @@ class SmartRecognitionManager(
             val highNormBypass = rawFeatureNorm >= 21.0f &&
                 box.width >= 0.028f &&
                 box.height >= 0.028f
+            val veryHighNormBacklitBypass = rawFeatureNorm >= 22.0f &&
+                verifiedFaceMinSidePx >= 48f &&
+                box.width >= 0.026f &&
+                box.height >= 0.026f
             val crispFeatureNormBypass = rawFeatureNorm >= 19.5f &&
                 box.width >= 0.040f &&
                 box.height >= 0.040f
             val minSharpness = when {
                 darkSceneHighNormBypass -> 1.8f
-                highNormBypass -> 4.8f
+                highNormBypass || veryHighNormBacklitBypass -> 4.8f
                 crispFeatureNormBypass -> 7.5f
                 else -> 10.5f
             }
             val minEdge = when {
                 darkSceneHighNormBypass -> 3.8f
+                veryHighNormBacklitBypass -> 10.0f
                 highNormBypass -> 12.0f
                 crispFeatureNormBypass -> 16f
                 else -> 22f
