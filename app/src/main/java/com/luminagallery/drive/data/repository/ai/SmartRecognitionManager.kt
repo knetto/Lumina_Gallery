@@ -3482,11 +3482,13 @@ class SmartRecognitionManager(
 
                 val bgIdForGuard = bgRow?.bgFaceId ?: ev.bgFaceId
                 val isAnonOrMaskedBg = bgIdForGuard != null &&
-                    (bgIdForGuard.contains("_bg_crowd_") || bgIdForGuard.contains("_bg_masked_"))
-                // Belt-and-suspenders structural guard: Pass-1 `_bg_crowd_` / `_bg_masked_`
-                // spectators must NEVER birth brand-new 1-photo unnamed stranger clusters via
+                    (bgIdForGuard.contains("_bg_crowd_") ||
+                        bgIdForGuard.contains("_bg_masked_") ||
+                        isSparseGate1BackgroundFaceId(bgIdForGuard))
+                // Belt-and-suspenders structural guard: Pass-1 `_bg_crowd_` / `_bg_masked_` /
+                // Gate-1 `_bg_sparse_` sightings must NEVER birth brand-new unnamed clusters via
                 // Qwen Pass-2, and may only attach to an existing cluster that satisfies the
-                // established/known anonymous-crowd promotion policy!
+                // established/known promotion policy!
                 if (isAnonOrMaskedBg) {
                     val matchedCand = match?.personId?.let { mpId ->
                         humanCandidates.firstOrNull { it.personId == mpId }
@@ -3494,6 +3496,17 @@ class SmartRecognitionManager(
                     if (matchedCand == null || !isAnonymousCrowdPromotionAllowed(bgIdForGuard, matchedCand)) {
                         continue
                     }
+                }
+                if (match == null &&
+                    sourceBitmap != null &&
+                    !sourceBitmap.isRecycled &&
+                    semanticSearchEngine.isAvailable &&
+                    semanticSearchEngine.isBackOfHeadHairCrop(sourceBitmap, targetBox)
+                ) {
+                    bgRow?.bgFaceId?.let { badBgId ->
+                        runCatching { smartDao.deleteBackgroundFaceMemoriesByIds(listOf(badBgId)) }
+                    }
+                    continue
                 }
 
                 val promotedFaceId = "${itemId}_vlmr_${ev.faceIndex}_${UUID.randomUUID().toString().take(6)}"
@@ -13048,6 +13061,8 @@ class SmartRecognitionManager(
         val smallFaceJuryCorroborated: Boolean = false,
         val usedSmallFaceJuryRecovery: Boolean = false,
         val isBackOfHeadHair: Boolean = false,
+        val isStrongBackOfHeadHair: Boolean = false,
+        val clearFaceOccProb: Float = -1f,
         val isMaskedOrHeavilyOccluded: Boolean = false,
         val occlusionDominantProb: Float = 0f,
         val jurySemanticVec: FloatArray? = null,
@@ -14059,7 +14074,7 @@ class SmartRecognitionManager(
             (c.scrfdConfidence ?: 0.5f) * minOf(c.width, c.height)
         }
         val sparseScenePersonCount = activeScene?.persons?.count { it.score >= 0.30f } ?: 0
-        val sparseBgPrefix = if (sparseScenePersonCount >= 5) "_bg_crowd_" else "_bg"
+        val sparseBgPrefix = if (sparseScenePersonCount >= 5) "_bg_crowd_sparse_" else "_bg_sparse_"
         val maxSparseToSave = if (sparseScenePersonCount >= 5) 3 else 2
         var saved = 0
         for ((idx, cand) in prioritized) {
@@ -14081,6 +14096,14 @@ class SmartRecognitionManager(
                     isUpsideDown = kotlin.math.abs(cand.eulerZ) > 110f
                 )
             ) continue
+            // Never archive backs of heads / hair-only detections into background_face_memory:
+            // featureless hair crops collapse onto one hub vector in 512-d space across unrelated people!
+            if (semanticSearchEngine.isAvailable && semanticSearchEngine.isBackOfHeadHairCrop(bitmap, candBox)) {
+                emitTrace {
+                    "BG_MEM_SKIP idx=$idx reason=backOfHead box=[${"%.2f".format(Locale.US, candBox.left)},${"%.2f".format(Locale.US, candBox.top)},${"%.2f".format(Locale.US, candBox.right)},${"%.2f".format(Locale.US, candBox.bottom)}] px=${cand.width.toInt()}x${cand.height.toInt()}"
+                }
+                continue
+            }
             val localDetail = decodeLocalDetail(item, bitmap, candBox, padding = 0.75f)
             val embResult = if (localDetail != null) {
                 try {
@@ -14095,7 +14118,8 @@ class SmartRecognitionManager(
             } else {
                 faceEngine.computeEmbeddingWithNorm(bitmap, cand, enhancedMultiScaleTta = true)
             }
-            if (embResult == null || embResult.embedding.isEmpty() || embResult.rawFeatureNorm < 10.0f) {
+            val minSparseNorm = if (embResult?.isFlagshipR50 == true) 14.0f else 10.0f
+            if (embResult == null || embResult.embedding.isEmpty() || embResult.rawFeatureNorm < minSparseNorm) {
                 emitTrace {
                     "BG_MEM_SKIP idx=$idx reason=lowNorm norm=${"%.1f".format(Locale.US, embResult?.rawFeatureNorm ?: -1f)} px=${cand.width.toInt()}x${cand.height.toInt()}"
                 }
@@ -15175,9 +15199,29 @@ class SmartRecognitionManager(
                     juryGate.updatedDepthMap?.let { depthSubjectMap = it }
                     juryGate.updatedDepthFlatMetrics?.let { depthFlatMetrics = it }
                     rejectedDepictionsDelta += juryGate.rejectedDepictionsDelta
-                    if (juryGate.rejected || (!knownNamedOnlyMaskedBypass && !juryGate.forceKnownNamedOnlyMatch && (cand.scrfdConfidence ?: 0f) < 0.65f && !cand.corroborated && juryGate.isBackOfHeadHair)) {
-                        if (!juryGate.rejected && juryGate.isBackOfHeadHair) {
-                            emitTrace { "G2_DROP idx=$idx reason=backOfHead box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}]" }
+                    val dropBackOfHeadAtGate2 = !juryGate.rejected && shouldDropBackOfHeadAtGate2(
+                        isUserExplicitAnchor = isUserExplicitAnchor,
+                        knownNamedOnlyMaskedBypass = knownNamedOnlyMaskedBypass,
+                        forceKnownNamedOnlyMatch = juryGate.forceKnownNamedOnlyMatch,
+                        isBackOfHeadHair = juryGate.isBackOfHeadHair,
+                        isStrongBackOfHeadHair = juryGate.isStrongBackOfHeadHair,
+                        isHairOnlyCrop = isHairOnlyCrop,
+                        isHairWithoutStrictFacialFeatures = SmartObjectVocabulary.isHairWithoutStrictFacialFeatures(cropMlLabels),
+                        hasStrictFacialFeature = SmartObjectVocabulary.hasStrictFacialFeatureLabel(cropMlLabels),
+                        scrfdConfidence = cand.scrfdConfidence ?: 0f,
+                        corroborated = cand.corroborated,
+                        detectedByMlKit = cand.detectedByMlKit,
+                        absEulerY = kotlin.math.abs(cand.eulerY),
+                        juryRealHumanProb = juryGate.juryRealHumanProb,
+                        clearFaceOccProb = juryGate.clearFaceOccProb
+                    )
+                    if (juryGate.rejected || dropBackOfHeadAtGate2) {
+                        if (dropBackOfHeadAtGate2) {
+                            emitTrace {
+                                "G2_DROP idx=$idx reason=backOfHead box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] " +
+                                    "scrfd=${"%.2f".format(Locale.US, cand.scrfdConfidence ?: -1f)} yaw=${"%.1f".format(Locale.US, cand.eulerY)} " +
+                                    "real=${"%.2f".format(Locale.US, juryGate.juryRealHumanProb)} strong=${juryGate.isStrongBackOfHeadHair}"
+                            }
                         }
                         return if (juryGate.keepDepictedFallback) {
                             dropped(keepForDepictedIdentityMatch())
@@ -16593,6 +16637,8 @@ class SmartRecognitionManager(
             smallFaceJuryCorroborated = smallFaceJuryCorroborated,
             usedSmallFaceJuryRecovery = usedSmallFaceJuryRecovery,
             isBackOfHeadHair = juryEval.isBackOfHeadHair,
+            isStrongBackOfHeadHair = juryEval.isStrongBackOfHeadHair,
+            clearFaceOccProb = clearFaceOccProb,
             isMaskedOrHeavilyOccluded = isMaskedOrHeavilyOccluded || knownNamedCostumedBypass || deferredKnownOnlyArchive,
             occlusionDominantProb = dominantOccProb,
             jurySemanticVec = juryEval.wideVec ?: juryEval.tightVec,
@@ -19277,7 +19323,8 @@ class SmartRecognitionManager(
                             confirmedFace = pf.confirmedFace,
                             isYouth = pf.ageBand.isYouth,
                             scrfdConfidence = pf.scrfdConfidence,
-                            roleProb = salienceByFaceIdx[pf.faceIndex]?.roleProb ?: -1f
+                            roleProb = salienceByFaceIdx[pf.faceIndex]?.roleProb ?: -1f,
+                            juryRealHumanProb = pf.juryRealHumanProb
                         ),
                     allowEstablishedSharpRescue = pf.allowEstablishedSharpRescue
                 )
@@ -27031,6 +27078,7 @@ class SmartRecognitionManager(
             }.getOrDefault(emptyMap())
             val newFaces = ArrayList<DetectedFaceEntity>(promotions.size)
             val promotedBgIds = ArrayList<String>(promotions.size)
+            val bogusBackOfHeadBgIds = ArrayList<String>()
             val affectedPhotoIds = LinkedHashSet<String>(promotions.size)
             var cropsGenerated = 0
 
@@ -27038,30 +27086,40 @@ class SmartRecognitionManager(
                 val s = promo.sighting
                 val promotedFaceId = "${s.itemId}_bgc_${UUID.randomUUID().toString().take(8)}"
                 var cropPath: String? = null
+                var rejectedAsBackOfHead = false
                 if (cropsGenerated < 48) {
                     val localItem = localById[s.itemId]
                     val bmp = localItem?.let { decodeScanBitmap(it) }
                     if (bmp != null) {
                         try {
-                            val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
-                                source = bmp,
-                                bboxLeft = s.bboxLeft,
-                                bboxTop = s.bboxTop,
-                                bboxRight = s.bboxRight,
-                                bboxBottom = s.bboxBottom
-                            )
-                            if (crop != null) {
-                                try {
-                                    cropPath = faceEngine.saveAvatarBitmap(crop, "${promotedFaceId}_v2")
-                                    if (cropPath != null) cropsGenerated++
-                                } finally {
-                                    crop.recycle()
+                            val sBox = PersonMemoryEngine.FaceBox(s.bboxLeft, s.bboxTop, s.bboxRight, s.bboxBottom)
+                            if (semanticSearchEngine.isAvailable && semanticSearchEngine.isBackOfHeadHairCrop(bmp, sBox)) {
+                                rejectedAsBackOfHead = true
+                            } else {
+                                val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                                    source = bmp,
+                                    bboxLeft = s.bboxLeft,
+                                    bboxTop = s.bboxTop,
+                                    bboxRight = s.bboxRight,
+                                    bboxBottom = s.bboxBottom
+                                )
+                                if (crop != null) {
+                                    try {
+                                        cropPath = faceEngine.saveAvatarBitmap(crop, "${promotedFaceId}_v2")
+                                        if (cropPath != null) cropsGenerated++
+                                    } finally {
+                                        crop.recycle()
+                                    }
                                 }
                             }
                         } finally {
                             bmp.recycle()
                         }
                     }
+                }
+                if (rejectedAsBackOfHead) {
+                    bogusBackOfHeadBgIds.add(s.bgFaceId)
+                    continue
                 }
                 newFaces.add(
                     DetectedFaceEntity(
@@ -27088,6 +27146,10 @@ class SmartRecognitionManager(
                 promotedBgIds.add(s.bgFaceId)
                 affectedPhotoIds.add(s.itemId)
             }
+            if (bogusBackOfHeadBgIds.isNotEmpty()) {
+                bogusBackOfHeadBgIds.chunked(400).forEach { smartDao.deleteBackgroundFaceMemoriesByIds(it) }
+            }
+            if (newFaces.isEmpty()) return@runCatching 0
 
             val committed = database.withTransaction {
                 val liveAnchor = smartDao.getPersonById(personId) ?: return@withTransaction emptyMap<Int, DetectedFaceEntity>()
@@ -27325,12 +27387,14 @@ class SmartRecognitionManager(
             val promotions = if (singletonBridges.isEmpty()) recurringPromotions else recurringPromotions + singletonBridges
             // Look for companions across independent photos, including two-shot
             // matches corroborated by the same deep body model.
-            // Filter `_bg_masked_` and explicit user-marked `bg_user_` rows BEFORE greedy clustering
-            // so one masked sighting never poisons a cluster of clean recurring sightings!
+            // Filter `_bg_masked_`, Gate-1 `_bg_sparse_`, and explicit user-marked `bg_user_` rows
+            // BEFORE greedy clustering so unverified sparse/masked sightings never poison or birth
+            // brand-new unnamed clusters!
             val promotedBgIds = promotions.mapTo(HashSet(promotions.size)) { it.sighting.bgFaceId }
             val remainingBgSightings = sightings.filter {
                 it.bgFaceId !in promotedBgIds &&
                     !it.bgFaceId.contains("_bg_masked_") &&
+                    !isSparseGate1BackgroundFaceId(it.bgFaceId) &&
                     !it.bgFaceId.startsWith("bg_user_")
             }
             val discoveredRecurringGroups = if (remainingBgSightings.size >= 2) {
@@ -27374,35 +27438,47 @@ class SmartRecognitionManager(
             }.getOrDefault(emptyMap())
 
             val candidateEntries = ArrayList<Triple<String, DetectedFaceEntity, String>>(promotions.size)
+            val candidatePromos = ArrayList<FaceClusteringEngine.BatchBackgroundMemoryPromotion>(promotions.size)
+            val bogusPromoBgIds = ArrayList<String>()
             var cropsGenerated = 0
             for (promo in promotions) {
                 val s = promo.sighting
                 val promotedFaceId = "${s.itemId}_bgc_${UUID.randomUUID().toString().take(8)}"
                 var cropPath: String? = null
+                var rejectedAsBackOfHead = false
                 if (cropsGenerated < 48) {
                     val localItem = localById[s.itemId]
                     val bmp = localItem?.let { decodeScanBitmap(it) }
                     if (bmp != null) {
                         try {
-                            val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
-                                source = bmp,
-                                bboxLeft = s.bboxLeft,
-                                bboxTop = s.bboxTop,
-                                bboxRight = s.bboxRight,
-                                bboxBottom = s.bboxBottom
-                            )
-                            if (crop != null) {
-                                try {
-                                    cropPath = faceEngine.saveAvatarBitmap(crop, "${promotedFaceId}_v2")
-                                    if (cropPath != null) cropsGenerated++
-                                } finally {
-                                    crop.recycle()
+                            val sBox = PersonMemoryEngine.FaceBox(s.bboxLeft, s.bboxTop, s.bboxRight, s.bboxBottom)
+                            if (semanticSearchEngine.isAvailable && semanticSearchEngine.isBackOfHeadHairCrop(bmp, sBox)) {
+                                rejectedAsBackOfHead = true
+                            } else {
+                                val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                                    source = bmp,
+                                    bboxLeft = s.bboxLeft,
+                                    bboxTop = s.bboxTop,
+                                    bboxRight = s.bboxRight,
+                                    bboxBottom = s.bboxBottom
+                                )
+                                if (crop != null) {
+                                    try {
+                                        cropPath = faceEngine.saveAvatarBitmap(crop, "${promotedFaceId}_v2")
+                                        if (cropPath != null) cropsGenerated++
+                                    } finally {
+                                        crop.recycle()
+                                    }
                                 }
                             }
                         } finally {
                             bmp.recycle()
                         }
                     }
+                }
+                if (rejectedAsBackOfHead) {
+                    bogusPromoBgIds.add(s.bgFaceId)
+                    continue
                 }
                 val face = DetectedFaceEntity(
                     faceId = promotedFaceId,
@@ -27425,6 +27501,10 @@ class SmartRecognitionManager(
                         ?: currentFaceEmbeddingModelVersion(s.embedding.size)
                 )
                 candidateEntries.add(Triple(promo.targetPersonId, face, s.bgFaceId))
+                candidatePromos.add(promo)
+            }
+            if (bogusPromoBgIds.isNotEmpty()) {
+                bogusPromoBgIds.chunked(400).forEach { smartDao.deleteBackgroundFaceMemoriesByIds(it) }
             }
 
             val committed = if (candidateEntries.isEmpty()) {
@@ -27527,7 +27607,7 @@ class SmartRecognitionManager(
             if (liveMonitor.isEnabled && committed.isNotEmpty()) {
                 val personsById = smartDao.getAllPersons().associateBy { it.personId }
                 for ((idx, keptFace) in committed) {
-                    val promo = promotions.getOrNull(idx)
+                    val promo = candidatePromos.getOrNull(idx)
                     val targetPid = keptFace.personId ?: continue
                     val targetP = personsById[targetPid]
                     liveMonitor.record("BG_PROMOTED") {
@@ -27546,20 +27626,30 @@ class SmartRecognitionManager(
                 }
             }
             var totalPromoted = committed.size
-            // Commit newly discovered recurring companions from background_face_memory
+            // Commit newly discovered recurring companions from background_face_memory, visually
+            // verifying representative sightings first so back-of-head / hair-hub embeddings can
+            // NEVER spawn a junk unnamed person cluster!
             if (discoveredRecurringGroups.isNotEmpty()) {
+                var cachedDriveByIdForDiscovery: Map<String, MediaItem>? = null
+                suspend fun resolveDiscoveryMedia(itemId: String): MediaItem? {
+                    localById[itemId]?.let { return it }
+                    val driveMap = cachedDriveByIdForDiscovery ?: runCatching {
+                        eligibleDriveItems(blockedFolders).filterNot { it.isVideo }.associateBy { it.id }
+                    }.getOrDefault(emptyMap()).also { cachedDriveByIdForDiscovery = it }
+                    return driveMap[itemId]
+                }
                 var discoveredCropsGenerated = 0
                 var expectedEpoch = mutationEpoch + if (committed.isNotEmpty()) 1 else 0
                 groups@ for (group in discoveredRecurringGroups.take(24)) {
                     if (clusterMutationEpoch.get() != expectedEpoch) break
-                    val ordered = group.sortedByDescending { it.qualityScore }
+                    val initialOrdered = group.sortedByDescending { it.qualityScore }
                     // A readable face may have both a background memory and an unlinked
                     // viewer box. Reuse that row. A conflicting or excluded box invalidates
                     // the evidence for the group, including a two-photo discovery.
-                    val byItem = ordered.map { it.itemId }.chunked(400)
+                    val byItem = initialOrdered.map { it.itemId }.chunked(400)
                         .flatMap { smartDao.getFacesForPhotos(it) }.groupBy { it.itemId }
                     val reusable = HashMap<String, DetectedFaceEntity>()
-                    for (s in ordered) {
+                    for (s in initialOrdered) {
                         val box = PersonMemoryEngine.FaceBox(s.bboxLeft, s.bboxTop, s.bboxRight, s.bboxBottom)
                         for (row in byItem[s.itemId].orEmpty()) {
                             val rBox = PersonMemoryEngine.FaceBox(row.bboxLeft, row.bboxTop, row.bboxRight, row.bboxBottom)
@@ -27574,6 +27664,92 @@ class SmartRecognitionManager(
                             reusable[s.itemId] = row
                         }
                     }
+
+                    // Visually verify up to 5 evenly-spaced representative sightings before creating
+                    // any brand-new unnamed person cluster (works on BOTH local and Drive photos!).
+                    val sampleIndices = pickRepresentativeIndices(initialOrdered.size, maxSamples = 5)
+                    var inspectedCount = 0
+                    var badCount = 0
+                    val badBgIds = HashSet<String>()
+                    for (sIdx in sampleIndices) {
+                        val s = initialOrdered[sIdx]
+                        val sBox = PersonMemoryEngine.FaceBox(s.bboxLeft, s.bboxTop, s.bboxRight, s.bboxBottom)
+                        val existingCropFile = reusable[s.itemId]?.cropPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                        var isBad: Boolean? = null
+                        if (existingCropFile != null) {
+                            val cropBmp = runCatching { BitmapFactory.decodeFile(existingCropFile.absolutePath) }.getOrNull()
+                            if (cropBmp != null) {
+                                isBad = try {
+                                    inspectCropForBackOfHeadOrNonFace(cropBmp)
+                                } finally {
+                                    cropBmp.recycle()
+                                }
+                            }
+                        }
+                        if (isBad == null) {
+                            val mediaItem = resolveDiscoveryMedia(s.itemId)
+                            val bmp = mediaItem?.let { decodeScanBitmap(it) }
+                            if (bmp != null) {
+                                isBad = try {
+                                    val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                                        source = bmp,
+                                        bboxLeft = s.bboxLeft, bboxTop = s.bboxTop,
+                                        bboxRight = s.bboxRight, bboxBottom = s.bboxBottom
+                                    )
+                                    if (crop != null) {
+                                        try {
+                                            inspectCropForBackOfHeadOrNonFace(crop, sourceBmp = bmp, faceBox = sBox)
+                                        } finally {
+                                            crop.recycle()
+                                        }
+                                    } else {
+                                        semanticSearchEngine.isAvailable && semanticSearchEngine.isBackOfHeadHairCrop(bmp, sBox)
+                                    }
+                                } finally {
+                                    bmp.recycle()
+                                }
+                            }
+                        }
+                        if (isBad != null) {
+                            inspectedCount++
+                            if (isBad) {
+                                badCount++
+                                badBgIds.add(s.bgFaceId)
+                            }
+                        }
+                    }
+                    val ordered = if (badBgIds.isEmpty()) initialOrdered else initialOrdered.filterNot { it.bgFaceId in badBgIds }
+                    val minRequiredAfterPrune = if (initialOrdered.size >= 3) 3 else 2
+                    if (shouldRejectDiscoveredBackgroundCluster(
+                            inspectedCount = inspectedCount,
+                            badCount = badCount,
+                            survivingCount = ordered.size,
+                            minRequired = minRequiredAfterPrune
+                        )
+                    ) {
+                        // Purge junk back-of-head background_face_memory rows so they never re-cluster!
+                        val purgeIds = if (badCount * 100 >= inspectedCount.coerceAtLeast(1) * 40) {
+                            initialOrdered.map { it.bgFaceId }
+                        } else {
+                            badBgIds.toList()
+                        }
+                        if (purgeIds.isNotEmpty()) {
+                            purgeIds.chunked(400).forEach { smartDao.deleteBackgroundFaceMemoriesByIds(it) }
+                        }
+                        if (liveMonitor.isEnabled) {
+                            liveMonitor.record("BG_DISCOVERY_REJECTED") {
+                                int("groupSize", initialOrdered.size)
+                                int("inspected", inspectedCount)
+                                int("bad", badCount)
+                                int("purgedBgRows", purgeIds.size)
+                            }
+                        }
+                        continue@groups
+                    }
+                    if (badBgIds.isNotEmpty()) {
+                        badBgIds.toList().chunked(400).forEach { smartDao.deleteBackgroundFaceMemoriesByIds(it) }
+                    }
+
                     val best = ordered.first()
                     val newPersonId = "person_${UUID.randomUUID().toString().take(12)}"
                     val centroid = FaceClusteringEngine.averageNormalizedEmbeddings(ordered.map { it.embedding })
@@ -27590,8 +27766,8 @@ class SmartRecognitionManager(
                             ?: "${s.itemId}_bgr_${UUID.randomUUID().toString().take(8)}"
                         var cPath = previous?.cropPath
                         if (cPath == null && discoveredCropsGenerated < 48) {
-                            val localItem = localById[s.itemId]
-                            val bmp = localItem?.let { decodeScanBitmap(it) }
+                            val mediaItem = resolveDiscoveryMedia(s.itemId)
+                            val bmp = mediaItem?.let { decodeScanBitmap(it) }
                             if (bmp != null) {
                                 try {
                                     val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
@@ -27667,7 +27843,9 @@ class SmartRecognitionManager(
                     )
                     val saved = database.withTransaction {
                         if (clusterMutationEpoch.get() != expectedEpoch) return@withTransaction false
-                        val replacedUnlinkedIds = reusable.values.map { it.faceId }
+                        val replacedUnlinkedIds = reusable.values
+                            .filter { r -> ordered.any { it.itemId == r.itemId } }
+                            .map { it.faceId }
                         if (replacedUnlinkedIds.isNotEmpty()) {
                             smartDao.deleteFacesByIds(replacedUnlinkedIds)
                         }
@@ -27683,6 +27861,15 @@ class SmartRecognitionManager(
                             if (reusable[face.itemId]?.cropPath == null) face.cropPath?.let(faceEngine::deleteCropFile)
                         }
                         break
+                    }
+                    if (liveMonitor.isEnabled) {
+                        liveMonitor.record("BG_DISCOVERED_CLUSTER") {
+                            str("personId", newPersonId)
+                            int("faceCount", newGroupFaces.size)
+                            int("inspected", inspectedCount)
+                            int("badStripped", badCount)
+                            float("bestQuality", best.qualityScore)
+                        }
                     }
                     expectedEpoch++
                     totalPromoted += newGroupFaces.size
@@ -30641,6 +30828,270 @@ class SmartRecognitionManager(
         return splitCount
     }
 
+    private fun inspectCropForBackOfHeadOrNonFace(
+        cropBmp: Bitmap,
+        sourceBmp: Bitmap? = null,
+        faceBox: PersonMemoryEngine.FaceBox? = null
+    ): Boolean {
+        val isBackOfHead = if (semanticSearchEngine.isAvailable) {
+            if (sourceBmp != null && faceBox != null && faceBox.isValidBox) {
+                semanticSearchEngine.isBackOfHeadHairCrop(sourceBmp, faceBox) ||
+                    semanticSearchEngine.isBackOfHeadHairAvatarCrop(cropBmp)
+            } else {
+                semanticSearchEngine.isBackOfHeadHairAvatarCrop(cropBmp)
+            }
+        } else false
+        val juryVerdict = if (semanticSearchEngine.isAvailable) {
+            semanticSearchEngine.verifyFaceAvatarCropWithJury(cropBmp)
+        } else null
+        val mlLabels = runCatching {
+            Tasks.await(
+                cropVerifierLabeler.process(InputImage.fromBitmap(cropBmp, 0)),
+                ML_TIMEOUT_SEC,
+                TimeUnit.SECONDS
+            ).map { it.text to it.confidence }
+        }.getOrDefault(emptyList())
+        return isVisualCropBackOfHeadOrInvalidFace(
+            isBackOfHeadHair = isBackOfHead,
+            juryRejected = juryVerdict?.reject == true,
+            juryRealHumanProb = juryVerdict?.realHumanProb ?: -1f,
+            isHairOnlyCrop = SmartObjectVocabulary.isHairOnlyWithoutFaceAnatomy(mlLabels),
+            isHairWithoutStrictFacialFeatures = SmartObjectVocabulary.isHairWithoutStrictFacialFeatures(mlLabels),
+            hasStrictFacialFeature = SmartObjectVocabulary.hasStrictFacialFeatureLabel(mlLabels)
+        )
+    }
+
+    /**
+     * One-time post-update self-heal that inspects uncurated, unnamed human clusters (including
+     * multi-photo clusters of any size) and purges any junk cluster whose representative crops
+     * are predominantly backs of heads / hair-only detections, while also scrubbing confirmed
+     * back-of-head rows from `background_face_memory`. Strictly never touches Named, Favorited,
+     * Hidden, Pet, User-Merged, or User-Confirmed people!
+     */
+    private suspend fun repairBackOfHeadUnnamedClustersIfNeeded(
+        alreadyHoldingScanMutex: Boolean = false
+    ): Int {
+        if (!semanticSearchEngine.isAvailable) return 0
+        if (metaPrefs.getInt(KEY_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION, 0) >= CURRENT_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION) {
+            return 0
+        }
+        if (!alreadyHoldingScanMutex && !scanMutex.tryLock()) return 0
+        try {
+            if (metaPrefs.getInt(KEY_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION, 0) >= CURRENT_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION) {
+                return 0
+            }
+            val allPersons = smartDao.getAllPersons()
+            val userAssignedByItem = smartDao.getAllSavedPersonAnchors()
+                .filter { it.isUserAssigned && !it.isExcluded }
+                .groupBy { it.itemId }
+            val unnamedHumans = allPersons.filter { p ->
+                !p.isPet &&
+                    p.name.isBlank() &&
+                    !p.isFavorite &&
+                    !p.isHidden &&
+                    p.memoryId.isNullOrBlank() &&
+                    SubjectVerificationJury.isPersonEligibleForAutoCleanup(
+                        name = p.name,
+                        isFavorite = p.isFavorite,
+                        isHidden = p.isHidden,
+                        memoryName = null,
+                        memoryIsFavorite = false,
+                        memoryIsHidden = false,
+                        memoryIsUserMerged = false,
+                        memoryCoverItemId = null
+                    )
+            }
+            val blockedFolders = computeBlockedFolderIdsFromDb()
+            val localById: Map<String, MediaItem> = runCatching {
+                localMediaRepository.getCachedAllMedia().ifEmpty {
+                    runBlockingOrEmptyLocal()
+                }.filter { it.parentId !in blockedFolders && !it.isRaw && !it.isVideo }
+                    .associateBy { it.id }
+            }.getOrDefault(emptyMap())
+            var cachedDriveById: Map<String, MediaItem>? = null
+            suspend fun resolveRepairMedia(itemId: String): MediaItem? {
+                localById[itemId]?.let { return it }
+                val driveMap = cachedDriveById ?: runCatching {
+                    eligibleDriveItems(blockedFolders).filterNot { it.isVideo }.associateBy { it.id }
+                }.getOrDefault(emptyMap()).also { cachedDriveById = it }
+                return driveMap[itemId]
+            }
+            var purgedClusters = 0
+            var hadUninspectableCluster = false
+            val removedCrops = ArrayList<String>()
+
+            for (person in unnamedHumans) {
+                val faces = smartDao.getFacesForPerson(person.personId).filterNot { it.isExcludedByUser }
+                if (faces.isEmpty()) continue
+                val hasProtectedUserFace = faces.any { f ->
+                    if (f.isUserConfirmed || isUserPlacedFace(f.faceId)) return@any true
+                    val box = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                    userAssignedByItem[f.itemId].orEmpty().any { anc ->
+                        PersonMemoryEngine.isSameFaceLocation(box, anc.toFaceBox(), singleFaceInPhoto = false)
+                    }
+                }
+                if (hasProtectedUserFace) continue
+                val realFaces = faces.filterNot { isBodyOnlyFaceId(it.faceId) }
+                if (realFaces.isEmpty()) continue
+
+                val sortedReal = realFaces.sortedWith(
+                    compareByDescending<DetectedFaceEntity> { it.faceId == person.coverFaceId }
+                        .thenByDescending { it.qualityScore }
+                )
+                val sampleIndices = pickRepresentativeIndices(sortedReal.size, maxSamples = 8)
+                var inspectedCount = 0
+                var badCount = 0
+                for (sIdx in sampleIndices) {
+                    val f = sortedReal[sIdx]
+                    val fBox = PersonMemoryEngine.FaceBox(f.bboxLeft, f.bboxTop, f.bboxRight, f.bboxBottom)
+                    var isBad: Boolean? = null
+                    val cropFile = f.cropPath?.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+                    if (cropFile != null) {
+                        val cropBmp = runCatching { BitmapFactory.decodeFile(cropFile.absolutePath) }.getOrNull()
+                        if (cropBmp != null) {
+                            isBad = try {
+                                inspectCropForBackOfHeadOrNonFace(cropBmp)
+                            } finally {
+                                cropBmp.recycle()
+                            }
+                        }
+                    }
+                    if (isBad == null) {
+                        val mediaItem = resolveRepairMedia(f.itemId)
+                        val bmp = mediaItem?.let { decodeScanBitmap(it) }
+                        if (bmp != null) {
+                            isBad = try {
+                                val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                                    source = bmp,
+                                    bboxLeft = f.bboxLeft, bboxTop = f.bboxTop,
+                                    bboxRight = f.bboxRight, bboxBottom = f.bboxBottom
+                                )
+                                if (crop != null) {
+                                    try {
+                                        inspectCropForBackOfHeadOrNonFace(crop, sourceBmp = bmp, faceBox = fBox)
+                                    } finally {
+                                        crop.recycle()
+                                    }
+                                } else {
+                                    semanticSearchEngine.isBackOfHeadHairCrop(bmp, fBox)
+                                }
+                            } finally {
+                                bmp.recycle()
+                            }
+                        }
+                    }
+                    if (isBad != null) {
+                        inspectedCount++
+                        if (isBad) badCount++
+                    }
+                }
+                if (inspectedCount == 0 && realFaces.size >= 2) {
+                    hadUninspectableCluster = true
+                    continue
+                }
+                if (!shouldPurgeUnnamedBackOfHeadCluster(inspectedCount, badCount, realFaces.size)) continue
+
+                var deletedInTx = 0
+                database.withTransaction {
+                    val live = smartDao.getPersonById(person.personId) ?: return@withTransaction
+                    val liveMem = live.memoryId?.let { smartDao.getSavedPersonMemoryById(it) }
+                    val stillEligible = !live.isPet &&
+                        live.name.isBlank() &&
+                        !live.isFavorite &&
+                        !live.isHidden &&
+                        SubjectVerificationJury.isPersonEligibleForAutoCleanup(
+                            name = live.name,
+                            isFavorite = live.isFavorite,
+                            isHidden = live.isHidden,
+                            memoryName = liveMem?.name,
+                            memoryIsFavorite = liveMem?.isFavorite == true,
+                            memoryIsHidden = liveMem?.isHidden == true,
+                            memoryIsUserMerged = liveMem?.isUserMerged == true,
+                            memoryCoverItemId = liveMem?.coverItemId
+                        )
+                    if (!stillEligible) return@withTransaction
+                    val liveFaces = smartDao.getFacesForPerson(person.personId)
+                    if (liveFaces.any { it.isUserConfirmed || isUserPlacedFace(it.faceId) }) return@withTransaction
+                    val faceIds = liveFaces.map { it.faceId }
+                    val itemIds = liveFaces.map { it.itemId }.distinct()
+                    faceIds.chunked(400).forEach { smartDao.deleteFacesByIds(it) }
+                    recalculateClusterAfterRemoval(person.personId)
+                    itemIds.chunked(400).forEach { smartDao.refreshHumanFaceCounts(it) }
+                    liveFaces.mapNotNullTo(removedCrops) { it.cropPath?.takeIf { cp -> cp.isNotBlank() } }
+                    deletedInTx = faceIds.size
+                }
+                if (deletedInTx > 0) {
+                    purgedClusters++
+                    clusterMutationEpoch.incrementAndGet()
+                    Log.i(
+                        TAG,
+                        "Auto-healed back-of-head unnamed cluster ${person.personId}: deleted $deletedInTx face(s) ($badCount/$inspectedCount bad)"
+                    )
+                    if (liveMonitor.isEnabled) {
+                        liveMonitor.record("BACK_OF_HEAD_CLUSTER_PURGED") {
+                            str("personId", person.personId)
+                            int("deletedFaces", deletedInTx)
+                            int("inspected", inspectedCount)
+                            int("bad", badCount)
+                        }
+                    }
+                }
+            }
+
+            if (removedCrops.isNotEmpty()) {
+                val distinctCrops = removedCrops.distinct()
+                val referenced = distinctCrops.chunked(400)
+                    .flatMap { smartDao.getReferencedCropPaths(it) }
+                    .toHashSet()
+                distinctCrops.filterNot { it in referenced }.forEach(faceEngine::deleteCropFile)
+            }
+
+            // Phase 2: Scrub confirmed back-of-head rows already sitting in local background_face_memory
+            // (capped at 250 local rows sorted lowest-quality-first so repair stays fast & sub-second!).
+            val bgPage = smartDao.getBackgroundFaceMemoriesPage(limit = 1_500, offset = 0)
+            val localBgCandidates = bgPage
+                .filter { it.itemId in localById }
+                .sortedBy { it.qualityScore }
+                .take(250)
+                .groupBy { it.itemId }
+            val badBgIds = ArrayList<String>()
+            for ((itemId, bgRows) in localBgCandidates) {
+                val media = localById[itemId] ?: continue
+                val bmp = decodeScanBitmap(media) ?: continue
+                try {
+                    for (row in bgRows) {
+                        val box = PersonMemoryEngine.FaceBox(row.bboxLeft, row.bboxTop, row.bboxRight, row.bboxBottom)
+                        if (semanticSearchEngine.isBackOfHeadHairCrop(bmp, box)) {
+                            badBgIds.add(row.bgFaceId)
+                        }
+                    }
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            if (badBgIds.isNotEmpty()) {
+                badBgIds.chunked(400).forEach { smartDao.deleteBackgroundFaceMemoriesByIds(it) }
+                Log.i(TAG, "Auto-healed ${badBgIds.size} back-of-head background_face_memory row(s)")
+            }
+
+            if (!hadUninspectableCluster) {
+                metaPrefs.edit()
+                    .putInt(KEY_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION, CURRENT_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION)
+                    .apply()
+            }
+            return purgedClusters
+        } finally {
+            if (!alreadyHoldingScanMutex) scanMutex.unlock()
+        }
+    }
+
+    private suspend fun runBlockingOrEmptyLocal(): List<MediaItem> =
+        if (localMediaRepository.hasMediaPermission()) {
+            runCatching { localMediaRepository.observeAllLocalMedia().first() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
     /**
      * Lightweight one-time post-update auto-healing on ALREADY-SCANNED photos and clusters.
      * Runs safely even while the user's library scan is paused — NEVER scans any new unscanned
@@ -30654,10 +31105,15 @@ class SmartRecognitionManager(
         val needsGroupingUpgrade = metaPrefs.getInt(KEY_GROUPING_UPGRADE_CONSOLIDATE_VERSION, 0) < CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION
         val needsYouthAgeBandRepair = metaPrefs.getInt(KEY_YOUTH_AGE_BAND_REPAIR_VERSION, 0) < CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION &&
             semanticSearchEngine.isAvailable
-        if (!needsDupCheck && !needsCollageCheck && !needsJuryCheck && !needsGroupingUpgrade && !needsYouthAgeBandRepair) return
+        val needsBackOfHeadRepair = metaPrefs.getInt(KEY_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION, 0) < CURRENT_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION &&
+            semanticSearchEngine.isAvailable
+        if (!needsDupCheck && !needsCollageCheck && !needsJuryCheck && !needsGroupingUpgrade && !needsYouthAgeBandRepair && !needsBackOfHeadRepair) return
         if (smartDao.getAllPersons().isEmpty()) return
         if (!scanMutex.tryLock()) return
         try {
+            if (needsBackOfHeadRepair) {
+                runCatching { repairBackOfHeadUnnamedClustersIfNeeded(alreadyHoldingScanMutex = true) }
+            }
             if (needsYouthAgeBandRepair) {
                 runCatching { repairMisclassifiedYouthClusterAgeBandsIfNeeded(alreadyHoldingScanMutex = true) }
             }
@@ -33250,12 +33706,13 @@ class SmartRecognitionManager(
             var cropsCreated = 0
             val promotedEntities = ArrayList<DetectedFaceEntity>(graph.backgroundPromotions.size)
             val consumedBgIds = ArrayList<String>(graph.backgroundPromotions.size)
+            val bogusOutingBgIds = ArrayList<String>()
             val touchedPersonIds = HashSet<String>()
             val touchedItemIds = HashSet<String>()
             for (promo in graph.backgroundPromotions) {
                 val s = promo.sighting
                 if (s.bgFaceId.startsWith("bg_user_")) continue
-                if (s.bgFaceId.contains("_bg_masked_")) {
+                if (s.bgFaceId.contains("_bg_masked_") || isSparseGate1BackgroundFaceId(s.bgFaceId)) {
                     val targetEnt = smartDao.getPersonById(promo.targetPersonId)
                     val isEstablished = targetEnt != null && FaceClusteringEngine.isEstablishedKnownHuman(
                         entityKind = targetEnt.entityKind,
@@ -33282,27 +33739,37 @@ class SmartRecognitionManager(
                 }
                 val fid = "${s.itemId}_out_${UUID.randomUUID().toString().take(8)}"
                 var cropPath: String? = null
+                var rejectedAsBackOfHead = false
                 if (cropsCreated < 32) {
                     val bmp = localById[s.itemId]?.let { decodeScanBitmap(it) }
                     if (bmp != null) {
                         try {
-                            val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
-                                source = bmp,
-                                bboxLeft = s.bboxLeft, bboxTop = s.bboxTop,
-                                bboxRight = s.bboxRight, bboxBottom = s.bboxBottom
-                            )
-                            if (crop != null) {
-                                try {
-                                    cropPath = faceEngine.saveAvatarBitmap(crop, "${fid}_v2")
-                                    if (cropPath != null) cropsCreated++
-                                } finally {
-                                    crop.recycle()
+                            val sBox = PersonMemoryEngine.FaceBox(s.bboxLeft, s.bboxTop, s.bboxRight, s.bboxBottom)
+                            if (semanticSearchEngine.isAvailable && semanticSearchEngine.isBackOfHeadHairCrop(bmp, sBox)) {
+                                rejectedAsBackOfHead = true
+                            } else {
+                                val crop = faceEngine.extractAvatarPortraitCropFromNormalizedBox(
+                                    source = bmp,
+                                    bboxLeft = s.bboxLeft, bboxTop = s.bboxTop,
+                                    bboxRight = s.bboxRight, bboxBottom = s.bboxBottom
+                                )
+                                if (crop != null) {
+                                    try {
+                                        cropPath = faceEngine.saveAvatarBitmap(crop, "${fid}_v2")
+                                        if (cropPath != null) cropsCreated++
+                                    } finally {
+                                        crop.recycle()
+                                    }
                                 }
                             }
                         } finally {
                             bmp.recycle()
                         }
                     }
+                }
+                if (rejectedAsBackOfHead) {
+                    bogusOutingBgIds.add(s.bgFaceId)
+                    continue
                 }
                 promotedEntities.add(
                     DetectedFaceEntity(
@@ -33329,6 +33796,9 @@ class SmartRecognitionManager(
                 consumedBgIds.add(s.bgFaceId)
                 touchedPersonIds.add(promo.targetPersonId)
                 touchedItemIds.add(s.itemId)
+            }
+            if (bogusOutingBgIds.isNotEmpty()) {
+                bogusOutingBgIds.chunked(400).forEach { smartDao.deleteBackgroundFaceMemoriesByIds(it) }
             }
             if (promotedEntities.isNotEmpty()) {
                 val keptCropPaths = HashSet<String>()
@@ -40234,6 +40704,7 @@ class SmartRecognitionManager(
         private const val KEY_SEMANTIC_ANIMAL_TAG_VERSION = "smart_semantic_animal_tag_version"
         private const val KEY_PET_LABEL_SYNC_VERSION = "smart_pet_label_sync_version"
         private const val KEY_YOUTH_AGE_BAND_REPAIR_VERSION = "smart_youth_age_band_repair_version"
+        private const val KEY_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION = "smart_back_of_head_cluster_repair_version"
         private const val KEY_PET_SELF_HEAL_VERSION = "smart_pet_self_heal_version"
         private const val KEY_GROUPING_UPGRADE_CONSOLIDATE_VERSION = "smart_grouping_upgrade_consolidate_version"
         private const val KEY_BLURRY_DRAWN_PRUNE_VERSION = "smart_blurry_drawn_prune_version"
@@ -40410,6 +40881,7 @@ class SmartRecognitionManager(
         private const val CURRENT_SEMANTIC_ANIMAL_TAG_VERSION = 1
         private const val CURRENT_PET_LABEL_SYNC_VERSION = 1
         private const val CURRENT_YOUTH_AGE_BAND_REPAIR_VERSION = 2
+        private const val CURRENT_BACK_OF_HEAD_CLUSTER_REPAIR_VERSION = 1
         private const val CURRENT_PET_SELF_HEAL_VERSION = 1
         private const val CURRENT_GROUPING_UPGRADE_CONSOLIDATE_VERSION = 15
         private const val MAX_EXACT_DUPLICATE_CACHE_SIZE = 2_000
@@ -42195,14 +42667,121 @@ class SmartRecognitionManager(
             confirmedFace: Boolean,
             isYouth: Boolean,
             scrfdConfidence: Float,
-            roleProb: Float
+            roleProb: Float,
+            juryRealHumanProb: Float = 1f
         ): Boolean = !isBackgroundPasserby &&
             !isAnonymousCrowdSceneCue &&
             isSideProfileOnly &&
             confirmedFace &&
             !isYouth &&
             scrfdConfidence >= 0.78f &&
-            roleProb >= 0.88f
+            roleProb >= 0.88f &&
+            (juryRealHumanProb < 0f || juryRealHumanProb >= 0.78f)
+
+        internal fun shouldDropBackOfHeadAtGate2(
+            isUserExplicitAnchor: Boolean,
+            knownNamedOnlyMaskedBypass: Boolean,
+            forceKnownNamedOnlyMatch: Boolean,
+            isBackOfHeadHair: Boolean,
+            isStrongBackOfHeadHair: Boolean,
+            isHairOnlyCrop: Boolean,
+            isHairWithoutStrictFacialFeatures: Boolean,
+            hasStrictFacialFeature: Boolean,
+            scrfdConfidence: Float,
+            corroborated: Boolean,
+            detectedByMlKit: Boolean,
+            absEulerY: Float,
+            juryRealHumanProb: Float,
+            clearFaceOccProb: Float
+        ): Boolean {
+            if (isUserExplicitAnchor || knownNamedOnlyMaskedBypass || forceKnownNamedOnlyMatch) return false
+            val crispVisibleFace = juryRealHumanProb >= 0.84f &&
+                hasStrictFacialFeature &&
+                scrfdConfidence >= 0.72f &&
+                absEulerY <= 48f &&
+                (clearFaceOccProb < 0f || clearFaceOccProb >= 0.60f)
+            if (isStrongBackOfHeadHair) {
+                val unmistakablyFrontalVisibleFace = absEulerY < 35f &&
+                    juryRealHumanProb >= 0.88f &&
+                    hasStrictFacialFeature &&
+                    (clearFaceOccProb < 0f || clearFaceOccProb >= 0.72f)
+                if (!unmistakablyFrontalVisibleFace) return true
+            }
+            if (isBackOfHeadHair) {
+                if (scrfdConfidence < 0.65f && !corroborated) return true
+                if (crispVisibleFace) return false
+                if ((absEulerY >= 42f || !detectedByMlKit) && (juryRealHumanProb < 0.82f || !hasStrictFacialFeature)) {
+                    return true
+                }
+                if (isHairOnlyCrop || isHairWithoutStrictFacialFeatures || (juryRealHumanProb in 0f..0.7399f)) {
+                    return true
+                }
+            }
+            if (absEulerY >= 48f &&
+                isHairWithoutStrictFacialFeatures &&
+                !hasStrictFacialFeature &&
+                (juryRealHumanProb in 0f..0.7199f) &&
+                scrfdConfidence < 0.80f
+            ) {
+                return true
+            }
+            return false
+        }
+
+        internal fun isVisualCropBackOfHeadOrInvalidFace(
+            isBackOfHeadHair: Boolean,
+            juryRejected: Boolean,
+            juryRealHumanProb: Float,
+            isHairOnlyCrop: Boolean,
+            isHairWithoutStrictFacialFeatures: Boolean,
+            hasStrictFacialFeature: Boolean
+        ): Boolean {
+            if (isHairOnlyCrop) return true
+            if (isBackOfHeadHair) {
+                val strongFrontalFace = juryRealHumanProb >= 0.85f && hasStrictFacialFeature
+                if (!strongFrontalFace) return true
+            }
+            if (juryRejected && !hasStrictFacialFeature) return true
+            if (isHairWithoutStrictFacialFeatures && !hasStrictFacialFeature && juryRealHumanProb in 0f..0.6799f) {
+                return true
+            }
+            return false
+        }
+
+        internal fun shouldRejectDiscoveredBackgroundCluster(
+            inspectedCount: Int,
+            badCount: Int,
+            survivingCount: Int,
+            minRequired: Int
+        ): Boolean {
+            if (survivingCount < minRequired) return true
+            if (inspectedCount <= 0) return false
+            if (inspectedCount == 1 && badCount == 1) return true
+            return inspectedCount >= 2 && badCount * 100 >= inspectedCount * 40
+        }
+
+        internal fun shouldPurgeUnnamedBackOfHeadCluster(
+            inspectedCount: Int,
+            badCount: Int,
+            totalRealFaceCount: Int
+        ): Boolean {
+            if (inspectedCount <= 0 || badCount <= 0 || totalRealFaceCount <= 0) return false
+            if (totalRealFaceCount == 1) return inspectedCount == 1 && badCount == 1
+            if (inspectedCount == 2) return badCount == 2
+            return inspectedCount >= 3 && badCount >= 2 && badCount * 100 >= inspectedCount * 60
+        }
+
+        internal fun pickRepresentativeIndices(size: Int, maxSamples: Int): List<Int> {
+            if (size <= 0 || maxSamples <= 0) return emptyList()
+            if (size <= maxSamples) return (0 until size).toList()
+            val out = ArrayList<Int>(maxSamples)
+            val step = (size - 1).toFloat() / (maxSamples - 1).toFloat()
+            for (k in 0 until maxSamples) {
+                val idx = kotlin.math.round(k * step).toInt().coerceIn(0, size - 1)
+                if (idx !in out) out.add(idx)
+            }
+            return out
+        }
 
         internal fun isCorroboratedForegroundSoftSkinBlurRescueEligible(
             corroborated: Boolean,
@@ -42510,11 +43089,14 @@ class SmartRecognitionManager(
             return !hasYouthLabel
         }
 
+        internal fun isSparseGate1BackgroundFaceId(bgFaceId: String): Boolean =
+            bgFaceId.contains("_bg_sparse_") || bgFaceId.contains("_bg_crowd_sparse_")
+
         internal fun isAnonymousCrowdPromotionAllowed(
             bgFaceId: String,
             target: FaceClusteringEngine.ClusterCandidate
         ): Boolean {
-            if (bgFaceId.contains("_bg_masked_")) {
+            if (bgFaceId.contains("_bg_masked_") || isSparseGate1BackgroundFaceId(bgFaceId)) {
                 return FaceClusteringEngine.isEstablishedKnownHuman(target)
             }
             if (!bgFaceId.contains("_bg_crowd_")) return true
@@ -42528,7 +43110,9 @@ class SmartRecognitionManager(
         internal fun isAnonymousCrowdDiscoveryAllowed(
             group: List<FaceClusteringEngine.BackgroundMemorySighting>
         ): Boolean {
-            if (group.any { it.bgFaceId.contains("_bg_masked_") }) return false
+            if (group.any { it.bgFaceId.contains("_bg_masked_") || isSparseGate1BackgroundFaceId(it.bgFaceId) }) {
+                return false
+            }
             if (group.none { it.bgFaceId.contains("_bg_crowd_") }) return true
             val distinctItems = group.mapTo(HashSet()) { it.itemId }.size
             if (distinctItems >= 4) return true

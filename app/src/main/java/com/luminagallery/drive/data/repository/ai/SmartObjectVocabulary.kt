@@ -155,6 +155,32 @@ object SmartObjectVocabulary {
         return hasHair
     }
 
+    /**
+     * Returns `true` when ML Kit explicitly detects real facial features (eyes, mouth, smile,
+     * nose, face, portrait, beard, eyewear, etc.) rather than generic `"Person"` or neck `"Skin"`.
+     */
+    internal fun hasStrictFacialFeatureLabel(
+        cropMlKitLabels: List<Pair<String, Float>>,
+        minConfidence: Float = 0.42f
+    ): Boolean = cropMlKitLabels.any { (raw, score) ->
+        score >= minConfidence && raw.trim().lowercase(Locale.US) in STRICT_FACIAL_FEATURE_LABELS
+    }
+
+    /**
+     * Returns `true` when ML Kit sees hair/wig (`>= 0.55`) with ZERO explicit facial features
+     * (catches back-of-head crops where ML Kit also emits `"Person"` or neck `"Skin"`).
+     */
+    internal fun isHairWithoutStrictFacialFeatures(cropMlKitLabels: List<Pair<String, Float>>): Boolean {
+        if (cropMlKitLabels.isEmpty()) return false
+        var hasHair = false
+        for ((raw, score) in cropMlKitLabels) {
+            val lower = raw.trim().lowercase(Locale.US)
+            if (lower in STRICT_FACIAL_FEATURE_LABELS && score >= 0.42f) return false
+            if (lower in HAIR_ONLY_LABELS && score >= 0.55f) hasHair = true
+        }
+        return hasHair
+    }
+
     private val NON_FACE_BODY_PART_LABELS: Set<String> = setOf(
         "hand", "finger", "thumb", "wrist", "nail", "fingernail", "arm", "elbow", "shoulder",
         "foot", "toe", "ankle", "leg", "knee", "thigh", "shoe", "footwear",

@@ -909,6 +909,20 @@ internal object SemanticEmbeddingCodec {
     }
 
     /**
+     * High-confidence back-of-head dominance check (applied even when SCRFD/YuNet fired at high
+     * confidence on a turned-away head or hair silhouette, while staying safe on frontal faces).
+     */
+    fun isStrongBackOfHeadHairScore(
+        realFaceScore: Float,
+        hairScore: Float,
+        isSigLip2: Boolean = false
+    ): Boolean = if (isSigLip2) {
+        hairScore >= 0.088f && (hairScore - realFaceScore) >= 0.015f
+    } else {
+        hairScore >= 0.235f && (hairScore - realFaceScore) >= 0.045f
+    }
+
+    /**
      * Calibrated MobileCLIP-S0 / MobileCLIP2-S0 doll / porcelain figurine / store mannequin /
      * statue / wax-figure veto.
      */
@@ -2679,6 +2693,7 @@ internal class SemanticSearchEngine(private val context: Context) {
         val temperature: Float,
         val ageAssessment: SubjectVerificationJury.FaceAgeAssessment? = null,
         val isBackOfHeadHair: Boolean = false,
+        val isStrongBackOfHeadHair: Boolean = false,
         val tightVec: FloatArray? = null,
         val wideVec: FloatArray? = null,
         val occlusionAssessment: SubjectVerificationJury.FaceOcclusionAssessment? = null,
@@ -2825,15 +2840,18 @@ internal class SemanticSearchEngine(private val context: Context) {
             ?: Float.NEGATIVE_INFINITY
         // Zero-cost back-of-head / hair-blob check reusing `tightVec` (eliminates a redundant
         // ~158 ms SigLIP 2 vision pass on every weak/non-SCRFD candidate!).
-        val isBackOfHeadHair = if (tightVec != null) {
+        var isBackOfHeadHair = false
+        var isStrongBackOfHeadHair = false
+        if (tightVec != null) {
             val realVec = cachedRealFacePromptVec
             val hairVec = cachedBackOfHeadHairPromptVec
             if (realVec != null && hairVec != null) {
                 val realScore = FaceClusteringEngine.cosineSimilarity(tightVec, realVec)
                 val hairScore = FaceClusteringEngine.cosineSimilarity(tightVec, hairVec)
-                SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore, isSigLip2 = isSigLip2Active)
-            } else false
-        } else false
+                isBackOfHeadHair = SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore, isSigLip2 = isSigLip2Active)
+                isStrongBackOfHeadHair = SemanticEmbeddingCodec.isStrongBackOfHeadHairScore(realScore, hairScore, isSigLip2 = isSigLip2Active)
+            }
+        }
         val skipWideCrop = allowTightFastPath &&
             !isDepthFlatPlane &&
             hasStrongLivingCorroboration &&
@@ -2860,6 +2878,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             temperature = temp,
             ageAssessment = ageAssessment,
             isBackOfHeadHair = isBackOfHeadHair,
+            isStrongBackOfHeadHair = isStrongBackOfHeadHair,
             tightVec = tightVec,
             wideVec = wideVec,
             occlusionAssessment = occlusionAssessment,
@@ -4267,6 +4286,26 @@ internal class SemanticSearchEngine(private val context: Context) {
         return SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore, isSigLip2 = isSigLip2Active)
     }
 
+    /**
+     * Zero-shot back-of-head / hair-only verifier directly on a saved portrait avatar crop
+     * (focuses on the central-upper 72% head region to exclude shoulders/background).
+     */
+    fun isBackOfHeadHairAvatarCrop(avatarCrop: Bitmap): Boolean {
+        if (!isAvailable || avatarCrop.width < 32 || avatarCrop.height < 32) return false
+        val realVec = ensurePosterPromptVectors()?.first ?: return false
+        val hairVec = ensureBackOfHeadPromptVector() ?: return false
+        val w = avatarCrop.width
+        val h = avatarCrop.height
+        val padX = (w * 0.14f).toInt().coerceIn(0, w / 4)
+        val topY = (h * 0.06f).toInt().coerceIn(0, h / 4)
+        val botY = (h * 0.84f).toInt().coerceIn(topY + 16, h)
+        val headRect = Rect(padX, topY, (w - padX).coerceAtLeast(padX + 16), botY)
+        val cropVec = encodeRectCropFloat(avatarCrop, headRect) ?: return false
+        val realScore = FaceClusteringEngine.cosineSimilarity(cropVec, realVec)
+        val hairScore = FaceClusteringEngine.cosineSimilarity(cropVec, hairVec)
+        return SemanticEmbeddingCodec.isBackOfHeadHairScore(realScore, hairScore, isSigLip2 = isSigLip2Active)
+    }
+
     private fun ensurePosterPromptVectors(): Pair<FloatArray, FloatArray>? {
         val r = cachedRealFacePromptVec
         val p = cachedPosterPromptVec
@@ -5283,6 +5322,8 @@ internal class SemanticSearchEngine(private val context: Context) {
         )
         private val BACK_OF_HEAD_PROMPTS = listOf(
             "this is a photo of the back of a person's head showing only hair with no face visible",
+            "this is a photo of a person seen from behind showing the back of their head, ear, and neck with no eyes or mouth visible",
+            "this is a photo of the top or back of a head looking away from the camera with no visible face",
             "this is a photo of blurry hair, clothing, or neck with no eyes or face"
         )
         private val STATUE_PROMPTS = listOf(

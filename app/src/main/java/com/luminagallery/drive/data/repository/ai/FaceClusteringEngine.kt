@@ -20033,6 +20033,10 @@ object FaceClusteringEngine {
             val si = qScale?.get(i) ?: 0f
             for (j in (i + 1) until n) {
                 if (consumed[j] || eligible[j].itemId in usedItems) continue
+                if (seed.embeddingModelVersion > 0 &&
+                    eligible[j].embeddingModelVersion > 0 &&
+                    seed.embeddingModelVersion != eligible[j].embeddingModelVersion
+                ) continue
                 if (qi != null && qScale != null) {
                     val approxCos = SparseKnnClusterIndex.dotInt8(qi, qVecs[j]) * si * qScale[j]
                     if (approxCos < int8CosineFilterThresh) continue
@@ -20064,6 +20068,28 @@ object FaceClusteringEngine {
             if (epochs.size < 2) continue
             val span = epochs.max() - epochs.min()
             if (span < minTimeSpanMs) continue
+            if (members.size >= 3) {
+                // Guard against degenerate back-of-head / hair-hub clusters: require at least one
+                // clear anchor sighting (`quality >= 0.42`) AND tight all-pairs embedding cohesion
+                // (hubness balls of random people's backs of heads hover around `0.50..0.56` mean).
+                if (seed.qualityScore < 0.42f) continue
+                val sampleCap = minOf(members.size, 16)
+                var pairSum = 0f
+                var pairCount = 0
+                var minPairObserved = 1f
+                for (a in 0 until sampleCap) {
+                    for (b in (a + 1) until sampleCap) {
+                        val ps = similarity(members[a], members[b])
+                        pairSum += ps
+                        pairCount++
+                        if (ps < minPairObserved) minPairObserved = ps
+                    }
+                }
+                val meanPairSim = if (pairCount > 0) pairSum / pairCount else 0f
+                val requiredMeanPair = if (members.size >= 4) 0.60f else 0.58f
+                if (meanPairSim < requiredMeanPair) continue
+                if (members.size >= 4 && minPairObserved < 0.52f) continue
+            }
             if (members.size < minDistinctPhotos) {
                 if (minDistinctPhotos != 3 || members.size != 2) continue
                 val other = eligible[members[1]]
