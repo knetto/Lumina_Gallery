@@ -14206,14 +14206,31 @@ class SmartRecognitionManager(
                     (candScrfd >= 0.70f && cand.landmarkCompletenessCount >= 4 && candYoloScore >= 0.70f)
                 )
             // Full-body primary subjects (YOLO body >= 22% height, either 1..6 people or >= 55% of
-            // max scene body height): unlock Gate 1 down to 26px / 2.6% width while keeping distant crowds blocked!
+            // max scene body height), OR corroborated outdoor full-body solo/small-scene subjects
+            // (1..3 people, SCRFD >= 0.65 + ML Kit + YOLO >= 0.75 + pH >= 0.12): unlock Gate 1 down
+            // to 26px / 2.6% width while keeping distant crowds strictly blocked!
             val maxScenePH = activeScene?.persons?.maxOfOrNull { it.box.height } ?: 0f
-            val confirmedFullBodySubject = (preGateScenePersonCount in 1..6 || (maxScenePH > 0f && candPersonH >= maxScenePH * 0.55f)) &&
-                candYoloScore >= 0.55f &&
-                candPersonH >= 0.22f &&
-                cand.hasStrongNeuralDetector &&
-                (cand.corroborated || (candScrfd >= 0.64f && cand.landmarkCompletenessCount >= 4)) &&
-                maxOf(cand.width / imgW, cand.height / imgH) >= 0.034f
+            val corroboratedOutdoorFullBody = isCorroboratedOutdoorFullBodyGate1(
+                preGateScenePersonCount = preGateScenePersonCount,
+                totalCandidateCount = totalCandidateCount,
+                corroborated = cand.corroborated,
+                scrfdConfidence = candScrfd,
+                landmarkCount = cand.landmarkCompletenessCount,
+                yoloPersonScore = candYoloScore,
+                matchedPersonHeight = candPersonH,
+                faceWidthPx = cand.width,
+                faceHeightPx = cand.height,
+                imageWidthPx = imgW,
+                imageHeightPx = imgH
+            )
+            val confirmedFullBodySubject = corroboratedOutdoorFullBody || (
+                (preGateScenePersonCount in 1..6 || (maxScenePH > 0f && candPersonH >= maxScenePH * 0.55f)) &&
+                    candYoloScore >= 0.55f &&
+                    candPersonH >= 0.22f &&
+                    cand.hasStrongNeuralDetector &&
+                    (cand.corroborated || (candScrfd >= 0.64f && cand.landmarkCompletenessCount >= 4)) &&
+                    maxOf(cand.width / imgW, cand.height / imgH) >= 0.034f
+                )
             // For heavily bearded/costumed standing figures (e.g. Sinterklaas, Santa, helmeted/scarved
             // subjects), let a tall standing YOLO person's upscaled head-tile face (>= 48px, SCRFD >= 0.28,
             // 4 landmarks) enter Gate 2 even BEFORE anyone is named so it can archive silently into
@@ -14844,7 +14861,8 @@ class SmartRecognitionManager(
                         scrfdConfidence = cand.scrfdConfidence ?: 0f,
                         yoloPersonScore = yoloPersonScore,
                         corroborated = cand.corroborated,
-                        meshConfirmed = cand.meshConfirmed
+                        meshConfirmed = cand.meshConfirmed,
+                        cropPrimateMass = cropAnimal.primateMass
                     )
                     deferredLargeGroupPrimateVeto = deferredPrimateVeto && largePosedGroup
                     deferredBackRowPrimateVeto = deferredPrimateVeto && matchedPersonHeight >= 0.14f &&
@@ -14892,11 +14910,21 @@ class SmartRecognitionManager(
                     (cand.scrfdConfidence ?: 0f) >= 0.72f
                 val wholePhotoNonAnimalForJury = wholePhotoAnimal == null ||
                     (wholePhotoAnimal.animalMass < 0.25f && wholePhotoAnimal.primateMass < 0.10f)
+                val strongMlHumanSkinMouthForJury = hasStrongMlHumanSkinMouthForJury(
+                    overlapsSceneAnimal = overlapsSceneAnimal,
+                    confirmedFace = confirmedFace,
+                    landmarkCount = cand.landmarkCompletenessCount,
+                    cropMlLabels = subjectCropLabels,
+                    sceneMlLabels = subjectSceneLabels
+                )
                 val canDeferNonHumanToJury = semanticSearchEngine.isAvailable && (
                     ((cand.scrfdConfidence ?: 0f) >= 0.70f &&
                         (yoloPersonScore >= 0.35f || cand.meshConfirmed) &&
                         (cropAnimal?.animalMass ?: 0f) < 0.25f &&
                         (cropAnimal?.primateMass ?: 0f) < 0.10f) ||
+                        (wholePhotoNonAnimalForJury &&
+                            strongMlHumanSkinMouthForJury &&
+                            (cropAnimal?.primateMass ?: 0f) < 0.65f) ||
                         (wholePhotoNonAnimalForJury &&
                             (cropAnimal?.primateMass ?: 0f) < 0.45f &&
                             (
@@ -41965,6 +41993,48 @@ class SmartRecognitionManager(
             if (remainingPhotos > 0) "Library scan paused · $remainingPhotos remaining"
             else "Library scan paused"
 
+        internal fun hasStrongMlHumanSkinMouthForJury(
+            overlapsSceneAnimal: Boolean,
+            confirmedFace: Boolean,
+            landmarkCount: Int,
+            cropMlLabels: List<Pair<String, Float>>,
+            sceneMlLabels: List<Pair<String, Float>>
+        ): Boolean = !overlapsSceneAnimal &&
+            confirmedFace &&
+            landmarkCount >= 4 &&
+            cropMlLabels.any { (l, s) -> l.equals("Skin", true) && s >= 0.85f } &&
+            cropMlLabels.any { (l, s) -> (l.equals("Mouth", true) || l.equals("Smile", true)) && s >= 0.70f } &&
+            !SmartObjectVocabulary.hasFigurineOrToyCue(cropMlLabels, sceneMlLabels) &&
+            !SmartObjectVocabulary.hasArtworkOrMonochromeCropCue(cropMlLabels, sceneMlLabels) &&
+            cropMlLabels.none { (l, s) ->
+                s >= 0.45f && l.trim().lowercase(Locale.US) in setOf(
+                    "monkey", "primate", "ape", "wildlife", "bird", "reptile", "amphibian", "insect", "fish"
+                )
+            }
+
+        internal fun isCorroboratedOutdoorFullBodyGate1(
+            preGateScenePersonCount: Int,
+            totalCandidateCount: Int,
+            corroborated: Boolean,
+            scrfdConfidence: Float,
+            landmarkCount: Int,
+            yoloPersonScore: Float,
+            matchedPersonHeight: Float,
+            faceWidthPx: Float,
+            faceHeightPx: Float,
+            imageWidthPx: Float,
+            imageHeightPx: Float
+        ): Boolean = preGateScenePersonCount in 1..3 &&
+            totalCandidateCount in 1..3 &&
+            corroborated &&
+            scrfdConfidence >= 0.65f &&
+            landmarkCount >= 4 &&
+            yoloPersonScore >= 0.75f &&
+            matchedPersonHeight >= 0.12f &&
+            minOf(faceWidthPx, faceHeightPx) >= 26f &&
+            imageWidthPx > 0f && imageHeightPx > 0f &&
+            maxOf(faceWidthPx / imageWidthPx, faceHeightPx / imageHeightPx) >= 0.025f
+
         internal fun shouldDeferGroupAnimalVetoToJury(
             animalTaxVeto: Boolean,
             siglipAvailable: Boolean,
@@ -41979,14 +42049,26 @@ class SmartRecognitionManager(
             scrfdConfidence: Float,
             yoloPersonScore: Float,
             corroborated: Boolean,
-            meshConfirmed: Boolean
+            meshConfirmed: Boolean,
+            cropPrimateMass: Float = 1f
         ): Boolean {
-            if (!animalTaxVeto || !siglipAvailable || !hasGroupEvidence) return false
-            if (!confirmedHumanGroupScene && humanFaceCount < 4) return false
+            if (!animalTaxVeto || !siglipAvailable) return false
             if (wholePhotoAnimal == null || wholePhotoAnimal.animalMass >= 0.25f || wholePhotoAnimal.primateMass >= 0.10f) {
                 return false
             }
             if (overlapsSceneAnimal || landmarkCount < 4 || scrfdConfidence < 0.64f) return false
+            // Solo or small-group outdoor/indoor human in a ZERO-animal scene (`sceneAni < 0.08`,
+            // `scenePri < 0.02`) corroborated by BOTH face detectors + YOLO person body: tiny 35px
+            // ImageNet primate/dog hair blips (`macaque`, `Sussex spaniel`) must defer to SigLIP-2
+            // SubjectVerificationJury instead of insta-dropping!
+            val strongSoloHumanInZeroAnimalScene = confirmedFace &&
+                wholePhotoAnimal.animalMass < 0.08f &&
+                wholePhotoAnimal.primateMass < 0.02f &&
+                ((scrfdConfidence >= 0.80f && yoloPersonScore >= 0.75f) ||
+                    (scrfdConfidence >= 0.68f && yoloPersonScore >= 0.58f && cropPrimateMass < 0.10f))
+            if (strongSoloHumanInZeroAnimalScene) return true
+            if (!hasGroupEvidence) return false
+            if (!confirmedHumanGroupScene && humanFaceCount < 4) return false
             if (!confirmedFace && (wholePhotoAnimal.animalMass >= 0.15f || wholePhotoAnimal.primateMass >= 0.05f)) {
                 return false
             }

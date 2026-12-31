@@ -380,6 +380,24 @@ internal object SubjectVerificationJury {
         ) {
             return true
         }
+        // Branch 2d: unmistakable standing/seated outdoor living human (strong YOLO >= 0.85,
+        // body height >= 0.18, real >= 0.86, topNonHuman <= 0.08, clear >= 0.80, domOcc <= 0.12,
+        // tight >= 0.100) whose backlit/mid-distance SCRFD sits at 0.48..0.71 and hits a tiny
+        // <= 0.006 cosine near-tie with generic non-face-object prompts (e.g. pier/sky/blur).
+        val nfoNearTieSafe = nonFaceObjectScore.isFinite() &&
+            (nonFaceObjectScore - tightRealHumanScore) <= 0.006f
+        if (nfoNearTieSafe &&
+            yoloPersonScore >= 0.85f &&
+            matchedPersonHeight >= 0.18f &&
+            realHumanProb >= 0.86f &&
+            topNonHumanProb <= 0.08f &&
+            clearFaceOccProb >= 0.80f &&
+            dominantOccProb <= 0.12f &&
+            tightRealHumanScore >= 0.100f &&
+            ((dualDetectorCorroborated && scrfdConfidence >= 0.48f) || scrfdConfidence >= 0.55f)
+        ) {
+            return true
+        }
         // Branch 3: seated boat/vehicle/canoe group riders whose lower body is hidden behind the
         // gunwale (YOLO detects torso >= 0.45 with visible box height >= 0.04).
         val seatedGroupBodyClearFace = confirmedHumanGroupScene &&
