@@ -9361,10 +9361,11 @@ class SmartRecognitionManager(
         val sizeBonus = if (imageWidth > 0f) (cand.width / imageWidth).coerceIn(0f, 0.5f) else 0f
         val mlKitClassificationBonus = if (cand.hasClassification) 3.0f else 0f
         val neuralBonus = cand.faceConfidence * 2.2f
+        val tileZoomBonus = if (cand.sourceTileScale > 1.1f && (cand.detectedByMlKit || cand.faceConfidence >= 0.52f)) 1.5f else 0f
         return cand.landmarkCompletenessCount * 4f +
             mlKitClassificationBonus +
             neuralBonus +
-            (if (cand.sourceTileScale > 1.1f) 1.5f else 0f) -
+            tileZoomBonus -
             (if (cand.sourceTileScale < 0.95f) 0.5f else 0f) +
             sizeBonus
     }
@@ -9828,7 +9829,8 @@ class SmartRecognitionManager(
         neutralizeColorCast: Boolean = false,
         paddedCanvas: Boolean = false,
         minBlazeScore: Float = if (neutralizeColorCast) 0.54f else 0.60f,
-        lightweightProbeFirst: Boolean = false
+        lightweightProbeFirst: Boolean = false,
+        yuNetFallbackMinScore: Float? = null
     ): List<FaceEmbeddingEngine.DetectedFaceCandidate> {
         val sw = source.width
         val sh = source.height
@@ -9931,14 +9933,23 @@ class SmartRecognitionManager(
                     } else {
                         if (kotlin.math.abs(angleDeg) == 90f) {
                             val rotScrfd = scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
-                            if (rotScrfd != null) {
+                            if (!rotScrfd.isNullOrEmpty()) {
                                 rawFound.addAll(rotScrfd)
                             } else {
-                                yuNetDetector.detectPhoto(rotated)?.map { it.copy(sourceTileScale = 0.9f) }?.let(rawFound::addAll)
+                                val ynMin = yuNetFallbackMinScore ?: YuNetFaceDetector.MIN_SCORE
+                                yuNetDetector.detectPhoto(rotated, minScore = ynMin)
+                                    ?.map { it.copy(sourceTileScale = 0.9f) }
+                                    ?.let(rawFound::addAll)
                             }
-                        } else if (kotlin.math.abs(angleDeg) in 20f..45f || kotlin.math.abs(angleDeg) == 180f) {
-                            scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
-                                ?.let(rawFound::addAll)
+                        } else if (kotlin.math.abs(angleDeg) in 20f..180f) {
+                            val rotScrfd = scrfdDetector.detect(rotated, minScore = ScrfdFaceDecoder.DEFAULT_MIN_SCORE, sourceTileScale = 0.9f)
+                            if (!rotScrfd.isNullOrEmpty()) {
+                                rawFound.addAll(rotScrfd)
+                            } else if (yuNetFallbackMinScore != null && kotlin.math.abs(angleDeg) in 50f..120f) {
+                                yuNetDetector.detect(rotated, minScore = yuNetFallbackMinScore)
+                                    ?.map { it.copy(sourceTileScale = 0.9f) }
+                                    ?.let(rawFound::addAll)
+                            }
                         }
                         val mlFaces = runCatching {
                             Tasks.await(mlTask, ML_TIMEOUT_SEC, TimeUnit.SECONDS)
@@ -11237,13 +11248,18 @@ class SmartRecognitionManager(
             !hasAllFiveInnerLandmarks(dup) &&
             kept.hasScrfdGeometry &&
             (kept.scrfdConfidence ?: 0f) >= (dup.scrfdConfidence ?: 0f) - 0.08f
+        val preferStrongYuNetDup = !kept.detectedByMlKit &&
+            (kept.scrfdConfidence ?: 0f) < 0.52f &&
+            (kept.yuNetConfidence ?: 0f) < 0.52f &&
+            (dup.yuNetConfidence ?: 0f) >= 0.66f &&
+            dup.landmarkCompletenessCount >= 4
         val preferDupScrfdGeometry = preferSeamMirroredDup || preferUncollapsedDup || (!preferSeamMirroredKept && !preferUncollapsedKept &&
             dup.hasScrfdGeometry &&
             (dup.scrfdConfidence ?: 0f) >= 0.50f &&
             dup.landmarkCompletenessCount >= 4 &&
             scrfdZCompatible &&
             (!kept.hasScrfdGeometry || dupScrfdRank > keptScrfdRank + 0.08f))
-        val base = if (preferSeamMirroredDup) dup else if (preferSeamMirroredKept) kept else fusedSameSchema ?: if (preferDupScrfdGeometry) dup else kept
+        val base = if (preferSeamMirroredDup) dup else if (preferSeamMirroredKept) kept else fusedSameSchema ?: if (preferDupScrfdGeometry || preferStrongYuNetDup) dup else kept
         // Borrow ML Kit's 3D eulerX/eulerY ONLY when the face is upright (|eulerZ| <= 40°) and
         // ML Kit did not overshoot past 64° yaw on a strong 4-landmark SCRFD-10G detection!
         // When ML Kit overshoots (70..104°) on a genuine steep profile (or heavily rolled face),
@@ -12396,6 +12412,16 @@ class SmartRecognitionManager(
                             h.centerX in (headBmp.width * 0.22f)..(headBmp.width * 0.78f) &&
                                 h.centerY in (headBmp.height * 0.05f)..(headBmp.height * 0.72f)
                         }
+                        // A weak speculative HEAD_TILE_UPPER hit (< 0.52 SCRFD on a 70°-tilted face)
+                        // must NEVER block subsequent shadow-lift or rotated (±22°/±75°/±90°) rescues!
+                        fun hasStrongCenteredHeadHit() = localHits.any { h ->
+                            h.centerX in (headBmp.width * 0.22f)..(headBmp.width * 0.78f) &&
+                                h.centerY in (headBmp.height * 0.05f)..(headBmp.height * 0.72f) &&
+                                (h.detectedByMlKit ||
+                                    (h.scrfdConfidence ?: 0f) >= 0.52f ||
+                                    (h.yuNetConfidence ?: 0f) >= 0.66f ||
+                                    (h.neuralConfidence ?: 0f) >= 0.56f)
+                        }
                         if (!hasCenteredHeadHit() && rawHead.height >= (workBitmap.height * 0.18f).toInt()) {
                             // Tight upper-center head crop for heavily bearded/costumed/hatted standing
                             // persons (e.g. Sinterklaas with bishop miter & full beard) where the full
@@ -12477,7 +12503,7 @@ class SmartRecognitionManager(
                                 }
                             }
                         }
-                        if (!hasCenteredHeadHit()) {
+                        if (!hasStrongCenteredHeadHit()) {
                             // Local neon/LED cast monochrome retry on head tile before shadow-lift
                             if (hasExtremeColorCast(headBmp)) {
                                 val monoHead = runCatching { headBmp.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull()
@@ -12492,7 +12518,7 @@ class SmartRecognitionManager(
                                 }
                             }
                         }
-                        if (!hasCenteredHeadHit()) {
+                        if (!hasStrongCenteredHeadHit()) {
                             val headMeanLuma = estimateMeanLuma(headBmp)
                             val needsShadowLift = forceDeepRescue ||
                                 isDarkScene ||
@@ -12518,7 +12544,7 @@ class SmartRecognitionManager(
                                 // A neighboring face at the edge cannot rule out a tilted/upside-down face in this tile.
                                 // Keep the expensive ML Kit + SCRFD pass to +/-22°, then probe extreme angles with
                                 // BlazeFace-only first (~1.5 ms/angle) before confirming any winning angle.
-                                if (!hasCenteredHeadHit()) {
+                                if (!hasStrongCenteredHeadHit()) {
                                     localHits.addAll(
                                         runRotatedRescueFacePass(
                                             source = rotSource,
@@ -12527,7 +12553,7 @@ class SmartRecognitionManager(
                                         )
                                     )
                                 }
-                                if (!hasCenteredHeadHit()) {
+                                if (!hasStrongCenteredHeadHit()) {
                                     val hitExtremeAngle = probeExtremeAngleWithBlazeFace(
                                         source = rotSource,
                                         anglesDeg = floatArrayOf(-90f, 90f, -55f, 55f, 180f)
@@ -12537,10 +12563,30 @@ class SmartRecognitionManager(
                                             runRotatedRescueFacePass(
                                                 source = rotSource,
                                                 anglesDeg = floatArrayOf(hitExtremeAngle),
-                                                stopOnFirstHit = true
+                                                stopOnFirstHit = true,
+                                                yuNetFallbackMinScore = 0.66f
                                             )
                                         )
                                     }
+                                }
+                                // Salient foreground person head tile still unmatched after upright + ±22°
+                                // + BlazeFace probe (e.g. heavily leaning/sideways or wide-angle warped
+                                // friend resting on a partner's shoulder in dim warm bar light where both
+                                // SCRFD and shadow-lifted BlazeFace miss): probe RAW `headBmp` with fast
+                                // YuNet at ±75° / ±90° (~6 ms/angle, stops on first hit; Gate 1 + SigLIP-2
+                                // Face Jury still strictly verify every hit!).
+                                if (!hasStrongCenteredHeadHit() &&
+                                    !hSpec.isSmallScenicRescue &&
+                                    minOf(rawHead.width, rawHead.height) >= 96
+                                ) {
+                                    localHits.addAll(
+                                        runRotatedRescueFacePass(
+                                            source = headBmp,
+                                            anglesDeg = floatArrayOf(75f, -75f, 90f, -90f),
+                                            stopOnFirstHit = true,
+                                            yuNetFallbackMinScore = 0.66f
+                                        )
+                                    )
                                 }
                             } finally {
                                 liftedHead?.recycle()
@@ -12785,7 +12831,7 @@ class SmartRecognitionManager(
             (candidate.yuNetConfidence ?: 0f) >= 0.72f
         if (personScore >= 0.45f && hasHighConfNeural) return null
         if (personScore >= 0.72f &&
-            (candidate.scrfdConfidence ?: 0f) >= 0.52f &&
+            ((candidate.scrfdConfidence ?: 0f) >= 0.52f || (candidate.yuNetConfidence ?: 0f) >= 0.66f) &&
             candidate.landmarkCompletenessCount >= 4 &&
             semanticSearchEngine.isAvailable
         ) return null
@@ -14798,15 +14844,16 @@ class SmartRecognitionManager(
                 if (knownNamedOnlyMaskedBypass) {
                     emitTrace { "G2_KNOWN_MASKED_BYPASS idx=$idx box=[${"%.2f".format(Locale.US, detectedBox.left)},${"%.2f".format(Locale.US, detectedBox.top)},${"%.2f".format(Locale.US, detectedBox.right)},${"%.2f".format(Locale.US, detectedBox.bottom)}] scrfd=${"%.2f".format(Locale.US, cand.scrfdConfidence ?: -1f)} yolo=${"%.2f".format(Locale.US, yoloPersonScore)} mlH=${"%.2f".format(Locale.US, mlKitHumanConf)}" }
                 }
-                val strongForegroundYoloScrfd = (cand.scrfdConfidence ?: 0f) >= 0.68f &&
+                val strongNeuralScore = maxOf(cand.scrfdConfidence ?: 0f, cand.yuNetConfidence ?: 0f)
+                val strongForegroundYoloScrfd = strongNeuralScore >= 0.68f &&
                     ((yoloPersonScore >= 0.62f && (aiSubjectSaliency >= 0.60f || aiDepthScore >= 0.50f)) ||
-                        ((cand.scrfdConfidence ?: 0f) >= 0.70f &&
+                        (strongNeuralScore >= 0.70f &&
                             cand.landmarkCompletenessCount >= 4 &&
                             yoloPersonScore >= 0.75f &&
                             matchedPersonHeight >= 0.30f) ||
                         (confirmedHumanGroupScene &&
                             cand.landmarkCompletenessCount >= 4 &&
-                            (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+                            strongNeuralScore >= 0.72f &&
                             aiSubjectSaliency >= 0.50f &&
                             yoloPersonScore >= 0.30f))
                 confirmedFace = cand.meshConfirmed ||
@@ -15208,7 +15255,7 @@ class SmartRecognitionManager(
                         isHairOnlyCrop = isHairOnlyCrop,
                         isHairWithoutStrictFacialFeatures = SmartObjectVocabulary.isHairWithoutStrictFacialFeatures(cropMlLabels),
                         hasStrictFacialFeature = SmartObjectVocabulary.hasStrictFacialFeatureLabel(cropMlLabels),
-                        scrfdConfidence = cand.scrfdConfidence ?: 0f,
+                        scrfdConfidence = maxOf(cand.scrfdConfidence ?: 0f, cand.yuNetConfidence ?: 0f),
                         corroborated = cand.corroborated,
                         detectedByMlKit = cand.detectedByMlKit,
                         absEulerY = kotlin.math.abs(cand.eulerY),
@@ -15483,12 +15530,13 @@ class SmartRecognitionManager(
                 )
             // 5-point Procrustes alignment handles 360-deg roll cleanly (AdaFace norm 21-26 on 90-deg
             // sideways photos & tilted heads): only flag large roll as degraded when uncorroborated!
+            val strongRollNeuralConf = maxOf(cand.scrfdConfidence ?: 0f, cand.yuNetConfidence ?: 0f)
             val isUncorroboratedLargeRoll = kotlin.math.abs(cand.eulerZ) > 42f && !(
                 confirmedFace &&
                     cand.hasStrongNeuralDetector &&
                     cand.landmarkCompletenessCount >= 4 &&
-                    ((cand.scrfdConfidence ?: 0f) >= 0.72f ||
-                        ((cand.scrfdConfidence ?: 0f) >= 0.68f && rawFeatureNorm >= 21.0f && cand.width / imgW >= 0.14f)) &&
+                    (strongRollNeuralConf >= 0.72f ||
+                        (strongRollNeuralConf >= 0.68f && rawFeatureNorm >= 21.0f && cand.width / imgW >= 0.14f)) &&
                     rawFeatureNorm >= 19.0f &&
                     kotlin.math.abs(cand.eulerY) <= 34f &&
                     !isHairOnlyCrop &&
@@ -15676,13 +15724,14 @@ class SmartRecognitionManager(
                     cand.landmarkCompletenessCount >= 4 &&
                     (juryRealHumanProb < 0f || juryRealHumanProb >= 0.58f))
             )
+        val strongNeuralScore = maxOf(cand.scrfdConfidence ?: 0f, cand.yuNetConfidence ?: 0f)
         val isConfirmedForegroundSubject = (
             (aiSubjectSaliency >= 0.65f || aiDepthScore >= 0.56f) &&
-                (cand.scrfdConfidence ?: 0f) >= 0.68f &&
-                (yoloPersonScore >= 0.60f || (aiSubjectSaliency >= 0.85f && (cand.scrfdConfidence ?: 0f) >= 0.74f))
+                strongNeuralScore >= 0.68f &&
+                (yoloPersonScore >= 0.60f || (aiSubjectSaliency >= 0.85f && strongNeuralScore >= 0.74f))
             ) || (
             yoloPersonScore >= 0.62f &&
-                (cand.corroborated || (cand.scrfdConfidence ?: 0f) >= 0.62f) &&
+                (cand.corroborated || strongNeuralScore >= 0.62f) &&
                 (aiDepthScore < 0f || aiDepthScore >= 0.44f) &&
                 detectedBox.width >= 0.058f &&
                 (juryRealHumanProb < 0f || juryRealHumanProb >= 0.65f)
@@ -15750,7 +15799,7 @@ class SmartRecognitionManager(
                 juryRealHumanProb = juryRealHumanProb,
                 juryTopNonHumanProb = juryTopNonHumanProb,
                 landmarkCompletenessCount = cand.landmarkCompletenessCount,
-                scrfdConfidence = cand.scrfdConfidence ?: 0f,
+                scrfdConfidence = strongNeuralScore,
                 absEulerY = kotlin.math.abs(cand.eulerY),
                 minSidePx = minOf(cand.width, cand.height),
                 sharpnessScore = visualQualitySharpness,
@@ -15808,7 +15857,7 @@ class SmartRecognitionManager(
             !hasPrintCue && !hasToyCue && !isHairOnlyCrop &&
             isDarkSceneBlurRescueEligible(
                 meanLuma = visualQualityMeanLuma,
-                scrfdConfidence = cand.scrfdConfidence ?: 0f,
+                scrfdConfidence = strongNeuralScore,
                 landmarkCompletenessCount = cand.landmarkCompletenessCount,
                 juryRealHumanProb = juryRealHumanProb,
                 absEulerY = kotlin.math.abs(cand.eulerY),
@@ -15820,7 +15869,7 @@ class SmartRecognitionManager(
         val canCheckHighConfidenceSmallSoftFace = blurry && confirmedFace && !faceIsOnFlatSurface &&
             !hasPrintCue && !hasToyCue && !isHairOnlyCrop &&
             isHighConfidenceSmallSoftBlurRescueEligible(
-                scrfdConfidence = cand.scrfdConfidence ?: 0f,
+                scrfdConfidence = strongNeuralScore,
                 landmarkCompletenessCount = cand.landmarkCompletenessCount,
                 juryRealHumanProb = juryRealHumanProb,
                 absEulerY = kotlin.math.abs(cand.eulerY),
@@ -15832,7 +15881,7 @@ class SmartRecognitionManager(
         val canCheckBaseReadableGroupFace = blurry && (hasGroupEvidence || strongForegroundPair) &&
             confirmedFace && isConfirmedForegroundSubject && !faceIsOnFlatSurface &&
             yoloPersonScore >= 0.65f && matchedPersonHeight >= 0.20f && juryRealHumanProb >= 0.65f &&
-            cand.landmarkCompletenessCount >= 4 && (cand.scrfdConfidence ?: 0f) >= 0.72f &&
+            cand.landmarkCompletenessCount >= 4 && strongNeuralScore >= 0.72f &&
             kotlin.math.abs(cand.eulerY) <= 54f && FaceClusteringEngine.hasReadableGroupFaceDetail(
                 minSidePx = minOf(cand.width, cand.height),
                 sharpness = visualQualitySharpness,
@@ -16618,7 +16667,7 @@ class SmartRecognitionManager(
         val minGroupJuryScrfd = if (isConfirmedLargePosedGroupPeer || isBorderClippedHalfFace) 0.56f else 0.64f
         if (!confirmedFace &&
             cand.hasStrongNeuralDetector &&
-            (cand.scrfdConfidence ?: 0f) >= minGroupJuryScrfd &&
+            maxOf(cand.scrfdConfidence ?: 0f, cand.yuNetConfidence ?: 0f) >= minGroupJuryScrfd &&
             verdict.realHumanProb >= 0.68f &&
             (yoloPersonScore >= 0.48f || (confirmedHumanGroupScene && verdict.realHumanProb >= 0.72f))
         ) {
@@ -36485,10 +36534,18 @@ class SmartRecognitionManager(
                         // Run SCRFD-10G on ALL interactive rescue passes (including shadow-lifted,
                         // monochrome & rotated angles!) with an adaptive rescue threshold since the
                         // user explicitly tapped right on a missed face in the Viewer overlay.
+                        // When SCRFD misses (e.g. wide-angle/fisheye distorted or steep-tilted face),
+                        // also fall back to YuNet (`minScore = 0.62f`) on both upright and rotated ROIs!
                         val interactiveScrfdMin = scrfdMinOverride
                             ?: if (shadowLift || monochrome || angleDeg != 0f) 0.42f else 0.50f
-                        scrfdDetector.detect(work, minScore = interactiveScrfdMin, sourceTileScale = scaleFactor)?.let(rawWorkCandidates::addAll)
-                            ?: if (angleDeg == 0f) yuNetDetector.detect(work)?.let(rawWorkCandidates::addAll) else Unit
+                        val tapScrfdHits = scrfdDetector.detect(work, minScore = interactiveScrfdMin, sourceTileScale = scaleFactor)
+                        if (!tapScrfdHits.isNullOrEmpty()) {
+                            rawWorkCandidates.addAll(tapScrfdHits)
+                        } else {
+                            yuNetDetector.detect(work, minScore = 0.62f)
+                                ?.map { it.copy(sourceTileScale = scaleFactor) }
+                                ?.let(rawWorkCandidates::addAll)
+                        }
 
                         val invScale = 1f / scaleFactor.coerceAtLeast(0.05f)
                         if (angleDeg == 0f) {
@@ -36733,23 +36790,23 @@ class SmartRecognitionManager(
                         }
                     }
 
-                    // Stage 5: Tilted & lying-down head rescue (±20°, ±36°, ±90°, 180°) on both tight & wide windows
+                    // Stage 5: Tilted & lying-down head rescue (±20°, ±36°, ±70°, ±90°, 180°) on both tight & wide windows
                     if (bestHumanCand == null) {
-                        for (angle in floatArrayOf(-20f, 20f, -36f, 36f, -90f, 90f, 180f)) {
+                        for (angle in floatArrayOf(-20f, 20f, -36f, 36f, 70f, -70f, -90f, 90f, 180f)) {
                             roiFound.addAll(runDetectorOnNormalizedWindow(tightHalfW, tightHalfH, upscaleMinDim = 480, monochrome = isNeonPhoto, angleDeg = angle))
                             bestHumanCand = pickClosestToTarget(roiFound)
                             if (bestHumanCand != null) break
                         }
                     }
                     if (bestHumanCand == null) {
-                        for (angle in floatArrayOf(-90f, 90f, -24f, 24f, -40f, 40f)) {
+                        for (angle in floatArrayOf(70f, -70f, -90f, 90f, -24f, 24f, -40f, 40f)) {
                             roiFound.addAll(
                                 runDetectorOnNormalizedWindow(
                                     halfW = maxOf(medHalfW * 1.45f, 0.42f).coerceAtMost(0.50f),
                                     halfH = maxOf(medHalfH * 1.45f, 0.42f).coerceAtMost(0.50f),
                                     upscaleMinDim = 480,
                                     paddedCanvas = true,
-                                    shadowLift = kotlin.math.abs(angle) >= 60f,
+                                    shadowLift = false,
                                     monochrome = isNeonPhoto,
                                     angleDeg = angle
                                 )

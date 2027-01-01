@@ -3188,6 +3188,20 @@ class SemanticSegmentationEngine(private val context: Context) {
             allowCrowdedRescan = allowCrowdedRescan
         ).map { it.tile }
 
+        internal fun shouldGenerateOffCenterGiantCoupleTile(
+            personBox: PersonMemoryEngine.FaceBox,
+            onlyFace: PersonMemoryEngine.FaceBox
+        ): Boolean {
+            val pw = personBox.width
+            if (pw < 0.62f || !personBox.isValidBox || !onlyFace.isValidBox) return false
+            val relFaceX = (onlyFace.centerX - personBox.left) / pw.coerceAtLeast(1e-4f)
+            val emptyRight = (personBox.right - onlyFace.right).coerceAtLeast(0f)
+            val emptyLeft = (onlyFace.left - personBox.left).coerceAtLeast(0f)
+            val minEmptySpan = max(pw * 0.32f, 0.26f)
+            return (relFaceX < 0.36f && emptyRight >= minEmptySpan) ||
+                (relFaceX > 0.64f && emptyLeft >= minEmptySpan)
+        }
+
         internal fun computeUnmatchedPersonHeadTilesClassified(
             persons: List<ScenePerson>,
             existingFaceBoxes: List<PersonMemoryEngine.FaceBox>,
@@ -3261,7 +3275,7 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val pw = pb.width
                 val ph = pb.height
                 val isSmallScenic = smallScenicSet[p] == true
-                val isHorizontalPerson = pw > ph * 1.15f
+                val isHorizontalPerson = (pw * imageWidth) > (ph * imageHeight) * 1.15f
                 val touchesOuterLeft = pb.left <= 0.035f
                 val touchesOuterRight = pb.right >= 0.965f
                 val touchesOuterBorder = touchesOuterLeft || touchesOuterRight
@@ -3301,6 +3315,10 @@ class SemanticSegmentationEngine(private val context: Context) {
                 val hasOwnedMatchedFace = matchingFaces.isNotEmpty() && owners.any { it.person === p }
                 val isGiantMatchedSelfie = hasOwnedMatchedFace &&
                     matchingFaces.any { it.width >= 0.24f && it.width >= pw * 0.35f }
+                val onlyFace = matchingFaces.singleOrNull()
+                val offCenterGiantCoupleBox = isGiantMatchedSelfie &&
+                    onlyFace != null &&
+                    shouldGenerateOffCenterGiantCoupleTile(pb, onlyFace)
                 // Only request an outer-border half-face rescue tile when an edge-hugging person
                 // lacks a matched border face — NEVER on a full-frame centered solo selfie whose
                 // shoulders touch both frame edges while their large face is already matched!
@@ -3326,13 +3344,14 @@ class SemanticSegmentationEngine(private val context: Context) {
                         bNorm = headB,
                         isSmallScenic = isSmallScenic
                     )
-                } else if (matchingFaces.size == 1 && !isGiantMatchedSelfie && pw >= 0.14f && (pw * imageWidth) >= (ph * imageHeight) * 0.46f) {
-                    // Wide merged couple/hug box (e.g. two women hugging on beach!): if the only detected
-                    // face sits cleanly on one side, crop the opposite half so the partner isn't missed!
-                    val onlyFace = matchingFaces[0]
+                } else if (onlyFace != null && (!isGiantMatchedSelfie || offCenterGiantCoupleBox) && pw >= 0.14f && (pw * imageWidth) >= (ph * imageHeight) * 0.46f) {
+                    // Wide merged couple/hug box (e.g. two women hugging on beach, or a wide-angle
+                    // selfie with one giant face on the left and a friend leaning on their shoulder
+                    // on the right!): if the only detected face sits cleanly on one side, crop the
+                    // opposite half so the partner isn't missed!
                     val relFaceX = (onlyFace.centerX - pb.left) / pw.coerceAtLeast(1e-4f)
                     val relFaceY = (onlyFace.centerY - pb.top) / ph.coerceAtLeast(1e-4f)
-                    if (isHorizontalPerson && ph >= 0.22f && (relFaceY < 0.42f || relFaceY > 0.58f)) {
+                    if (!offCenterGiantCoupleBox && isHorizontalPerson && ph >= 0.22f && (relFaceY < 0.42f || relFaceY > 0.58f)) {
                         // Two lying-down friends stacked vertically inside a merged horizontal blob!
                         if (relFaceY < 0.42f) {
                             addTile(pb.left - pw * 0.12f, pb.top + ph * 0.36f, pb.right + pw * 0.12f, pb.bottom + ph * 0.18f)

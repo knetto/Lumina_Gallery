@@ -36,7 +36,11 @@ internal class YuNetFaceDetector(private val context: Context) {
 
     /** Null denotes an unavailable detector, an empty list denotes a successful negative. */
     @Synchronized
-    fun detect(source: Bitmap, contentSize: Int = SIZE): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
+    fun detect(
+        source: Bitmap,
+        contentSize: Int = SIZE,
+        minScore: Float = MIN_SCORE
+    ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
         if (unavailable) return null
         val detector = session ?: try {
             val modelFile = AiModelStorage.resolveModelFile(context, "face_detection_yunet_2023mar.onnx", minBytes = 100_000L)
@@ -101,7 +105,7 @@ internal class YuNetFaceDetector(private val context: Context) {
             work.channels.rewind()
             OnnxTensor.createTensor(env, work.channels, longArrayOf(1, 3, 640, 640)).use { tensor ->
                 detector.run(mapOf("input" to tensor)).use { result ->
-                    decode(result, work.dst, source.width, source.height)
+                    decode(result, work.dst, source.width, source.height, minScore)
                 }
             }
         } catch (oom: OutOfMemoryError) {
@@ -113,12 +117,15 @@ internal class YuNetFaceDetector(private val context: Context) {
         }
     }
 
-    fun detectPhoto(source: Bitmap): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
-        val full = detect(source) ?: return null
+    fun detectPhoto(
+        source: Bitmap,
+        minScore: Float = MIN_SCORE
+    ): List<FaceEmbeddingEngine.DetectedFaceCandidate>? {
+        val full = detect(source, minScore = minScore) ?: return null
         if (full.isNotEmpty() && full.none { it.width >= source.width * 0.22f }) return full
         // A face filling a selfie can exceed YuNet's effective size range. Project
         // the whole image at half scale so even a cropped face fits its receptive field.
-        val portraits = detect(source, SIZE / 2) ?: return full
+        val portraits = detect(source, SIZE / 2, minScore = minScore) ?: return full
         val w = source.width.toFloat()
         val h = source.height.toFloat()
         return full + portraits.filter { candidate ->
@@ -127,11 +134,18 @@ internal class YuNetFaceDetector(private val context: Context) {
         }
     }
 
-    private fun decode(result: OrtSession.Result, dst: Rect, width: Int, height: Int):
-        List<FaceEmbeddingEngine.DetectedFaceCandidate> {
+    private fun decode(
+        result: OrtSession.Result,
+        dst: Rect,
+        width: Int,
+        height: Int,
+        minScore: Float = MIN_SCORE
+    ): List<FaceEmbeddingEngine.DetectedFaceCandidate> {
         fun buffer(name: String) = (result.get(name).get() as OnnxTensor).floatBuffer
         val sx = width.toFloat() / dst.width()
         val sy = height.toFloat() / dst.height()
+        val effMinScore = minScore.coerceIn(0.45f, 0.99f)
+        val effMinScoreSq = effMinScore * effMinScore - 1e-5f
         val candidates = mutableListOf<FaceEmbeddingEngine.DetectedFaceCandidate>()
         for (stride in intArrayOf(8, 16, 32)) {
             val cols = SIZE / stride
@@ -143,9 +157,9 @@ internal class YuNetFaceDetector(private val context: Context) {
                 val c = cls[i].coerceIn(0f, 1f)
                 val o = obj[i].coerceIn(0f, 1f)
                 val prod = c * o
-                if (!prod.isFinite() || prod < MIN_SCORE_SQ_GUARD) continue
+                if (!prod.isFinite() || prod < effMinScoreSq) continue
                 val score = sqrt(prod)
-                if (!score.isFinite() || score < MIN_SCORE) continue
+                if (!score.isFinite() || score < effMinScore) continue
                 val col = i % cols
                 val row = i / cols
                 val cx = ((col + boxes[4*i]) * stride - dst.left) * sx
