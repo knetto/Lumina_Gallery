@@ -6,6 +6,7 @@ import com.luminagallery.drive.data.repository.ai.AnimalTaxonomy
 import com.luminagallery.drive.data.repository.ai.FaceClusteringEngine
 import com.luminagallery.drive.data.repository.ai.PersonMemoryEngine.FaceBox
 import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine
+import com.luminagallery.drive.data.repository.ai.PetRecognitionEngine.PetSpecies
 import com.luminagallery.drive.data.repository.ai.SemanticSegmentationEngine
 import com.luminagallery.drive.data.repository.ai.SmartRecognitionManager
 import com.luminagallery.drive.data.repository.ai.SubjectVerificationJury
@@ -32,6 +33,12 @@ import kotlin.math.sqrt
  *  5. Surgical v12 auto-heal backfill targeting only collages + cached pet-cue photos.
  */
 class CatAndCollageDetectionTest {
+
+    private fun probs(vararg entries: Pair<Int, Float>): FloatArray {
+        val arr = FloatArray(1000)
+        for ((idx, v) in entries) arr[idx] = v
+        return arr
+    }
 
     private fun petScores(vararg entries: Pair<PetConcept, Float>): FloatArray {
         val arr = FloatArray(PetConcept.entries.size) { 0.020f }
@@ -689,5 +696,225 @@ class CatAndCollageDetectionTest {
                 SubjectVerificationJury.PetVerdict(0f, 0f, PetConcept.TOY_OR_STATUE, 1f, reject = true, reason = "masked-wild-printed-or-screen")
             )
         )
+    }
+
+    @Test
+    fun `overhead petted cat survives noisy ML Kit Horn-Goat-Toy labels, person-occluded wild-rival blips, and weak raw accepts while wildlife stays blocked`() {
+        // 1. Exact 20260731_122552.jpg EfficientNet-Lite2 distribution (CAT=0.09, DOG=0.29, PRIM=0.023,
+        //    HOOF=0, PIG=0, BEAR=0, TED=0) + YOLO11m-seg CAT=0.945 + noisy ML Kit Horn/Goat/Toy tags:
+        //    must defer cleanly to SigLIP-2 Pet Jury (never return null pre-Jury!).
+        val overheadCatProbs = probs(
+            285 to 0.05f, // Egyptian cat
+            284 to 0.04f, // Siamese cat
+            232 to 0.14f, // Border collie tail bleed on black-and-white tuxedo coat
+            240 to 0.15f, // Appenzeller tail bleed
+            384 to 0.008f // tiny indri bleed (< 0.05)
+        )
+        val noisyMlLabels = listOf(
+            "Ear" to 0.82f,
+            "Dog" to 0.77f,
+            "Horn" to 0.72f,
+            "Fun" to 0.68f,
+            "Goat" to 0.62f,
+            "Toy" to 0.52f
+        )
+        val det = PetRecognitionEngine.detectDomesticPet(
+            probs = overheadCatProbs,
+            analysis = AnimalTaxonomy.analyze(overheadCatProbs),
+            mlKitLabels = noisyMlLabels,
+            isLocalizedCrop = true,
+            semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+            semanticScore = 0.945f,
+            deferWildToJury = true
+        )
+        assertNotNull("Strong YOLO CAT=0.945 with clean EffNet wildlife must defer noisy ML Kit labels to SigLIP-2", det)
+        assertEquals(PetSpecies.CAT, det!!.species)
+
+        // Negative Control 1A: Unmistakable swine/zoo ML Kit labels (Pig, Monkey, Elephant) STAY strictly vetoed!
+        for (zooLbl in listOf("Pig", "Monkey", "Elephant", "Giraffe", "Zebra")) {
+            assertNull(
+                "Unmistakable zoo/swine label '$zooLbl' must stay blocked even at YOLO 0.945",
+                PetRecognitionEngine.detectDomesticPet(
+                    probs = overheadCatProbs,
+                    analysis = AnimalTaxonomy.analyze(overheadCatProbs),
+                    mlKitLabels = listOf(zooLbl to 0.65f, "Dog" to 0.77f),
+                    isLocalizedCrop = true,
+                    semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                    semanticScore = 0.945f,
+                    deferWildToJury = true
+                )
+            )
+        }
+        // Negative Control 1B: Real hoofed/teddy EfficientNet mass STAY blocked even at YOLO 0.945!
+        val realGoatProbs = probs(285 to 0.12f, 232 to 0.16f, 350 to 0.08f /* ibex/goat */)
+        assertNull(
+            "Crop with real hoofed EfficientNet mass must stay blocked",
+            PetRecognitionEngine.detectDomesticPet(
+                probs = realGoatProbs,
+                analysis = AnimalTaxonomy.analyze(realGoatProbs),
+                mlKitLabels = listOf("Goat" to 0.62f, "Horn" to 0.72f),
+                isLocalizedCrop = true,
+                semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.945f,
+                deferWildToJury = true
+            )
+        )
+        val realPlushProbs = probs(285 to 0.12f, 232 to 0.16f, 850 to 0.20f /* teddy */)
+        assertNull(
+            "Crop with teddy EfficientNet mass + ML Kit Toy must stay blocked",
+            PetRecognitionEngine.detectDomesticPet(
+                probs = realPlushProbs,
+                analysis = AnimalTaxonomy.analyze(realPlushProbs),
+                mlKitLabels = listOf("Toy" to 0.65f, "Plush" to 0.60f),
+                isLocalizedCrop = true,
+                semanticCocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.945f,
+                deferWildToJury = true
+            )
+        )
+
+        // 2. Person-occluded raw wild-rival retry: Bear/Panda/Swan/Sloth blip on cluttered crop
+        //    is retry-eligible ONLY via strict natural-bg person carving; Monkey/Lemur/Pig/Cow/Wolf STAY blocked!
+        val rawBearBlip = SubjectVerificationJury.PetVerdict(
+            domesticPetProb = 0f,
+            claimedSpeciesProb = 0f,
+            topNonPet = PetConcept.WILD_ZOO_ANIMAL,
+            topNonPetProb = 1f,
+            reject = true,
+            reason = "wild-rival-Bear",
+            rawTightMaxWildProb = 1f
+        )
+        assertTrue(rawBearBlip.isPersonOccludedWildRivalRetryEligible)
+        assertFalse("Must NOT open studio-gray clutter path", rawBearBlip.isClutterOnlyRejection)
+        for (blocked in listOf("Monkey", "Lemur", "Gorilla", "Pig", "Boar", "Cow", "Sheep", "Horse", "Wolf", "Lion", "Elephant")) {
+            val blockedV = rawBearBlip.copy(reason = "wild-rival-$blocked")
+            assertFalse("Unmistakable zoo/livestock rival '$blocked' must NEVER retry", blockedV.isPersonOccludedWildRivalRetryEligible)
+        }
+
+        // After person carving + 180 deg, real tuxedo cat passes strictly (DOM=0.96, CAT=0.88, clean rival)
+        val carved180 = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(
+                PetConcept.CAT to 0.114f,
+                PetConcept.DOG to 0.088f,
+                PetConcept.TOY_OR_STATUE to 0.065f,
+                PetConcept.PERSON to 0.064f
+            ),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawBearBlip,
+            temperature = 112.8f,
+            wildRival = SubjectVerificationJury.WildRivalEvidence(
+                tightRivalLabel = "Swan",
+                tightRivalCos = 0.082f,
+                tightClaimedCos = 0.115f,
+                isSigLip2 = true
+            ),
+            allowPersonOccludedConfirmation = true
+        )
+        assertNotNull(carved180)
+        assertFalse("Person-carved 180 deg tuxedo cat must pass strictly after Bear blip", carved180!!.reject)
+        assertTrue(carved180.domesticPetProb >= 0.85f && carved180.claimedSpeciesProb >= 0.75f)
+
+        // Negative Control 2: Real bear next to a person stays rejected after person carving!
+        val realBearAfterCarve = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(PetConcept.CAT to 0.095f, PetConcept.BEAR_WILD to 0.085f),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawBearBlip,
+            temperature = 112.8f,
+            wildRival = SubjectVerificationJury.WildRivalEvidence(
+                tightRivalLabel = "Bear",
+                tightRivalCos = 0.115f,
+                tightClaimedCos = 0.090f,
+                isSigLip2 = true
+            ),
+            allowPersonOccludedConfirmation = true
+        )
+        assertNotNull(realBearAfterCarve)
+        assertTrue("Real bear must STILL be rejected after person carving", realBearAfterCarve!!.reject)
+
+        // 3. Weak raw acceptance (watch11 seq=324: dom=0.66, DOG=0.32, CAT=0.19 < 0.45) upgrades
+        //    cleanly via allowPersonOccludedConfirmation!
+        val weakRawAccept = SubjectVerificationJury.PetVerdict(
+            domesticPetProb = 0.66f,
+            claimedSpeciesProb = 0.19f,
+            topNonPet = PetConcept.PERSON,
+            topNonPetProb = 0.31f,
+            reject = false,
+            reason = "accept",
+            resolvedDomesticConcept = PetConcept.DOG,
+            resolvedDomesticProb = 0.32f
+        )
+        val upgradedWeak = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(PetConcept.CAT to 0.112f, PetConcept.DOG to 0.086f, PetConcept.PERSON to 0.062f),
+            claimed = PetConcept.CAT,
+            rawVerdict = weakRawAccept,
+            temperature = 112.8f,
+            allowPersonOccludedConfirmation = true
+        )
+        assertNotNull(upgradedWeak)
+        assertFalse(upgradedWeak!!.reject)
+        assertTrue("Upgraded verdict must boost CAT probability decisively", upgradedWeak.claimedSpeciesProb >= 0.70f)
+
+        // 4. Proposal gate promotion & monotonicity:
+        //    4A: Pre-fallback overhead cat confirmed by natural-bg person carving promotes to standardPass
+        //        even with ZERO prior established clusters (`canAttachToEstablishedCluster = false`)!
+        val promoted = PetRecognitionEngine.evaluatePetProposalGate(
+            isPreFallbackAttachOnly = true,
+            hasLocalizedOrMaskedDetection = false,
+            acceptedByMaskedJury = true,
+            acceptedByNaturalBgPersonCarve = true,
+            portraitConfirmed = false,
+            vetoedByVlm = false,
+            resolvedMatchesClaimed = true,
+            resolvedDomesticProb = 0.96f,
+            resolvedClaimedProb = 0.85f,
+            resolvedReason = "accept-masked",
+            yoloScore = 0.945f,
+            cropWildCleanForAttachRescue = true,
+            canAttachToEstablishedCluster = false,
+            rawClutterOrFluffyBedEligible = false
+        )
+        assertTrue("Natural-bg person-carved high-margin verdict must promote to verifiedProposal", promoted.verifiedProposal)
+        assertFalse(promoted.attachOnlyRescuePass)
+
+        //    4B: Monotonicity — dualConfirmedIndoorPet that passed raw Jury with low claimed prob (0.19)
+        //        falls cleanly into attachOnlyRescuePass instead of vanishing with both false!
+        val monotonicAttach = PetRecognitionEngine.evaluatePetProposalGate(
+            isPreFallbackAttachOnly = false,
+            hasLocalizedOrMaskedDetection = false,
+            acceptedByMaskedJury = false,
+            acceptedByNaturalBgPersonCarve = false,
+            portraitConfirmed = false,
+            vetoedByVlm = false,
+            resolvedMatchesClaimed = true,
+            resolvedDomesticProb = 0.66f,
+            resolvedClaimedProb = 0.19f,
+            resolvedReason = "accept",
+            yoloScore = 0.93f,
+            cropWildCleanForAttachRescue = true,
+            canAttachToEstablishedCluster = true,
+            rawClutterOrFluffyBedEligible = false
+        )
+        assertFalse(monotonicAttach.verifiedProposal)
+        assertTrue("Jury-accepted low-margin proposal must not vanish when established cluster exists", monotonicAttach.attachOnlyRescuePass)
+
+        //    4C: Negative control — vetoed plush toy / wild animal must return BOTH false!
+        val rejectedControl = PetRecognitionEngine.evaluatePetProposalGate(
+            isPreFallbackAttachOnly = true,
+            hasLocalizedOrMaskedDetection = false,
+            acceptedByMaskedJury = false,
+            acceptedByNaturalBgPersonCarve = false,
+            portraitConfirmed = false,
+            vetoedByVlm = true,
+            resolvedMatchesClaimed = true,
+            resolvedDomesticProb = 0.10f,
+            resolvedClaimedProb = 0.08f,
+            resolvedReason = "wild-TOY_OR_STATUE",
+            yoloScore = 0.88f,
+            cropWildCleanForAttachRescue = true,
+            canAttachToEstablishedCluster = true,
+            rawClutterOrFluffyBedEligible = false
+        )
+        assertFalse(rejectedControl.verifiedProposal)
+        assertFalse(rejectedControl.attachOnlyRescuePass)
     }
 }

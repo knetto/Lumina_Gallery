@@ -483,6 +483,64 @@ object PetRecognitionEngine {
         "cow", "cattle", "sheep", "goat"
     )
 
+    internal data class PetProposalGateDecision(
+        val verifiedProposal: Boolean,
+        val attachOnlyRescuePass: Boolean
+    )
+
+    /**
+     * Pure-Kotlin monotonicity & promotion gate deciding whether a pet proposal passes as a full
+     * `standardPass` (`verifiedProposal = true`) or falls back to strict `attachOnlyRescuePass`:
+     *  - Promotes an overhead/person-occluded `YOLO CAT/DOG >= 0.70` crop to a full standard pet
+     *    when natural-background person carving (+ `180°` check) independently confirms the exact
+     *    claimed species with high SigLIP-2 margin (`DOM >= 0.65`, `claimed >= 0.45`) and zero
+     *    wildlife/toy/depiction cues — even on brand-new photos before any cluster exists!
+     *  - Prevents monotonicity black holes where a Jury-accepted proposal (`!vetoedByVlm`) with
+     *    low raw `claimedSpeciesProb < 0.45` (e.g. `dualConfirmedIndoorPet` or `isPreFallbackAttachOnly`)
+     *    previously had BOTH `verifiedProposal = false` AND `attachOnlyRescuePass = false`!
+     */
+    internal fun evaluatePetProposalGate(
+        isPreFallbackAttachOnly: Boolean,
+        hasLocalizedOrMaskedDetection: Boolean,
+        acceptedByMaskedJury: Boolean,
+        acceptedByNaturalBgPersonCarve: Boolean,
+        portraitConfirmed: Boolean,
+        vetoedByVlm: Boolean,
+        resolvedMatchesClaimed: Boolean,
+        resolvedDomesticProb: Float,
+        resolvedClaimedProb: Float,
+        resolvedReason: String?,
+        yoloScore: Float,
+        cropWildCleanForAttachRescue: Boolean,
+        canAttachToEstablishedCluster: Boolean,
+        rawClutterOrFluffyBedEligible: Boolean
+    ): PetProposalGateDecision {
+        val promotedByPersonCarvedJury = acceptedByNaturalBgPersonCarve &&
+            !vetoedByVlm &&
+            resolvedMatchesClaimed &&
+            yoloScore >= 0.70f &&
+            cropWildCleanForAttachRescue &&
+            resolvedDomesticProb >= 0.65f &&
+            resolvedClaimedProb >= 0.45f
+        val verifiedProposal = promotedByPersonCarvedJury || (
+            !isPreFallbackAttachOnly && (
+                hasLocalizedOrMaskedDetection ||
+                    acceptedByMaskedJury ||
+                    (!vetoedByVlm && resolvedMatchesClaimed && (
+                        resolvedClaimedProb >= 0.45f ||
+                            (portraitConfirmed && resolvedReason == "accept-dual-clutter")
+                        ))
+                )
+            )
+        val attachOnlyRescuePass = !verifiedProposal &&
+            canAttachToEstablishedCluster &&
+            (!vetoedByVlm || rawClutterOrFluffyBedEligible)
+        return PetProposalGateDecision(
+            verifiedProposal = verifiedProposal,
+            attachOnlyRescuePass = attachOnlyRescuePass
+        )
+    }
+
     internal fun dualConfirmedIndoorPetProposal(
         crop: AnimalTaxonomy.Analysis,
         labels: List<Pair<String, Float>>,
@@ -1265,8 +1323,26 @@ object PetRecognitionEngine {
             bearMass < 0.04f &&
             analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < 0.10f &&
             analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) < 0.05f
+        val juryVerifiedStrongYoloCatOrDog = deferWildToJury && isLocalizedCrop &&
+            (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
+                semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG) &&
+            semanticScore >= 0.78f &&
+            (catMass + dogMass) >= 0.24f &&
+            bigCatMass < 0.04f &&
+            wildCanineMass < 0.04f &&
+            bearMass < 0.04f &&
+            analysis.primateMass < 0.04f &&
+            analysis.hoofedOrPigMass < 0.03f &&
+            analysis.pigMass < 0.02f &&
+            analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) < 0.03f &&
+            analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < 0.03f &&
+            analysis.massOf(AnimalTaxonomy.Group.PANDA) < 0.03f &&
+            (probs.size <= 850 || probs[850] < 0.06f) &&
+            analysis.piggyBankProb < 0.05f
         val allowHorsePaddockMl = allowHorse && (semIsHorseEarly || mlExplicitHorseEarly || horseMassEarly >= 0.28f)
-        val deferMlWildlifeToJury = juryVerifiedStrongDomesticCatOrDog || juryVerifiedStrongRabbitOrGuineaPig ||
+        val deferMlWildlifeToJury = juryVerifiedStrongDomesticCatOrDog ||
+            juryVerifiedStrongYoloCatOrDog ||
+            juryVerifiedStrongRabbitOrGuineaPig ||
             (deferWildToJury && juryVerifiedOptInHorse)
         val deferSoftMlWildlife = strongCocoDomestic ||
             (deferWildToJury && isLocalizedCrop && semIsDomesticMammal && (catMass + dogMass) >= 0.28f &&
@@ -1279,7 +1355,7 @@ object PetRecognitionEngine {
         val deferFarmLivestockToJury = deferMlWildlifeToJury &&
             isLocalizedCrop &&
             semIsDomesticMammal &&
-            (catMass >= 0.55f || dogMass >= 0.55f) &&
+            ((catMass >= 0.55f || dogMass >= 0.55f) || juryVerifiedStrongYoloCatOrDog) &&
             analysis.hoofedOrPigMass < 0.05f
         val hasFarmLivestockLabel = !deferFarmLivestockToJury && lowerMl.any { (lbl, conf) ->
             conf >= 0.58f && lbl in FARM_LIVESTOCK_MLKIT_LABELS
@@ -1447,9 +1523,9 @@ object PetRecognitionEngine {
             !rodentBlocksHighConfRescue &&
             birdMass < minorReptileBirdCeil &&
             analysis.humanCueMass < 0.30f &&
-            lowerMl.none { (lbl, conf) ->
+            (juryVerifiedStrongYoloCatOrDog || lowerMl.none { (lbl, conf) ->
                 conf >= 0.45f && lbl in setOf("toy", "stuffed toy", "plush", "teddy", "doll", "figurine", "statue", "sculpture")
-            }
+            })
         ) {
             val domesticMass = catMass + dogMass
             // Require species-specific cat/dog ML Kit labels (excluding generic "pet") so rabbits

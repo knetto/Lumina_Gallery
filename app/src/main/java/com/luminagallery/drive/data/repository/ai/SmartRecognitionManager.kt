@@ -20740,6 +20740,69 @@ class SmartRecognitionManager(
         videoFrameIndex: Int = 0,
         outUnmatchedVideoPetTracks: MutableList<Pair<PetRecognitionEngine.PetSpecies, FaceClusteringEngine.VideoTrackObservation>>? = null
     ): List<DetectedFaceEntity> {
+        val monitorOn = liveMonitor.isEnabled
+        val prevTraceCtx = if (monitorOn) activeTracePhotoContext.get() else null
+        if (monitorOn) activeTracePhotoContext.set("${item.id}|${item.name}")
+        return try {
+            processDomesticPetsCore(
+                bitmap = bitmap,
+                item = item,
+                wholeProbs = wholeProbs,
+                wholeAnimal = wholeAnimal,
+                rawMlLabels = rawMlLabels,
+                now = now,
+                clusters = clusters,
+                dirtyClusterIds = dirtyClusterIds,
+                savedMemoryLookup = savedMemoryLookup,
+                humanFaceBoxes = humanFaceBoxes,
+                coOccurringAdultIds = coOccurringAdultIds,
+                photoCity = photoCity,
+                photoLatitude = photoLatitude,
+                photoLongitude = photoLongitude,
+                frameSuffix = frameSuffix,
+                alreadyAssignedPersonIds = alreadyAssignedPersonIds,
+                previousFramePersonIds = previousFramePersonIds,
+                preservedBoxes = preservedBoxes,
+                preservedPetBoxesByPerson = preservedPetBoxesByPerson,
+                stagedCrops = stagedCrops,
+                sceneOverview = sceneOverview,
+                sceneSemanticInt8 = sceneSemanticInt8,
+                mediaProvenance = mediaProvenance,
+                videoFrameIndex = videoFrameIndex,
+                outUnmatchedVideoPetTracks = outUnmatchedVideoPetTracks
+            )
+        } finally {
+            if (monitorOn) activeTracePhotoContext.set(prevTraceCtx)
+        }
+    }
+
+    private fun processDomesticPetsCore(
+        bitmap: Bitmap,
+        item: MediaItem,
+        wholeProbs: FloatArray?,
+        wholeAnimal: AnimalTaxonomy.Analysis?,
+        rawMlLabels: List<Pair<String, Float>>,
+        now: Long,
+        clusters: LinkedHashMap<String, MutableClusterState>,
+        dirtyClusterIds: LinkedHashSet<String>,
+        savedMemoryLookup: SavedMemoryLookup = SavedMemoryLookup.EMPTY,
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        coOccurringAdultIds: Set<String> = emptySet(),
+        photoCity: String? = null,
+        photoLatitude: Double? = null,
+        photoLongitude: Double? = null,
+        frameSuffix: String = "",
+        alreadyAssignedPersonIds: Set<String> = emptySet(),
+        previousFramePersonIds: Set<String> = emptySet(),
+        preservedBoxes: List<PersonMemoryEngine.FaceBox> = emptyList(),
+        preservedPetBoxesByPerson: Map<String, List<PersonMemoryEngine.FaceBox>> = emptyMap(),
+        stagedCrops: MutableSet<String>? = null,
+        sceneOverview: SemanticSegmentationEngine.SceneOverview? = null,
+        sceneSemanticInt8: ByteArray? = null,
+        mediaProvenance: FaceClusteringEngine.MediaProvenance,
+        videoFrameIndex: Int = 0,
+        outUnmatchedVideoPetTracks: MutableList<Pair<PetRecognitionEngine.PetSpecies, FaceClusteringEngine.VideoTrackObservation>>? = null
+    ): List<DetectedFaceEntity> {
         val imgW = bitmap.width
         val imgH = bitmap.height
         if (imgW < 64 || imgH < 64) return emptyList()
@@ -20870,7 +20933,7 @@ class SmartRecognitionManager(
             wholeLynxProb < wholeCatMass * 0.25f &&
             wholeNonLynxBigCat < wholeCatMass * 0.22f
         val effectiveBigCatSceneMass = if (hasStrongYoloDomesticCatOnly) 0f else wholeBigCatMass
-        val hasLivestockOrZooInScene = livestockZooAnimals.isNotEmpty() ||
+        val hasVisualWildOrLivestockScene = livestockZooAnimals.isNotEmpty() ||
             (wholeAnimal?.hoofedOrPigMass ?: 0f) >= 0.08f ||
             (wholeAnimal?.pigMass ?: 0f) >= 0.05f ||
             (wholeAnimal?.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) ?: 0f) >= 0.12f ||
@@ -20879,13 +20942,14 @@ class SmartRecognitionManager(
                 effectiveBigCatSceneMass +
                 effectiveWildCanineSceneMass +
                 (wholeAnimal?.massOf(AnimalTaxonomy.Group.PANDA) ?: 0f)) >= 0.10f ||
-            rawMlLabels.any { (lbl, conf) ->
-                val lower = lbl.trim().lowercase(Locale.US)
-                conf >= 0.45f &&
-                    !(allowOptInHorse && (lower == "horse" || lower == "pony" || lower in PetRecognitionEngine.HORSE_PADDOCK_MLKIT_LABELS)) &&
-                    lower in ZOO_OR_LIVESTOCK_SCENE_LABELS
-            } ||
             semanticSearchEngine.hasZooEnclosureOrWildlifeSceneFromBlob(sceneSemanticInt8)
+        val hasMlWildOrLivestockSceneLabel = rawMlLabels.any { (lbl, conf) ->
+            val lower = lbl.trim().lowercase(Locale.US)
+            conf >= 0.45f &&
+                !(allowOptInHorse && (lower == "horse" || lower == "pony" || lower in PetRecognitionEngine.HORSE_PADDOCK_MLKIT_LABELS)) &&
+                lower in ZOO_OR_LIVESTOCK_SCENE_LABELS
+        }
+        val hasLivestockOrZooInScene = hasVisualWildOrLivestockScene || hasMlWildOrLivestockSceneLabel
 
         // Build exact enabled COCO animal class allowlist so disabled/wild classes (e.g. wild birds
         // when BIRD is off, horses when HORSE is off) skip mask decoding & RGB bilateral filters!
@@ -21255,6 +21319,8 @@ class SmartRecognitionManager(
                     else -> null
                 }
                 var maskedBmpForSecondOpinion: Bitmap? = null
+                var naturalBgCarvedBmp: Bitmap? = null
+                var attemptedNaturalBgCarve = false
                 var maskedProbs: FloatArray? = null
                 var maskedAnalysis: AnimalTaxonomy.Analysis? = null
                 var maskedCropDetection: PetRecognitionEngine.PetDetection? = null
@@ -21265,6 +21331,7 @@ class SmartRecognitionManager(
                         subAnalysis.massOf(AnimalTaxonomy.Group.BEAR) < 0.05f &&
                         (subProbs.getOrNull(850) ?: 0f) < 0.25f
                     val fgMaskForSecondOpinion = if (isConfidentYoloCatOrDog) semReg.foregroundMask else null
+                    val hasAnyPersonInPhoto = humanFaceBoxes.isNotEmpty() || animalScene?.persons?.isNotEmpty() == true
                     val shouldTryMaskedEff = isConfidentYoloCatOrDog &&
                         fgMaskForSecondOpinion != null &&
                         rawWildSafeForMaskedEff &&
@@ -21275,19 +21342,32 @@ class SmartRecognitionManager(
                             subAnalysis.primateMass >= 0.05f ||
                             subAnalysis.humanCueMass >= 0.20f ||
                             (subAnalysis.massOf(AnimalTaxonomy.Group.CAT) + subAnalysis.massOf(AnimalTaxonomy.Group.DOG)) < 0.42f) &&
-                        (humanFaceBoxes.isNotEmpty() || isCollagePhoto)
+                        (hasAnyPersonInPhoto || isCollagePhoto)
                     if (shouldTryMaskedEff) {
-                        maskedBmpForSecondOpinion = buildPersonCarvedMaskedPetBitmap(
+                        // Prefer natural-background person-mask removal first when >= 4% YOLO person
+                        // overlap exists (preserves rug/couch context and jumps EfficientNet CAT mass ~5x
+                        // on overhead petting photos vs flat studio-gray masking!).
+                        if (hasAnyPersonInPhoto) {
+                            attemptedNaturalBgCarve = true
+                            naturalBgCarvedBmp = buildPersonRemovedNaturalBgPetBitmap(
+                                source = bitmap,
+                                petBox = region.box,
+                                petMask = fgMaskForSecondOpinion,
+                                petMaskW = semReg.maskWidth,
+                                petMaskH = semReg.maskHeight,
+                                humanFaceBoxes = humanFaceBoxes
+                            )
+                        }
+                        val effSecondOpinionBmp = naturalBgCarvedBmp ?: buildPersonCarvedMaskedPetBitmap(
                             source = bitmap,
                             petBox = region.box,
                             foregroundMask = fgMaskForSecondOpinion,
                             maskWidth = semReg.maskWidth,
                             maskHeight = semReg.maskHeight,
                             humanFaceBoxes = humanFaceBoxes
-                        )
-                        val mBmp = maskedBmpForSecondOpinion
-                        if (mBmp != null) {
-                            val mp = objectEngine.classifyProbabilities(mBmp, preserveFullFrame = true)
+                        ).also { maskedBmpForSecondOpinion = it }
+                        if (effSecondOpinionBmp != null) {
+                            val mp = objectEngine.classifyProbabilities(effSecondOpinionBmp, preserveFullFrame = true)
                             if (mp != null) {
                                 maskedProbs = mp
                                 val ma = AnimalTaxonomy.analyze(mp)
@@ -21344,6 +21424,15 @@ class SmartRecognitionManager(
                         semReg.meanAnimalProb < 0.62f &&
                         humanFaceBoxes.isNotEmpty() &&
                         isDarkOrBacklitCrop(subBmp)
+                    val eligibleForPersonOccludedFallback = det == null &&
+                        isConfidentYoloCatOrDog &&
+                        claimedYoloSpecies != null &&
+                        claimedYoloSpecies in effectiveEnabledSpecies &&
+                        !hasVisualWildOrLivestockScene &&
+                        cropWildCleanForAttachRescue &&
+                        semanticSearchEngine.isAvailable &&
+                        semReg.meanAnimalProb >= 0.72f &&
+                        naturalBgCarvedBmp != null
                     val eligibleForAttachOnlyFallback = det == null &&
                         isConfidentYoloCatOrDog &&
                         claimedYoloSpecies != null &&
@@ -21352,7 +21441,7 @@ class SmartRecognitionManager(
                         semanticSearchEngine.isAvailable &&
                         (semReg.meanAnimalProb >= 0.62f || isBacklitAttachEligible)
 
-                    val effectiveDet = det ?: if (eligibleForAttachOnlyFallback) {
+                    val effectiveDet = det ?: if (eligibleForAttachOnlyFallback || eligibleForPersonOccludedFallback) {
                         PetRecognitionEngine.PetDetection(claimedYoloSpecies, semReg.meanAnimalProb)
                     } else null
 
@@ -21389,8 +21478,7 @@ class SmartRecognitionManager(
                         val anyOverlapsTeddyOrStatue = animalScene?.teddyBears.orEmpty().any { tb ->
                             tb.score >= 0.30f && PersonMemoryEngine.computeIoU(region.box, tb.box) >= 0.25f
                         }
-                        val cropHasWildOrLivestockCue = hasLivestockOrZooInScene ||
-                            activeAnalysis.pigMass >= 0.03f ||
+                        val cropOwnWildOrLivestockCue = activeAnalysis.pigMass >= 0.03f ||
                             activeAnalysis.hoofedOrPigMass >= 0.06f ||
                             activeAnalysis.wildCanineOrFoxMass >= 0.12f ||
                             activeAnalysis.primateMass >= 0.08f ||
@@ -21399,6 +21487,23 @@ class SmartRecognitionManager(
                             anyOverlapsTeddyOrStatue ||
                             (effectiveSemCoco != SemanticSegmentationEngine.COCO_CLASS_CAT &&
                                 activeAnalysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.14f)
+                        val cropHasVisualWildOrLivestockCue = hasVisualWildOrLivestockScene || cropOwnWildOrLivestockCue
+                        // A solitary noisy whole-photo ML Kit livestock guess (e.g. Horn/Goat on a
+                        // tuxedo cat while YOLO sees CAT >= 0.78 with zero YOLO livestock, zero
+                        // EfficientNet wildlife, and clean SigLIP-2 scene) still keeps the stricter
+                        // raw Jury threshold (`hasLivestockOrZooInScene`), without permanently
+                        // poisoning person-carved natural-bg verification or attach-only rescue!
+                        val mlOnlyScenePoisonExempt = !cropHasVisualWildOrLivestockCue &&
+                            hasMlWildOrLivestockSceneLabel &&
+                            semReg != null &&
+                            semReg.meanAnimalProb >= 0.78f &&
+                            (semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
+                                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG)
+                        val cropHasWildOrLivestockCue = if (mlOnlyScenePoisonExempt) {
+                            false
+                        } else {
+                            hasLivestockOrZooInScene || cropOwnWildOrLivestockCue
+                        }
                         // Reject wild foxes/wolves/coyotes in enclosures when EfficientNet spots a clear
                         // wild canine mass (>= 0.12) while domestic dog confidence stays below 0.55!
                         if (effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG &&
@@ -21517,32 +21622,52 @@ class SmartRecognitionManager(
                             }
                         } else false
 
-                        // Person-carved YOLO-masked SigLIP 2 second opinion:
-                        // 1. Prefer natural-background person-mask removal (carving ONLY overlapping
-                        //    YOLO `person` pixels into the local rug/couch color while preserving the
-                        //    pet and natural scene, plus 180° check for overhead/upside-down pets!).
-                        //    Also handles mild fluffy-rug TOY clutter (0.12..0.22) ONLY when YOLO is
-                        //    highly confident (>= 0.65), zero teddy-bear cue, and >= 4% person overlap
-                        //    was genuinely carved away — requiring strict post-carve TOY < 0.12 & DOM >= 0.45!
-                        // 2. Fall back to full-foreground studio-gray masking for `isClutterOnlyRejection`
+                        // Person-carved YOLO-masked SigLIP 2 second opinion & weak-accept confirmation:
+                        // 1. Natural-background person-mask removal carves ONLY overlapping YOLO
+                        //    `person` pixels into the local rug/couch color while preserving the pet
+                        //    and natural scene, plus `180°` orientation check for overhead/upside-down
+                        //    petting poses. Runs on:
+                        //    - clutter-only rejections (`clear-PERSON` / `clear-NO_ANIMAL` / `low-domestic`),
+                        //    - mild fluffy-rug TOY clutter (0.12..0.22) with zero teddy-bear cue,
+                        //    - person-occluded non-primate/non-swine/non-livestock `wild-rival-*` blips
+                        //      (`YOLO >= 0.70`, clean EfficientNet wildlife, strict post-carve wild/toy veto!),
+                        //    - weak raw acceptances (`claimedSpeciesProb < 0.45` or `isPreFallbackAttachOnly`
+                        //      or `localized == null`) so an overhead cat (`dom=0.66, CAT=0.19`) upgrades
+                        //      cleanly to `DOM~0.96, CAT~0.85` and never falls into attach-only drop traps!
+                        // 2. Falls back to full-foreground studio-gray masking for `isClutterOnlyRejection`
                         //    when no overlapping YOLO person mask exists or natural-bg retry stayed unsure.
                         var acceptedByMaskedJury = false
+                        var acceptedByNaturalBgPersonCarve = false
                         var maskedVerdictForAttachGuard: SubjectVerificationJury.PetVerdict? = null
                         val rawJuryForMask = resolvedJuryVerdict
+                        val rawT850Clean = (subProbs.getOrNull(850) ?: 0f) < 0.08f && !anyOverlapsTeddyOrStatue
                         val eligibleForNaturalBgPersonCarve = rawJuryForMask != null && (
-                            rawJuryForMask.isClutterOnlyRejection ||
-                                (rawJuryForMask.isFluffyBedClutterAttachEligible &&
+                            (vetoedByVlm && rawJuryForMask.isClutterOnlyRejection) ||
+                                (vetoedByVlm &&
+                                    rawJuryForMask.isFluffyBedClutterAttachEligible &&
                                     semReg != null &&
                                     semReg.meanAnimalProb >= 0.65f &&
-                                    (subProbs.getOrNull(850) ?: 0f) < 0.08f &&
-                                    !anyOverlapsTeddyOrStatue)
+                                    rawT850Clean) ||
+                                (vetoedByVlm &&
+                                    rawJuryForMask.isPersonOccludedWildRivalRetryEligible &&
+                                    semReg != null &&
+                                    semReg.meanAnimalProb >= 0.70f &&
+                                    cropWildCleanForAttachRescue &&
+                                    rawT850Clean) ||
+                                (!vetoedByVlm &&
+                                    (rawJuryForMask.claimedSpeciesProb < 0.45f ||
+                                        isPreFallbackAttachOnly ||
+                                        localized == null) &&
+                                    semReg != null &&
+                                    semReg.meanAnimalProb >= 0.65f &&
+                                    cropWildCleanForAttachRescue &&
+                                    rawT850Clean)
                             )
-                        if (vetoedByVlm &&
-                            rawJuryForMask != null &&
+                        if (rawJuryForMask != null &&
                             eligibleForNaturalBgPersonCarve &&
                             !isConfirmedPrintSurface &&
                             !overlapsConfusableLivestock &&
-                            !cropHasWildOrLivestockCue &&
+                            !cropHasVisualWildOrLivestockCue &&
                             semReg != null &&
                             semReg.foregroundMask != null &&
                             semReg.meanAnimalProb >= 0.55f &&
@@ -21567,51 +21692,66 @@ class SmartRecognitionManager(
                                     effDomMass >= 0.18f || (verdict != null && verdict.domesticPetProb >= 0.42f && semReg.meanAnimalProb >= 0.68f)
                                 }
 
-                            val persRemovedBmp = buildPersonRemovedNaturalBgPetBitmap(
-                                source = bitmap,
-                                petBox = region.box,
-                                petMask = semReg.foregroundMask,
-                                petMaskW = semReg.maskWidth,
-                                petMaskH = semReg.maskHeight,
-                                humanFaceBoxes = humanFaceBoxes
-                            )
+                            val persRemovedBmp = if (attemptedNaturalBgCarve) {
+                                naturalBgCarvedBmp
+                            } else {
+                                attemptedNaturalBgCarve = true
+                                buildPersonRemovedNaturalBgPetBitmap(
+                                    source = bitmap,
+                                    petBox = region.box,
+                                    petMask = semReg.foregroundMask,
+                                    petMaskW = semReg.maskWidth,
+                                    petMaskH = semReg.maskHeight,
+                                    humanFaceBoxes = humanFaceBoxes
+                                ).also { naturalBgCarvedBmp = it }
+                            }
                             var naturalBgVetoedWildOrToy = false
                             if (persRemovedBmp != null) {
-                                try {
-                                    val natVerdict = semanticSearchEngine.verifyMaskedPetCropWithJury(
-                                        maskedCrop = persRemovedBmp,
-                                        claimedSpecies = effectiveDet.species,
-                                        rawVerdict = rawJuryForMask,
-                                        hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
-                                        strongDualDetectorConfirmation = strongDualConfirm,
-                                        isDepthFlatPlane = false,
-                                        allowMildFluffyBedToyClutter = !rawJuryForMask.isClutterOnlyRejection,
-                                        allowOrientationRetry = true
-                                    )
+                                val usePersonOccludedConfirm = !rawJuryForMask.isClutterOnlyRejection
+                                val natVerdict = semanticSearchEngine.verifyMaskedPetCropWithJury(
+                                    maskedCrop = persRemovedBmp,
+                                    claimedSpecies = effectiveDet.species,
+                                    rawVerdict = rawJuryForMask,
+                                    hasLivestockOrZooInScene = cropHasVisualWildOrLivestockCue,
+                                    strongDualDetectorConfirmation = strongDualConfirm,
+                                    isDepthFlatPlane = false,
+                                    allowMildFluffyBedToyClutter = vetoedByVlm && !rawJuryForMask.isClutterOnlyRejection,
+                                    allowOrientationRetry = true,
+                                    allowPersonOccludedConfirmation = usePersonOccludedConfirm
+                                )
+                                if (vetoedByVlm) {
                                     maskedVerdictForAttachGuard = natVerdict
-                                    naturalBgVetoedWildOrToy = natVerdict?.let { nv ->
-                                        nv.reject && (
-                                            SubjectVerificationJury.isNonPetWildRejectionReason(nv.reason) ||
-                                                nv.reason == "masked-wild-printed-or-screen" ||
-                                                nv.reason == "masked-tagger-statue-or-toy" ||
-                                                nv.reason == "masked-low-cosine"
-                                            )
-                                    } == true
-                                    if (natVerdict != null && !natVerdict.reject && passesMaskedEff(natVerdict)) {
-                                        resolvedJuryVerdict = natVerdict
-                                        vetoedByVlm = false
-                                        acceptedByMaskedJury = true
-                                        emitTrace {
-                                            "PET_JURY_PERSON_CARVE_ACCEPT box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
-                                                "species=$resolvedSpecies reason=${natVerdict.reason} dom=${"%.2f".format(Locale.US, natVerdict.domesticPetProb)} claimed=${"%.2f".format(Locale.US, natVerdict.claimedSpeciesProb)}"
-                                        }
+                                }
+                                naturalBgVetoedWildOrToy = natVerdict?.let { nv ->
+                                    nv.reject && (
+                                        SubjectVerificationJury.isNonPetWildRejectionReason(nv.reason) ||
+                                            nv.reason == "masked-wild-printed-or-screen" ||
+                                            nv.reason == "masked-tagger-statue-or-toy" ||
+                                            nv.reason == "masked-low-cosine"
+                                        )
+                                } == true
+                                val upgradesWeakRawAccept = !vetoedByVlm &&
+                                    natVerdict != null &&
+                                    !natVerdict.reject &&
+                                    natVerdict.claimedSpeciesProb > rawJuryForMask.claimedSpeciesProb + 0.05f
+                                if (natVerdict != null &&
+                                    !natVerdict.reject &&
+                                    passesMaskedEff(natVerdict) &&
+                                    (vetoedByVlm || upgradesWeakRawAccept)
+                                ) {
+                                    resolvedJuryVerdict = natVerdict
+                                    resolvedSpecies = effectiveDet.species
+                                    vetoedByVlm = false
+                                    acceptedByMaskedJury = true
+                                    acceptedByNaturalBgPersonCarve = true
+                                    emitTrace {
+                                        "PET_JURY_PERSON_CARVE_ACCEPT box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
+                                            "species=$resolvedSpecies reason=${natVerdict.reason} dom=${"%.2f".format(Locale.US, natVerdict.domesticPetProb)} claimed=${"%.2f".format(Locale.US, natVerdict.claimedSpeciesProb)}"
                                     }
-                                } finally {
-                                    if (persRemovedBmp !== bitmap) persRemovedBmp.recycle()
                                 }
                             }
 
-                            if (!acceptedByMaskedJury && !naturalBgVetoedWildOrToy && rawJuryForMask.isClutterOnlyRejection) {
+                            if (vetoedByVlm && !acceptedByMaskedJury && !naturalBgVetoedWildOrToy && rawJuryForMask.isClutterOnlyRejection) {
                                 val mBmp = maskedBmpForSecondOpinion ?: buildPersonCarvedMaskedPetBitmap(
                                     source = bitmap,
                                     petBox = region.box,
@@ -21625,7 +21765,7 @@ class SmartRecognitionManager(
                                         maskedCrop = mBmp,
                                         claimedSpecies = effectiveDet.species,
                                         rawVerdict = rawJuryForMask,
-                                        hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
+                                        hasLivestockOrZooInScene = cropHasVisualWildOrLivestockCue,
                                         strongDualDetectorConfirmation = strongDualConfirm,
                                         isDepthFlatPlane = false
                                     )
@@ -21679,44 +21819,54 @@ class SmartRecognitionManager(
                                 (st.entity.name.isNotBlank() || st.entity.sampleCount >= 3)
                         }
 
-                        // Attach-Only Established Household Pet Rescue: also handles monotonicity
-                        // when `isPreFallbackAttachOnly` passed SigLIP 2 (`!vetoedByVlm`) so a
-                        // Jury-confirmed cat is NEVER silently dropped!
-                        val attachOnlyRescuePass = !maskedVetoedWildOrToy &&
+                        val canAttachToEstablishedCluster = !maskedVetoedWildOrToy &&
                             !isConfirmedPrintSurface &&
                             !overlapsConfusableLivestock &&
-                            !cropHasWildOrLivestockCue &&
+                            !cropHasVisualWildOrLivestockCue &&
                             cropWildCleanForAttachRescue &&
                             hasEstablishedClusterForEffective &&
                             semReg != null &&
                             (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT ||
                                 effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG) &&
-                            (semReg.meanAnimalProb >= 0.62f || isBacklitAttachEligible) &&
-                            ((!vetoedByVlm && isPreFallbackAttachOnly) || (vetoedByVlm && rawClutterOrFluffyBedEligible))
+                            (semReg.meanAnimalProb >= 0.62f || isBacklitAttachEligible)
 
-                        val verifiedProposal = !isPreFallbackAttachOnly && (
-                            localized != null || maskedCropDetection != null || acceptedByMaskedJury || resolvedJuryVerdict?.let {
-                                !it.reject && resolvedSpecies == effectiveDet.species &&
-                                    (it.claimedSpeciesProb >= 0.45f || (portraitConfirmed && it.reason == "accept-dual-clutter"))
-                            } == true
-                            )
+                        val proposalGate = PetRecognitionEngine.evaluatePetProposalGate(
+                            isPreFallbackAttachOnly = isPreFallbackAttachOnly,
+                            hasLocalizedOrMaskedDetection = localized != null || maskedCropDetection != null,
+                            acceptedByMaskedJury = acceptedByMaskedJury,
+                            acceptedByNaturalBgPersonCarve = acceptedByNaturalBgPersonCarve,
+                            portraitConfirmed = portraitConfirmed,
+                            vetoedByVlm = vetoedByVlm,
+                            resolvedMatchesClaimed = resolvedSpecies == effectiveDet.species,
+                            resolvedDomesticProb = resolvedJuryVerdict?.domesticPetProb ?: 0f,
+                            resolvedClaimedProb = resolvedJuryVerdict?.claimedSpeciesProb ?: 0f,
+                            resolvedReason = resolvedJuryVerdict?.reason,
+                            yoloScore = semReg?.meanAnimalProb ?: 0f,
+                            cropWildCleanForAttachRescue = cropWildCleanForAttachRescue,
+                            canAttachToEstablishedCluster = canAttachToEstablishedCluster,
+                            rawClutterOrFluffyBedEligible = rawClutterOrFluffyBedEligible
+                        )
+                        val verifiedProposal = proposalGate.verifiedProposal
+                        val attachOnlyRescuePass = proposalGate.attachOnlyRescuePass
+                        val passesPrimateScene = PetRecognitionEngine.passesPrimateScenePetCheck(
+                            species = resolvedSpecies,
+                            scene = wholeAnimal,
+                            crop = activeAnalysis,
+                            semanticCocoClassId = effectiveSemCoco,
+                            semanticScore = semReg?.meanAnimalProb ?: 0f,
+                            verdict = resolvedJuryVerdict
+                        )
+                        val passesWildScene = PetRecognitionEngine.passesWildOrLivestockScenePetCheck(
+                            species = resolvedSpecies,
+                            scene = wholeAnimal,
+                            crop = activeAnalysis,
+                            semanticCocoClassId = effectiveSemCoco,
+                            semanticScore = semReg?.meanAnimalProb ?: 0f,
+                            verdict = resolvedJuryVerdict
+                        )
                         val standardPass = verifiedProposal && !vetoedByVlm && resolvedSpecies in effectiveEnabledSpecies &&
-                            PetRecognitionEngine.passesPrimateScenePetCheck(
-                                species = resolvedSpecies,
-                                scene = wholeAnimal,
-                                crop = activeAnalysis,
-                                semanticCocoClassId = effectiveSemCoco,
-                                semanticScore = semReg?.meanAnimalProb ?: 0f,
-                                verdict = resolvedJuryVerdict
-                            ) &&
-                            PetRecognitionEngine.passesWildOrLivestockScenePetCheck(
-                                species = resolvedSpecies,
-                                scene = wholeAnimal,
-                                crop = activeAnalysis,
-                                semanticCocoClassId = effectiveSemCoco,
-                                semanticScore = semReg?.meanAnimalProb ?: 0f,
-                                verdict = resolvedJuryVerdict
-                            )
+                            passesPrimateScene &&
+                            passesWildScene
                         val passesPetSalience = if (lazyPetDepthMap != null && humanFaceBoxes.isNotEmpty()) {
                             val dMap = lazyPetDepthMap
                             val pDepth = dMap.scoreFace(region.box)
@@ -21748,6 +21898,17 @@ class SmartRecognitionManager(
                                     useShadowLiftedReId = !standardPass && isBacklitAttachEligible
                                 )
                             )
+                        } else {
+                            emitTrace {
+                                "PET_DROP reason=${when {
+                                    vetoedByVlm -> "vlmVeto:${resolvedJuryVerdict?.reason}"
+                                    !verifiedProposal -> "notVerified(preFb=$isPreFallbackAttachOnly,loc=${localized != null},msk=${maskedCropDetection != null},carve=$acceptedByNaturalBgPersonCarve,cl=${"%.2f".format(Locale.US, resolvedJuryVerdict?.claimedSpeciesProb ?: 0f)})"
+                                    !passesPrimateScene -> "primateScene"
+                                    !passesWildScene -> "wildScene"
+                                    !passesPetSalience -> "salience"
+                                    else -> "disabledSpecies"
+                                }} box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] sp=$resolvedSpecies attachPass=$attachOnlyRescuePass"
+                            }
                         }
                     } else if ((semReg != null && semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD) ||
                         (region.fromObjectDetector && subAnalysis.dominant == AnimalTaxonomy.Group.BIRD && subAnalysis.parrotShareOfBirds >= 0.65f)
@@ -21757,7 +21918,8 @@ class SmartRecognitionManager(
                         emitTrace { "PET_DROP reason=detectNull box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] semCls=${semReg?.cocoClassId} semSc=${"%.2f".format(Locale.US, semReg?.meanAnimalProb ?: 0f)} ovLv=$overlapsConfusableLivestock eff(d=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.DOG))},c=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.CAT))},rab=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.RABBIT))},rod=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.RODENT))},h=${"%.2f".format(Locale.US, subAnalysis.hoofedOrPigMass)},wc=${"%.2f".format(Locale.US, subAnalysis.wildCanineOrFoxMass)},bc=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BIG_CAT))},b=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BEAR))},p=${"%.2f".format(Locale.US, subAnalysis.primateMass)},bird=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.BIRD))},rep=${"%.2f".format(Locale.US, subAnalysis.massOf(AnimalTaxonomy.Group.REPTILE))},t850=${"%.2f".format(Locale.US, if (subProbs.size > 850) subProbs[850] else 0f)}) ml=${rawMlLabels.take(4)}" }
                     }
                 } finally {
-                    maskedBmpForSecondOpinion?.recycle()
+                    naturalBgCarvedBmp?.let { if (it !== bitmap) it.recycle() }
+                    maskedBmpForSecondOpinion?.let { if (it !== bitmap) it.recycle() }
                 }
             } finally {
                 if (subBmp !== bitmap) subBmp.recycle()
@@ -23102,6 +23264,14 @@ class SmartRecognitionManager(
         return prepared.mapNotNull { pp ->
             val pid = assignedByPetIdx[pp.petIndex]
             if (pid == null) {
+                emitTrace {
+                    "PET_DROP reason=${when {
+                        pp.attachOnlyEstablishedPet -> "attachUnmatched"
+                        isClutterPetMedia -> "clutterMedia"
+                        pp.isDistantBackgroundPet -> "distantBgPet"
+                        else -> "unassigned"
+                    }} box=[${"%.2f".format(Locale.US, pp.box.left)},${"%.2f".format(Locale.US, pp.box.top)},${"%.2f".format(Locale.US, pp.box.right)},${"%.2f".format(Locale.US, pp.box.bottom)}] sp=${pp.species}"
+                }
                 val savedForVideoTrack = item.isVideo &&
                     outUnmatchedVideoPetTracks != null &&
                     !pp.isDistantBackgroundPet &&
@@ -23127,6 +23297,9 @@ class SmartRecognitionManager(
                     stagedCrops?.remove(pp.cropPath)
                 }
                 return@mapNotNull null
+            }
+            emitTrace {
+                "PET_SAVED person=$pid sp=${pp.species} attachOnly=${pp.attachOnlyEstablishedPet} noDrift=${pp.petIndex in noDriftPetIndices} box=[${"%.2f".format(Locale.US, pp.box.left)},${"%.2f".format(Locale.US, pp.box.top)},${"%.2f".format(Locale.US, pp.box.right)},${"%.2f".format(Locale.US, pp.box.bottom)}]"
             }
             DetectedFaceEntity(
                 faceId = pp.faceId,
@@ -25363,13 +25536,21 @@ class SmartRecognitionManager(
                                     fm.depthJump <= SubjectVerificationJury.PET_WHOLE_SCENE_ULTRA_FLAT_DEPTH_JUMP &&
                                     fm.innerStdDev <= SubjectVerificationJury.PET_WHOLE_SCENE_ULTRA_FLAT_INNER_STD
                             } else false
-                            val petVerdict = semanticSearchEngine.verifyPetWithJury(
+                            val rawPetVerdict = semanticSearchEngine.verifyPetWithJury(
                                 source = photoBmp,
                                 petBox = box,
                                 claimedSpecies = species,
                                 hasLivestockOrZooInScene = petHasLivestockOrZoo,
                                 allowTightFastPath = false,
                                 isOnPrintSurface = petFlat,
+                                isDepthFlatPlane = petFlat
+                            )
+                            val petVerdict = verifyPetWithPersonCarvedRetry(
+                                source = photoBmp,
+                                petBox = box,
+                                claimedSpecies = species,
+                                rawVerdict = rawPetVerdict,
+                                hasLivestockOrZooInScene = petHasLivestockOrZoo,
                                 isDepthFlatPlane = petFlat
                             )
                             val isCornerSliver = SubjectVerificationJury.isTinyCornerPetSliver(
@@ -30253,6 +30434,67 @@ class SmartRecognitionManager(
     }
 
     /**
+     * Background cleanup / species-repair companion to [verifyPetWithJury]: when a saved indoor
+     * `CAT` or `DOG` is rejected solely due to petting/owner person occlusion (clutter or borderline
+     * non-primate wild-rival blip) on a non-flat, non-zoo photo, re-evaluates the person-removed
+     * natural-background (+ `180°`) crop before purging so overhead petted pets stay protected!
+     */
+    private fun verifyPetWithPersonCarvedRetry(
+        source: Bitmap,
+        petBox: PersonMemoryEngine.FaceBox,
+        claimedSpecies: PetRecognitionEngine.PetSpecies,
+        rawVerdict: SubjectVerificationJury.PetVerdict?,
+        hasLivestockOrZooInScene: Boolean,
+        isDepthFlatPlane: Boolean
+    ): SubjectVerificationJury.PetVerdict? {
+        if (rawVerdict == null || !rawVerdict.reject || hasLivestockOrZooInScene || isDepthFlatPlane) {
+            return rawVerdict
+        }
+        val expectedCoco = when (claimedSpecies) {
+            PetRecognitionEngine.PetSpecies.CAT -> SemanticSegmentationEngine.COCO_CLASS_CAT
+            PetRecognitionEngine.PetSpecies.DOG -> SemanticSegmentationEngine.COCO_CLASS_DOG
+            else -> return rawVerdict
+        }
+        if (!rawVerdict.isFluffyBedClutterAttachEligible && !rawVerdict.isPersonOccludedWildRivalRetryEligible) {
+            return rawVerdict
+        }
+        val matchingReg = semanticSegmentationEngine.detectAnimalRegions(
+            bitmap = source,
+            allowedCocoClasses = intArrayOf(expectedCoco)
+        ).firstOrNull { reg ->
+            reg.cocoClassId == expectedCoco &&
+                reg.meanAnimalProb >= 0.65f &&
+                reg.foregroundMask != null &&
+                PersonMemoryEngine.computeIoU(reg.box, petBox) >= 0.40f
+        } ?: return rawVerdict
+        val fgMask = matchingReg.foregroundMask ?: return rawVerdict
+        val carvedBmp = buildPersonRemovedNaturalBgPetBitmap(
+            source = source,
+            petBox = matchingReg.box,
+            petMask = fgMask,
+            petMaskW = matchingReg.maskWidth,
+            petMaskH = matchingReg.maskHeight,
+            humanFaceBoxes = emptyList()
+        ) ?: return rawVerdict
+        return try {
+            val natVerdict = semanticSearchEngine.verifyMaskedPetCropWithJury(
+                maskedCrop = carvedBmp,
+                claimedSpecies = claimedSpecies,
+                rawVerdict = rawVerdict,
+                hasLivestockOrZooInScene = false,
+                strongDualDetectorConfirmation = false,
+                isDepthFlatPlane = false,
+                allowMildFluffyBedToyClutter = !rawVerdict.isClutterOnlyRejection,
+                allowOrientationRetry = true,
+                allowPersonOccludedConfirmation = true
+            )
+            if (natVerdict != null && !natVerdict.reject) natVerdict else rawVerdict
+        } finally {
+            if (carvedBmp !== source) carvedBmp.recycle()
+        }
+    }
+
+    /**
      * Builds a tight `pad = 0.14x` pet crop that preserves the natural indoor background (rug,
      * couch, floor) and carves **only** overlapping `COCO person=0` instance pixels (hair, head,
      * petting hand, arm, socks) plus detected human faces into the local clean background median
@@ -30678,12 +30920,20 @@ class SmartRecognitionManager(
                         )
                         val verdict = if (fullBmp != null) {
                             try {
-                                semanticSearchEngine.verifyPetWithJury(
+                                val rawV = semanticSearchEngine.verifyPetWithJury(
                                     source = fullBmp,
                                     petBox = box,
                                     claimedSpecies = claimedSpecies,
                                     hasLivestockOrZooInScene = petHasLivestockOrZoo,
                                     allowTightFastPath = false
+                                )
+                                verifyPetWithPersonCarvedRetry(
+                                    source = fullBmp,
+                                    petBox = box,
+                                    claimedSpecies = claimedSpecies,
+                                    rawVerdict = rawV,
+                                    hasLivestockOrZooInScene = petHasLivestockOrZoo,
+                                    isDepthFlatPlane = false
                                 )
                             } finally {
                                 fullBmp.recycle()

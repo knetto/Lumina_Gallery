@@ -160,6 +160,19 @@ internal object SubjectVerificationJury {
                 rawTightMaxWildProb < 0.12f &&
                 rawTightSumWildProb < 0.15f &&
                 rawTightToyProb < 0.22f
+
+        /**
+         * True when a raw person-occluded pet crop tripped a borderline non-primate/non-swine/non-zoo
+         * `wild-rival-*` blip (e.g. tuxedo cat under a petting hand/hair tripping `Bear`/`Panda`/`Swan`/
+         * `Sloth`/`Skunk` on the cluttered crop), allowing ONLY the natural-background person-removed
+         * (+ `180°`) crop to be re-judged under FULL strict wildlife, toy, depiction, and domestic floors.
+         */
+        val isPersonOccludedWildRivalRetryEligible: Boolean
+            get() {
+                if (!reject || !reason.startsWith("wild-rival-")) return false
+                val lbl = reason.removePrefix("wild-rival-wide-").removePrefix("wild-rival-")
+                return lbl.isNotBlank() && lbl !in PERSON_CARVE_BLOCKED_WILD_RIVALS
+            }
     }
 
     fun softmax(scores: FloatArray, temperature: Float = DEFAULT_TEMPERATURE): FloatArray {
@@ -755,6 +768,18 @@ internal object SubjectVerificationJury {
     )
     private val PRIMATE_TAGGER_LABELS = setOf("Monkey", "Lemur", "Gorilla")
 
+    /**
+     * Unmistakable zoo primates, swine, safari megafauna, farm livestock, and wildcats/canids
+     * that must NEVER re-enter person-carved wild-rival retry once flagged by SigLIP 2.
+     */
+    private val PERSON_CARVE_BLOCKED_WILD_RIVALS = setOf(
+        "Monkey", "Lemur", "Gorilla",
+        "Pig", "Boar", "Warthog",
+        "Elephant", "Giraffe", "Zebra", "Hippo", "Rhino",
+        "Cow", "Sheep", "Horse", "Camel", "Kangaroo", "Koala",
+        "Lion", "Tiger", "Leopard", "Cheetah", "Wolf", "Fox", "Hyena"
+    )
+
     private fun mimicSetFor(claimed: PetConcept): Set<String> = when (claimed) {
         PetConcept.DOG -> DOG_MIMIC_WILD_LABELS
         PetConcept.CAT -> CAT_MIMIC_WILD_LABELS
@@ -1284,15 +1309,24 @@ internal object SubjectVerificationJury {
         strongDualDetectorConfirmation: Boolean = false,
         isDepthFlatPlane: Boolean = false,
         wildRival: WildRivalEvidence? = null,
-        allowMildFluffyBedToyClutter: Boolean = false
+        allowMildFluffyBedToyClutter: Boolean = false,
+        allowPersonOccludedConfirmation: Boolean = false
     ): PetVerdict? {
         val n = PetConcept.entries.size
         if (maskedScores == null || maskedScores.size != n || !maskedScores.all { it.isFinite() }) return null
         if (hasLivestockOrZooInScene || isDepthFlatPlane) return null
-        val rawEligible = if (allowMildFluffyBedToyClutter) {
-            rawVerdict.isFluffyBedClutterAttachEligible
-        } else {
-            rawVerdict.isClutterOnlyRejection
+        val isPersonCarvedWildRetry = allowPersonOccludedConfirmation &&
+            rawVerdict.isPersonOccludedWildRivalRetryEligible
+        val isPersonCarvedWeakAcceptConfirm = allowPersonOccludedConfirmation &&
+            !rawVerdict.reject &&
+            rawVerdict.claimedSpeciesProb < 0.45f
+        val rawEligible = when {
+            allowPersonOccludedConfirmation ->
+                rawVerdict.isFluffyBedClutterAttachEligible ||
+                    isPersonCarvedWildRetry ||
+                    isPersonCarvedWeakAcceptConfirm
+            allowMildFluffyBedToyClutter -> rawVerdict.isFluffyBedClutterAttachEligible
+            else -> rawVerdict.isClutterOnlyRejection
         }
         if (!rawEligible) return null
         if (claimed != PetConcept.CAT && claimed != PetConcept.DOG) return null
@@ -1349,6 +1383,7 @@ internal object SubjectVerificationJury {
         val topDom = if (topDomIdx >= 0) PetConcept.entries[topDomIdx] else null
         val runnerDom = if (runnerDomIdx >= 0) PetConcept.entries[runnerDomIdx] else null
 
+        val strictPersonCarveMode = allowMildFluffyBedToyClutter || isPersonCarvedWildRetry || isPersonCarvedWeakAcceptConfirm
         val clearNonPet = topP >= PET_CLEAR_WIN_PROB && topP > domestic
         val primateOrWild = (top == PetConcept.MONKEY ||
             top == PetConcept.WILD_ZOO_ANIMAL ||
@@ -1365,14 +1400,23 @@ internal object SubjectVerificationJury {
             p[PetConcept.FARM_ANIMAL.ordinal] +
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         val maskedToyProb = p[PetConcept.TOY_OR_STATUE.ordinal]
-        val rawToyClean = !allowMildFluffyBedToyClutter &&
+        val rawToyClean = !strictPersonCarveMode &&
             rawVerdict.rawTightToyProb < 0.05f &&
             rawVerdict.rawTightMaxWildProb < 0.06f
         val pigBoarVeto = p[PetConcept.PIG_BOAR.ordinal] >= 0.18f && p[PetConcept.PIG_BOAR.ordinal] >= claimedP * 0.55f
         val combinedThreat = if (!rawToyClean) nonPetAnimalProb + maskedToyProb else nonPetAnimalProb
         val combinedWildAnimalVeto = combinedThreat >= 0.36f && combinedThreat >= domestic * 0.85f
-        val minDomesticRequired = if (allowMildFluffyBedToyClutter) 0.45f else PET_MIN_DOMESTIC_PROB
-        val lowDomestic = domestic < minDomesticRequired || (allowMildFluffyBedToyClutter && claimedP < 0.25f)
+        val minDomesticRequired = when {
+            isPersonCarvedWildRetry -> 0.55f
+            strictPersonCarveMode -> 0.45f
+            else -> PET_MIN_DOMESTIC_PROB
+        }
+        val minClaimedRequired = when {
+            isPersonCarvedWildRetry -> 0.35f
+            strictPersonCarveMode -> 0.25f
+            else -> 0f
+        }
+        val lowDomestic = domestic < minDomesticRequired || claimedP < minClaimedRequired
         val minCosine = if (temperature >= 80f) PET_DUAL_CLUTTER_DOG_CAT_MIN_SIGLIP_COSINE else 0.18f
         val maxNonToyWild = maxOf(
             p[PetConcept.WILD_BIRD.ordinal],
@@ -1382,17 +1426,17 @@ internal object SubjectVerificationJury {
             p[PetConcept.FARM_ANIMAL.ordinal],
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         )
-        // When `allowMildFluffyBedToyClutter` is used (raw crop had mild 0.12..0.22 fluffy-rug TOY),
-        // require the person-carved crop's own TOY_OR_STATUE to collapse strictly below 0.12 so real
-        // plush toys remain 100% vetoed while occluded real pets on rugs/beds pass cleanly!
+        // When `strictPersonCarveMode` is used (mild 0.12..0.22 fluffy-rug TOY, person-occluded
+        // wild-rival retry, or weak-accept confirmation), require the person-carved crop's own
+        // TOY_OR_STATUE to collapse strictly below 0.12 so real plush toys stay 100% vetoed!
         val directToyCap = when {
-            allowMildFluffyBedToyClutter -> 0.12f
+            strictPersonCarveMode -> 0.12f
             rawToyClean -> 0.30f
             else -> 0.15f
         }
         val directToyVeto = maskedToyProb >= directToyCap
         val directWildVeto = maxNonToyWild >= 0.18f
-        val directSpeciesMismatch = if (allowMildFluffyBedToyClutter) {
+        val directSpeciesMismatch = if (strictPersonCarveMode) {
             topDom != claimed
         } else {
             topDom != claimed && claimedP < topDomP * 0.70f
@@ -1418,7 +1462,7 @@ internal object SubjectVerificationJury {
         // Permit that studio-gray tolerance ONLY when raw tight wild & toy threats were completely clean
         // AND both YOLO + EfficientNet strongly confirmed this exact domestic species!
         if (reject &&
-            !allowMildFluffyBedToyClutter &&
+            !strictPersonCarveMode &&
             strongDualDetectorConfirmation &&
             !primateOrWild &&
             !combinedWildAnimalVeto &&
@@ -1465,7 +1509,7 @@ internal object SubjectVerificationJury {
     fun shouldRetryMaskedPetAt180Degrees(verdict: PetVerdict?): Boolean {
         if (verdict == null) return false
         if (!verdict.reject) {
-            return verdict.claimedSpeciesProb < 0.35f
+            return verdict.claimedSpeciesProb < 0.45f
         }
         // Mild upside-down lemur/tail confusion (`0.18..0.24`) on a clearly domestic upside-down
         // cat/dog whose raw photo had near-zero wildlife (`< 0.08`) and where domestic still beats

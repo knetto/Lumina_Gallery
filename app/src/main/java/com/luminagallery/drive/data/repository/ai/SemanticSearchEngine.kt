@@ -3551,23 +3551,39 @@ internal class SemanticSearchEngine(private val context: Context) {
         val animals = cachedAnimalTaggerVecs ?: return Triple(null, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)
         var bestClaimed = Float.NEGATIVE_INFINITY
         var bestHousehold = Float.NEGATIVE_INFINITY
+        var bestCatDogSibling = Float.NEGATIVE_INFINITY
         var bestRivalLabel: String? = null
         var bestRivalCos = Float.NEGATIVE_INFINITY
+        val claimedIsCat = "Cat" in claimedLabels
+        val claimedIsDog = "Dog" in claimedLabels
         for ((label, aVec) in animals) {
             if (aVec.size != vec.size) continue
             val cos = FaceClusteringEngine.cosineSimilarity(vec, aVec)
             when {
                 label in claimedLabels -> if (cos > bestClaimed) bestClaimed = cos
-                label in HOUSEHOLD_PET_TAGGER_LABELS -> if (cos > bestHousehold) bestHousehold = cos
+                label in HOUSEHOLD_PET_TAGGER_LABELS -> {
+                    if (cos > bestHousehold) bestHousehold = cos
+                    if ((claimedIsCat && label == "Dog") || (claimedIsDog && label == "Cat")) {
+                        if (cos > bestCatDogSibling) bestCatDogSibling = cos
+                    }
+                }
                 else -> if (cos > bestRivalCos) {
                     bestRivalCos = cos
                     bestRivalLabel = label
                 }
             }
         }
-        // Best-domestic-aware comparison: when YOLO mislabeled a real dog as "cat", compare the
-        // wild rival against the decisively stronger household species (`+0.020f`).
-        val effectiveClaimed = if (bestHousehold >= bestClaimed + 0.020f) bestHousehold else bestClaimed
+        // Best-domestic-aware comparison:
+        //  1. When YOLO mislabeled a real dog as "cat" (or vice versa), use a decisively stronger
+        //     household species (`+0.020f`).
+        //  2. On overhead/upside-down/stretched tuxedo cats (or small fluffy dogs) where SigLIP-2
+        //     splits cosine across Cat & Dog (`>= 0.072f`), let the sibling Cat/Dog anchor defend
+        //     against a borderline non-household wild rival whenever it leads by `>= +0.005f`!
+        val effectiveClaimed = when {
+            bestHousehold >= bestClaimed + 0.020f -> bestHousehold
+            bestClaimed >= 0.072f && bestCatDogSibling >= bestClaimed + 0.005f -> bestCatDogSibling
+            else -> bestClaimed
+        }
         return Triple(bestRivalLabel, bestRivalCos, effectiveClaimed)
     }
 
@@ -3714,13 +3730,17 @@ internal class SemanticSearchEngine(private val context: Context) {
         strongDualDetectorConfirmation: Boolean = false,
         isDepthFlatPlane: Boolean = false,
         allowMildFluffyBedToyClutter: Boolean = false,
-        allowOrientationRetry: Boolean = false
+        allowOrientationRetry: Boolean = false,
+        allowPersonOccludedConfirmation: Boolean = false
     ): SubjectVerificationJury.PetVerdict? {
         if (!isAvailable || maskedCrop.isRecycled || maskedCrop.width < 16 || maskedCrop.height < 16) return null
-        val rawEligible = if (allowMildFluffyBedToyClutter) {
-            rawVerdict.isFluffyBedClutterAttachEligible
-        } else {
-            rawVerdict.isClutterOnlyRejection
+        val rawEligible = when {
+            allowPersonOccludedConfirmation ->
+                rawVerdict.isFluffyBedClutterAttachEligible ||
+                    rawVerdict.isPersonOccludedWildRivalRetryEligible ||
+                    (!rawVerdict.reject && rawVerdict.claimedSpeciesProb < 0.45f)
+            allowMildFluffyBedToyClutter -> rawVerdict.isFluffyBedClutterAttachEligible
+            else -> rawVerdict.isClutterOnlyRejection
         }
         if (!rawEligible || claimedSpecies.isOptInByDefault) return null
         ensureAllStaticPromptVectors()
@@ -3797,7 +3817,8 @@ internal class SemanticSearchEngine(private val context: Context) {
                 strongDualDetectorConfirmation = strongDualDetectorConfirmation,
                 isDepthFlatPlane = isDepthFlatPlane,
                 wildRival = maskedWildRival,
-                allowMildFluffyBedToyClutter = allowMildFluffyBedToyClutter
+                allowMildFluffyBedToyClutter = allowMildFluffyBedToyClutter,
+                allowPersonOccludedConfirmation = allowPersonOccludedConfirmation
             )
         }
 

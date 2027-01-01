@@ -430,6 +430,250 @@ def main() -> int:
         sim = float(emb_tux_screen @ emb_tux_orig)
         record("Tuxedo cat body Re-ID consistency", sim >= 0.90, f"cat={best_cat[5]:.3f} OpenNoodleSim={sim:.3f} (>=0.90)", st)
 
+    # ── 3A. Overhead petted tuxedo cat (full Android YOLO+EffNet+SigLIP-2 Jury+Carve+180°+Gate) ─
+    if p_cat_orig:
+        st = time.perf_counter()
+        eff_path = assets / "efficientnet_lite2.tflite"
+        sig_txt_path = flagship / "siglip2_base_256_text_int8.onnx"
+        sig_vis_path = flagship / "siglip2_base_256_vision_int8.onnx"
+        sig_tok_path = flagship / "siglip2_tokenizer.model"
+        if eff_path.is_file() and sig_txt_path.is_file() and sig_vis_path.is_file() and sig_tok_path.is_file():
+            import re, struct, unicodedata
+
+            def _skia_bilinear(arr: np.ndarray, dst_w: int, dst_h: int) -> np.ndarray:
+                sh, sw = arr.shape[:2]
+                xs = np.clip((np.arange(dst_w, dtype=np.float32) + 0.5) * (sw / dst_w) - 0.5, 0, sw - 1)
+                ys = np.clip((np.arange(dst_h, dtype=np.float32) + 0.5) * (sh / dst_h) - 0.5, 0, sh - 1)
+                x0 = np.floor(xs).astype(np.int32); x1 = np.minimum(x0 + 1, sw - 1)
+                y0 = np.floor(ys).astype(np.int32); y1 = np.minimum(y0 + 1, sh - 1)
+                wx = (xs - x0)[None, :, None]; wy = (ys - y0)[:, None, None]
+                f = arr.astype(np.float32)
+                out = (f[y0][:, x0] * (1 - wx) + f[y0][:, x1] * wx) * (1 - wy) + \
+                      (f[y1][:, x0] * (1 - wx) + f[y1][:, x1] * wx) * wy
+                return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+            def _load_sp(path: Path):
+                data = path.read_bytes(); n = len(data); pos = 0
+                def rv(end):
+                    nonlocal pos; res = 0; sh = 0
+                    while pos < end:
+                        b = data[pos]; pos += 1; res |= (b & 0x7F) << sh
+                        if not (b & 0x80): return res
+                        sh += 7
+                    return res
+                p2id, p2sc, byte_ids, idx = {}, {}, [3] * 256, 0
+                while pos < n:
+                    tag = rv(n); f = tag >> 3; wt = tag & 7
+                    if wt == 2:
+                        ln = rv(n); end = pos + ln
+                        if f == 1:
+                            piece, score, ptype = "", 0.0, 1
+                            while pos < end:
+                                pt = rv(end); pf = pt >> 3; pw = pt & 7
+                                if pf == 1 and pw == 2:
+                                    pl = rv(end); piece = data[pos:pos + pl].decode("utf-8", "replace"); pos += pl
+                                elif pf == 2 and pw == 5:
+                                    score = struct.unpack_from("<f", data, pos)[0]; pos += 4
+                                elif pf == 3 and pw == 0: ptype = rv(end)
+                                elif pw == 0: rv(end)
+                                elif pw == 1: pos += 8
+                                elif pw == 2: pos += rv(end)
+                                elif pw == 5: pos += 4
+                                else: pos = end
+                            p2id[piece] = idx; p2sc[piece] = score
+                            if ptype == 6 and len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
+                                byte_ids[int(piece[3:5], 16)] = idx
+                            idx += 1
+                        pos = end
+                    elif wt == 0: rv(n)
+                    elif wt == 1: pos += 8
+                    elif wt == 5: pos += 4
+                    else: break
+                return p2id, p2sc, byte_ids
+
+            p2id, p2sc, byte_ids = _load_sp(sig_tok_path)
+            def _tok(text: str, max_len: int = 64):
+                t = text.strip()
+                if not t.endswith("."): t += "."
+                cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFC", t).strip().lower())
+                ids = [0] * max_len
+                if not cleaned: ids[0] = 1; return ids
+                syms = list(cleaned.replace(" ", "\u2581"))
+                while len(syms) > 1:
+                    bs, bi = -1e30, -1
+                    for i in range(len(syms) - 1):
+                        sc = p2sc.get(syms[i] + syms[i + 1])
+                        if sc is not None and sc > bs: bs, bi = sc, i
+                    if bi < 0: break
+                    syms[bi] += syms[bi + 1]; syms.pop(bi + 1)
+                pos = 0
+                for s in syms:
+                    if pos >= max_len - 1: break
+                    tid = p2id.get(s)
+                    if tid is not None: ids[pos] = tid; pos += 1
+                    else:
+                        for b in s.encode("utf-8"):
+                            if pos >= max_len - 1: break
+                            ids[pos] = byte_ids[b]; pos += 1
+                ids[min(pos, max_len - 1)] = 1
+                return ids
+
+            def _u(v): return v / max(1e-8, float(np.linalg.norm(v)))
+
+            txt_s = make_ort_session(sig_txt_path)
+            vis_s = make_ort_session(sig_vis_path)
+            t_in = txt_s.get_inputs()[0].name; v_in = vis_s.get_inputs()[0].name
+            def _enc_txts(prompts):
+                ids = np.array([_tok(p) for p in prompts], dtype=np.int64)
+                return [_u(v) for v in txt_s.run(["pooler_output"], {t_in: ids})[0].astype(np.float32)]
+
+            def _enc_img_skia(crop_im: Image.Image, roll_deg: float = 0.0):
+                arr = np.asarray(crop_im)
+                h, w = arr.shape[:2]
+                if max(w / h, h / w) > 1.45:
+                    s = 256.0 / max(w, h)
+                    dw, dh = max(2, int(w * s)), max(2, int(h * s))
+                    c = np.full((256, 256, 3), 128, dtype=np.uint8)
+                    ox, oy = (256 - dw) // 2, (256 - dh) // 2
+                    c[oy:oy + dh, ox:ox + dw] = _skia_bilinear(arr, dw, dh)
+                else:
+                    c = _skia_bilinear(arr, 256, 256)
+                if abs(roll_deg) >= 25.0:
+                    c = np.asarray(Image.fromarray(c).rotate(-roll_deg, resample=Image.Resampling.BILINEAR, fillcolor=(128, 128, 128)))
+                px = c.astype(np.float32).transpose(2, 0, 1)[None] / 127.5 - 1.0
+                return _u(vis_s.run(["pooler_output"], {v_in: px})[0][0].astype(np.float32))
+
+            pet_concepts_spec = [
+                (True, ["this is a photo of a domestic pet dog or puppy", "this is a photo of a pet dog"]),
+                (True, ["this is a photo of a domestic cat or kitten", "this is a photo of a pet cat or feline"]),
+                (True, ["this is a photo of a domestic pet rabbit or bunny with long ears", "this is a photo of a pet bunny rabbit"]),
+                (True, ["this is a photo of a domestic pet guinea pig cavy", "this is a photo of a pet guinea pig"]),
+                (True, ["this is a photo of a tiny pet hamster, gerbil, or domestic mouse", "this is a photo of a domestic pet hamster"]),
+                (True, ["this is a photo of a pet parrot, macaw, cockatoo, lorikeet, cockatiel, budgie, or parakeet", "this is a photo of a tame pet parrot or lovebird indoors or on a hand"]),
+                (False, ["this is a photo of a wild outdoor bird in nature, on water, grass, trees, street, or sky", "this is a photo of a pigeon, seagull, sparrow, crow, duck, goose, swan, heron, owl, eagle, or chicken"]),
+                (False, ["this is a photo of a pig, piglet, pot-bellied pig, miniature pig, hog, or swine", "this is a photo of a farm pig, sow, wild boar, or warthog"]),
+                (False, ["this is a photo of a wild brown bear, grizzly bear, black bear, or polar bear", "this is a photo of a large bear in nature or a zoo"]),
+                (False, ["this is a photo of a monkey, macaque, baboon, capuchin, marmoset, or langur", "this is a photo of a lemur or ring-tailed lemur with a black and white striped tail", "this is a photo of a gorilla, chimpanzee, orangutan, gibbon, or sifaka primate", "this is a photo of a monkey, lemur, or primate resting in a zoo enclosure, wire mesh cage, or hammock"]),
+                (False, ["this is a photo of cows, cattle, or sheep grazing in a pasture", "this is a photo of a horse, sheep, or goat on a farm", "this is a photo of a mountain goat, ibex, or horned goat on rocks or a hillside"]),
+                (False, ["this is a photo of a wild wolf, fox, coyote, hyena, or african wild dog", "this is a photo of a wild raccoon, red panda, meerkat, otter, ferret, coati, skunk, or badger", "this is a photo of a wild squirrel, chipmunk, marmot, prairie dog, capybara, beaver, porcupine, or hedgehog", "this is a photo of a wild tiger, lion, leopard, cheetah, lynx, bobcat, serval, caracal, or cougar", "this is a photo of a zoo mammal such as a deer, elephant, zebra, giraffe, kangaroo, koala, sloth, wombat, or hippo", "this is a photo of a wild animal inside a zoo wire mesh cage, fence enclosure, glass exhibit, or wildlife park"]),
+                (False, ["this is a photo of a stuffed plush animal toy, teddy bear, or plush pig, dog, or cat", "this is a photo of a ceramic piggy bank, bronze, stone, wooden, plastic, or painted animal statue figurine", "this is a photo of a person wearing a Halloween wolf mask, animal costume mask, or fursuit head"]),
+                (False, ["this is a photo of a human person wearing clothes", "this is a photo of a human man, woman, or child", "this is a photo of bare human feet, legs, ankles, hands, or shoes with no animal"]),
+                (False, ["this is a photo of furniture, walls, buildings, or empty room scenery", "this is a photo of backpacks, bags, or household inanimate objects"]),
+            ]
+            pet_bank = []
+            for is_dom, prompts in pet_concepts_spec:
+                subs = _enc_txts(prompts)
+                pet_bank.append((is_dom, _u(np.mean(subs, axis=0)), subs))
+
+            eff_i = Interpreter(model_path=str(eff_path), num_threads=4); eff_i.allocate_tensors()
+            e_in = eff_i.get_input_details()[0]; e_out = eff_i.get_output_details()[0]
+            def _run_eff(crop_im: Image.Image):
+                arr = np.asarray(crop_im); sh, sw = arr.shape[:2]; sz = 260
+                if max(sw / sh, sh / sw) <= 1.15: r = _skia_bilinear(arr, sz, sz)
+                else:
+                    s = min(sz / sw, sz / sh); dw, dh = max(1, round(sw * s)), max(1, round(sh * s))
+                    r = np.full((sz, sz, 3), 128, dtype=np.uint8)
+                    r[(sz - dh) // 2:(sz - dh) // 2 + dh, (sz - dw) // 2:(sz - dw) // 2 + dw] = _skia_bilinear(arr, dw, dh)
+                eff_i.set_tensor(e_in["index"], r[None]); eff_i.invoke()
+                qs, qz = e_out["quantization"]
+                return (eff_i.get_tensor(e_out["index"])[0].astype(np.float32) - qz) * qs
+
+            def _score_pet(vec):
+                raw = []
+                for is_dom, cent, subs in pet_bank:
+                    sims = [float(vec @ sv) for sv in subs]
+                    if is_dom or len(sims) < 2: raw.append(float(np.mean(sims)))
+                    else:
+                        mx = max(sims)
+                        lse = mx + math.log(sum(math.exp((x - mx) * 28.0) for x in sims) / len(sims)) / 28.0
+                        raw.append(0.65 * lse + 0.35 * float(vec @ cent))
+                a = np.array(raw, dtype=np.float64); m = max(0.042, float(a.max()))
+                ex = np.exp((a - m) * 112.8)
+                return ex / (float(ex.sum()) + math.exp((0.042 - m) * 112.8))
+
+            def _verify_overhead_cat_variant(label: str, im_var: Image.Image):
+                st_v = time.perf_counter()
+                W, H = im_var.size
+                canvas, ox, oy, nw, nh = letterbox_rgb(im_var, yolo.in_size, fill=(114, 114, 114))
+                yolo.interp.set_tensor(yolo.inp["index"], np.asarray(canvas, dtype=np.uint8)[None])
+                yolo.interp.invoke()
+                protos = boxes = scores = mcoeffs = None
+                for od in yolo.outs:
+                    t = yolo.interp.get_tensor(od["index"])
+                    qs, qz = od["quantization"]
+                    t = (t.astype(np.float32) - qz) * qs
+                    if len(t.shape) == 4: protos = t[0]
+                    elif t.shape[1] == 4: boxes = t[0].T
+                    elif t.shape[1] == 80: scores = t[0].T
+                    elif t.shape[1] == 32: mcoeffs = t[0].T
+                sxy = 640.0 if np.max(np.abs(boxes[:, :2])) <= 2.0 else 1.0
+                def _dec(cid, thr):
+                    out = []
+                    for i in np.flatnonzero(scores[:, cid] >= thr):
+                        cx, cy, bw, bh = boxes[i] * sxy
+                        out.append((max(0.0, min(1.0, (cx - bw/2 - ox)/nw)), max(0.0, min(1.0, (cy - bh/2 - oy)/nh)),
+                                    max(0.0, min(1.0, (cx + bw/2 - ox)/nw)), max(0.0, min(1.0, (cy + bh/2 - oy)/nh)),
+                                    float(scores[i, cid]), mcoeffs[i]))
+                    out.sort(key=lambda x: -x[4])
+                    kept = []
+                    for c in out:
+                        if all(box_iou(c, k) < 0.50 for k in kept): kept.append(c)
+                    return kept
+                pers = _dec(0, 0.25); cats = _dec(15, 0.22)
+                if not cats or not pers:
+                    record(f"Overhead cat E2E ({label})", False, f"cats={len(cats)} persons={len(pers)}", st_v); return
+                cat = cats[0]
+                bx1, by1, bx2, by2, cscore, cmc = cat
+                bw_p, bh_p = (bx2 - bx1) * W, (by2 - by1) * H
+                pad = max(bw_p, bh_p) * 0.14
+                x0, y0 = max(0, int(bx1 * W - pad)), max(0, int(by1 * H - pad))
+                x1, y1 = min(W, int(bx2 * W + pad)), min(H, int(by2 * H + pad))
+                roiL, roiT, roiR, roiB = x0 / W, y0 / H, x1 / W, y1 / H
+                tight_im = im_var.crop((x0, y0, x1, y1))
+                outW, outH = 256, max(16, int(256 * tight_im.height / max(1, tight_im.width)))
+                def _pm(mc, clamp):
+                    raw = 1.0 / (1.0 + np.exp(-np.einsum("hwc,c->hw", protos, mc)))
+                    xs = roiL + (np.arange(outW) + 0.5) / outW * (roiR - roiL)
+                    ys = roiT + (np.arange(outH) + 0.5) / outH * (roiB - roiT)
+                    fx = np.clip((ox + xs * nw) / 640.0 * 160.0 - 0.5, 0, 159)
+                    fy = np.clip((oy + ys * nh) / 640.0 * 160.0 - 0.5, 0, 159)
+                    ix0 = np.floor(fx).astype(int); ix1 = np.minimum(ix0 + 1, 159); wx = fx - ix0
+                    iy0 = np.floor(fy).astype(int); iy1 = np.minimum(iy0 + 1, 159); wy = fy - iy0
+                    top = raw[np.ix_(iy0, ix0)] + (raw[np.ix_(iy0, ix1)] - raw[np.ix_(iy0, ix0)]) * wx[None, :]
+                    bot = raw[np.ix_(iy1, ix0)] + (raw[np.ix_(iy1, ix1)] - raw[np.ix_(iy1, ix0)]) * wx[None, :]
+                    bl, bt, br, bb = clamp
+                    return (top + (bot - top) * wy[:, None]) * np.outer((ys >= bt) & (ys <= bb), (xs >= bl) & (xs <= br))
+                pm_cat = _pm(cmc, (bx1, by1, bx2, by2))
+                pm_pers = np.zeros((outH, outW), dtype=np.float32)
+                for pr in pers: pm_pers = np.maximum(pm_pers, _pm(pr[5], pr[:4]))
+                pet_fg = np.clip((pm_cat - 0.25) / 0.25, 0.0, 1.0)
+                cw = np.clip((pm_pers - 0.30) / 0.25, 0.0, 1.0) * (1.0 - pet_fg)
+                carved_frac = float(np.mean(cw >= 0.35))
+                clean_bg = (pm_cat < 0.30) & (pm_pers < 0.30)
+                arr = np.asarray(tight_im.resize((outW, outH), Image.Resampling.BILINEAR), dtype=np.float32)
+                bg = np.median(arr[clean_bg], axis=0) if np.sum(clean_bg) > 16 else np.array([128.0, 128.0, 128.0])
+                carved_im = Image.fromarray(np.clip(arr * (1 - cw[..., None]) + bg[None, None, :] * cw[..., None], 0, 255).astype(np.uint8))
+                eff_carved = _run_eff(carved_im)
+                eff_cat = float(eff_carved[281:286].sum()); eff_dog = float(eff_carved[151:269].sum())
+                eff_hoof = float(eff_carved[344:356].sum()); eff_ted = float(eff_carved[850])
+                p0 = _score_pet(_enc_img_skia(carved_im, 0.0))
+                p180 = _score_pet(_enc_img_skia(carved_im, 180.0))
+                best_p = p180 if p180[1] >= p0[1] else p0
+                dom_p = float(best_p[:6].sum()); cat_p = float(best_p[1]); toy_p = float(best_p[12]); pers_p = float(best_p[13])
+                ok = (cscore >= 0.85 and carved_frac >= 0.04 and (eff_cat + eff_dog) >= 0.24 and
+                      eff_hoof < 0.03 and eff_ted < 0.06 and dom_p >= 0.80 and cat_p >= 0.60 and toy_p < 0.08 and pers_p < 0.08)
+                record(f"Overhead cat E2E ({label})", ok,
+                       f"yoloCat={cscore:.3f} carved={carved_frac:.2f} eff(c={eff_cat:.2f},d={eff_dog:.2f}) jury180(dom={dom_p:.3f},cat={cat_p:.3f},toy={toy_p:.3f},pers={pers_p:.3f})", st_v)
+
+            _verify_overhead_cat_variant("1440x1920 scan", load_rgb(p_cat_orig, max_side=1920))
+            _verify_overhead_cat_variant("1920x2560 Rescan", load_rgb(p_cat_orig, max_side=2560))
+            if p_cat_over:
+                im_s = Image.open(p_cat_over).convert("RGB")
+                rb = np.asarray(im_s).mean(axis=(1, 2))
+                ys = np.where((np.arange(len(rb)) >= 300) & (np.arange(len(rb)) <= 1800) & (rb > 15))[0]
+                if len(ys):
+                    _verify_overhead_cat_variant("dimmed screenshot band", im_s.crop((0, int(ys[0]), im_s.width, int(ys[-1]) + 1)))
+
     # ── 3B. Upright cat 0-deg zero-retry fast path ────────────────────────────
     p_cat_up = find_photo("20251008_213723.jpg", search_dirs)
     if p_cat_up:
