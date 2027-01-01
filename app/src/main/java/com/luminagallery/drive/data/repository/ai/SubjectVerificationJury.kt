@@ -1283,12 +1283,18 @@ internal object SubjectVerificationJury {
         temperature: Float = DEFAULT_TEMPERATURE,
         strongDualDetectorConfirmation: Boolean = false,
         isDepthFlatPlane: Boolean = false,
-        wildRival: WildRivalEvidence? = null
+        wildRival: WildRivalEvidence? = null,
+        allowMildFluffyBedToyClutter: Boolean = false
     ): PetVerdict? {
         val n = PetConcept.entries.size
         if (maskedScores == null || maskedScores.size != n || !maskedScores.all { it.isFinite() }) return null
         if (hasLivestockOrZooInScene || isDepthFlatPlane) return null
-        if (!rawVerdict.isClutterOnlyRejection) return null
+        val rawEligible = if (allowMildFluffyBedToyClutter) {
+            rawVerdict.isFluffyBedClutterAttachEligible
+        } else {
+            rawVerdict.isClutterOnlyRejection
+        }
+        if (!rawEligible) return null
         if (claimed != PetConcept.CAT && claimed != PetConcept.DOG) return null
         val wildRivalReason = evaluateWildAnimalRivalVeto(
             claimed = claimed,
@@ -1359,11 +1365,14 @@ internal object SubjectVerificationJury {
             p[PetConcept.FARM_ANIMAL.ordinal] +
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         val maskedToyProb = p[PetConcept.TOY_OR_STATUE.ordinal]
-        val rawToyClean = rawVerdict.rawTightToyProb < 0.05f && rawVerdict.rawTightMaxWildProb < 0.06f
+        val rawToyClean = !allowMildFluffyBedToyClutter &&
+            rawVerdict.rawTightToyProb < 0.05f &&
+            rawVerdict.rawTightMaxWildProb < 0.06f
         val pigBoarVeto = p[PetConcept.PIG_BOAR.ordinal] >= 0.18f && p[PetConcept.PIG_BOAR.ordinal] >= claimedP * 0.55f
         val combinedThreat = if (!rawToyClean) nonPetAnimalProb + maskedToyProb else nonPetAnimalProb
         val combinedWildAnimalVeto = combinedThreat >= 0.36f && combinedThreat >= domestic * 0.85f
-        val lowDomestic = domestic < PET_MIN_DOMESTIC_PROB
+        val minDomesticRequired = if (allowMildFluffyBedToyClutter) 0.45f else PET_MIN_DOMESTIC_PROB
+        val lowDomestic = domestic < minDomesticRequired || (allowMildFluffyBedToyClutter && claimedP < 0.25f)
         val minCosine = if (temperature >= 80f) PET_DUAL_CLUTTER_DOG_CAT_MIN_SIGLIP_COSINE else 0.18f
         val maxNonToyWild = maxOf(
             p[PetConcept.WILD_BIRD.ordinal],
@@ -1373,9 +1382,21 @@ internal object SubjectVerificationJury {
             p[PetConcept.FARM_ANIMAL.ordinal],
             p[PetConcept.WILD_ZOO_ANIMAL.ordinal]
         )
-        val directToyVeto = maskedToyProb >= (if (rawToyClean) 0.30f else 0.15f)
+        // When `allowMildFluffyBedToyClutter` is used (raw crop had mild 0.12..0.22 fluffy-rug TOY),
+        // require the person-carved crop's own TOY_OR_STATUE to collapse strictly below 0.12 so real
+        // plush toys remain 100% vetoed while occluded real pets on rugs/beds pass cleanly!
+        val directToyCap = when {
+            allowMildFluffyBedToyClutter -> 0.12f
+            rawToyClean -> 0.30f
+            else -> 0.15f
+        }
+        val directToyVeto = maskedToyProb >= directToyCap
         val directWildVeto = maxNonToyWild >= 0.18f
-        val directSpeciesMismatch = topDom != claimed && claimedP < topDomP * 0.70f
+        val directSpeciesMismatch = if (allowMildFluffyBedToyClutter) {
+            topDom != claimed
+        } else {
+            topDom != claimed && claimedP < topDomP * 0.70f
+        }
 
         var reject = clearNonPet || primateOrWild || pigBoarVeto || combinedWildAnimalVeto || lowDomestic ||
             claimedRaw < minCosine || directToyVeto || directWildVeto || directSpeciesMismatch
@@ -1397,6 +1418,7 @@ internal object SubjectVerificationJury {
         // Permit that studio-gray tolerance ONLY when raw tight wild & toy threats were completely clean
         // AND both YOLO + EfficientNet strongly confirmed this exact domestic species!
         if (reject &&
+            !allowMildFluffyBedToyClutter &&
             strongDualDetectorConfirmation &&
             !primateOrWild &&
             !combinedWildAnimalVeto &&
@@ -1430,8 +1452,44 @@ internal object SubjectVerificationJury {
             wideTopDomesticConcept = null,
             domesticConceptProbs = domProbMap,
             rawTightMaxWildProb = rawVerdict.rawTightMaxWildProb,
-            rawTightToyProb = rawVerdict.rawTightToyProb
+            rawTightToyProb = rawVerdict.rawTightToyProb,
+            rawTightSumWildProb = rawVerdict.rawTightSumWildProb
         )
+    }
+
+    /**
+     * Returns true when a natural-background person-carved pet crop should also be checked upside-down
+     * (`180°`, e.g. overhead shot of a cat/dog stretched out on a rug being petted). Strictly refuses
+     * to retry after ANY real wildlife, toy/statue, printed depiction, or OOD-noise veto!
+     */
+    fun shouldRetryMaskedPetAt180Degrees(verdict: PetVerdict?): Boolean {
+        if (verdict == null) return false
+        if (!verdict.reject) {
+            return verdict.claimedSpeciesProb < 0.35f
+        }
+        // Mild upside-down lemur/tail confusion (`0.18..0.24`) on a clearly domestic upside-down
+        // cat/dog whose raw photo had near-zero wildlife (`< 0.08`) and where domestic still beats
+        // the non-pet rival may retry at 180° to see if right-side-up clears the artifact cleanly.
+        if (verdict.reason == "masked-wild-NON_PET_ANIMAL" &&
+            verdict.domesticPetProb >= 0.45f &&
+            verdict.claimedSpeciesProb >= 0.25f &&
+            verdict.claimedSpeciesProb > verdict.topNonPetProb &&
+            verdict.topNonPetProb < 0.24f &&
+            verdict.rawTightMaxWildProb < 0.08f
+        ) {
+            return true
+        }
+        if (isNonPetWildRejectionReason(verdict.reason) ||
+            verdict.reason == "masked-wild-printed-or-screen" ||
+            verdict.reason == "masked-tagger-statue-or-toy" ||
+            verdict.reason == "masked-low-cosine"
+        ) {
+            return false
+        }
+        return verdict.reason == "masked-low-domestic" ||
+            verdict.reason == "masked-clear-PERSON" ||
+            verdict.reason == "masked-clear-NO_ANIMAL" ||
+            verdict.reason == "masked-species-mismatch"
     }
 
     /**
@@ -1847,6 +1905,7 @@ internal object SubjectVerificationJury {
         "masked-comb-wild",
         "printed-or-screen",
         "tagger-statue-or-toy",
+        "masked-tagger-statue-or-toy",
         "flat-depiction"
     )
 

@@ -533,4 +533,161 @@ class CatAndCollageDetectionTest {
             )
         )
     }
+
+    @Test
+    fun overheadPettedTuxedoCatPassesPersonRemovedNaturalBgAnd180OrientationWhilePlushToysStayBlocked() {
+        // Exact measured SigLIP-2 Pet Jury raw cosine vectors on the overhead tuxedo cat on a fluffy
+        // cream rug while being petted (YOLO11m-seg CAT=0.945, PERSON=0.648 overlapping 20.7% of ROI):
+        // Raw tight + wide rejects on PERSON clutter (`clear-PERSON`) with mild rug TOY (~0.14).
+        val rawTight = petScores(
+            PetConcept.CAT to 0.0812f,
+            PetConcept.DOG to 0.0775f,
+            PetConcept.MONKEY to 0.0703f,
+            PetConcept.TOY_OR_STATUE to 0.0787f,
+            PetConcept.PERSON to 0.0865f,
+            PetConcept.NO_ANIMAL to 0.0799f
+        )
+        val rawWide = petScores(
+            PetConcept.CAT to 0.0792f,
+            PetConcept.DOG to 0.0873f,
+            PetConcept.TOY_OR_STATUE to 0.0880f,
+            PetConcept.PERSON to 0.0973f,
+            PetConcept.NO_ANIMAL to 0.0687f
+        )
+        val rawVerdict = SubjectVerificationJury.judgePet(
+            tightScores = rawTight,
+            wideScores = rawWide,
+            claimed = PetConcept.CAT,
+            temperature = 112.8f,
+            strongDualDetectorConfirmation = false
+        )
+        assertTrue("Raw overhead petting crop rejects on PERSON clutter", rawVerdict.reject)
+        assertEquals("clear-PERSON", rawVerdict.reason)
+        assertFalse("Raw TOY~0.14 stays excluded from unrestricted studio-gray masked Jury", rawVerdict.isClutterOnlyRejection)
+        assertTrue("Raw verdict qualifies for strict person-removed natural-bg check", rawVerdict.isFluffyBedClutterAttachEligible)
+
+        // Default (unrestricted) masked Jury still returns null when allowMildFluffyBedToyClutter=false
+        assertNull(
+            SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+                maskedScores = petScores(PetConcept.CAT to 0.0975f),
+                claimed = PetConcept.CAT,
+                rawVerdict = rawVerdict,
+                temperature = 112.8f,
+                allowMildFluffyBedToyClutter = false
+            )
+        )
+
+        // Person-removed natural-bg crop at 0 deg (exact full-vector SigLIP-2 probabilities:
+        // CAT=0.252, DOG=0.224, RABBIT+GUINEA_PIG+SMALL_PET=0.089 -> DOM=0.565, MONKEY=0.149, TOY=0.032, PERSON=0.093):
+        // passes strict check AND triggers 180 deg refinement because claimedP (0.252) < 0.35!
+        val carved0Scores = petScores(
+            PetConcept.CAT to 0.0854f,
+            PetConcept.DOG to 0.0844f,
+            PetConcept.RABBIT to 0.0730f,
+            PetConcept.GUINEA_PIG to 0.0680f,
+            PetConcept.SMALL_PET to 0.0660f,
+            PetConcept.MONKEY to 0.0807f,
+            PetConcept.TOY_OR_STATUE to 0.0672f,
+            PetConcept.PERSON to 0.0766f,
+            PetConcept.NO_ANIMAL to 0.0700f
+        )
+        val v0 = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = carved0Scores,
+            claimed = PetConcept.CAT,
+            rawVerdict = rawVerdict,
+            temperature = 112.8f,
+            allowMildFluffyBedToyClutter = true
+        )
+        assertNotNull(v0)
+        assertFalse("Person-removed natural-bg 0 deg crop must pass strict check (reason=${v0!!.reason})", v0.reject)
+        assertTrue("Low-margin 0 deg verdict should allow 180 deg upside-down confirmation", SubjectVerificationJury.shouldRetryMaskedPetAt180Degrees(v0))
+
+        // Even if an upside-down tuxedo cat's 0 deg tail nudges MONKEY slightly over 0.18 (~0.19)
+        // while CAT still leads DOM > 0.55 and raw crop had < 0.08 wildlife, 180 deg retry is allowed!
+        val carved0MildTail = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(
+                PetConcept.CAT to 0.0854f,
+                PetConcept.DOG to 0.0844f,
+                PetConcept.MONKEY to 0.0807f,
+                PetConcept.TOY_OR_STATUE to 0.0672f,
+                PetConcept.PERSON to 0.0766f,
+                PetConcept.NO_ANIMAL to 0.0700f
+            ),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawVerdict,
+            temperature = 112.8f,
+            allowMildFluffyBedToyClutter = true
+        )
+        assertNotNull(carved0MildTail)
+        assertTrue("Mild 0.19 MONKEY at 0 deg rejects at 0 deg but permits 180 deg check", carved0MildTail!!.reject)
+        assertTrue(SubjectVerificationJury.shouldRetryMaskedPetAt180Degrees(carved0MildTail))
+
+        // Person-removed natural-bg crop rotated 180 deg: overwhelming CAT victory (DOM ~0.80, CAT ~0.62, TOY ~0.03)!
+        val carved180Scores = petScores(
+            PetConcept.CAT to 0.0975f,
+            PetConcept.DOG to 0.0822f,
+            PetConcept.MONKEY to 0.0785f,
+            PetConcept.TOY_OR_STATUE to 0.0702f,
+            PetConcept.PERSON to 0.0714f,
+            PetConcept.NO_ANIMAL to 0.0650f
+        )
+        val v180 = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = carved180Scores,
+            claimed = PetConcept.CAT,
+            rawVerdict = rawVerdict,
+            temperature = 112.8f,
+            allowMildFluffyBedToyClutter = true
+        )
+        assertNotNull(v180)
+        assertFalse("Person-removed 180 deg cat crop must pass cleanly", v180!!.reject)
+        assertEquals("accept-masked", v180.reason)
+        assertTrue("180 deg CAT prob (${v180.claimedSpeciesProb}) should exceed 0.55", v180.claimedSpeciesProb >= 0.55f)
+        assertTrue("180 deg domestic prob (${v180.domesticPetProb}) should exceed 0.75", v180.domesticPetProb >= 0.75f)
+
+        // Negative Control 1: Real plush toy next to a person — even after person removal, TOY stays >= 0.12 -> VETO + NO 180 retry!
+        val plushCarved = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(
+                PetConcept.CAT to 0.088f,
+                PetConcept.TOY_OR_STATUE to 0.079f,
+                PetConcept.PERSON to 0.060f
+            ),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawVerdict,
+            temperature = 112.8f,
+            allowMildFluffyBedToyClutter = true
+        )
+        assertNotNull(plushCarved)
+        assertTrue("Plush toy retaining TOY >= 0.12 after person carving must reject", plushCarved!!.reject)
+        assertEquals("masked-wild-TOY_OR_STATUE", plushCarved.reason)
+        assertFalse("Real toy veto must NEVER retry at 180 deg", SubjectVerificationJury.shouldRetryMaskedPetAt180Degrees(plushCarved))
+
+        // Negative Control 2: Monkey/lemur after person removal -> VETO + NO 180 retry!
+        val monkeyCarved = SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+            maskedScores = petScores(
+                PetConcept.CAT to 0.085f,
+                PetConcept.MONKEY to 0.083f,
+                PetConcept.PERSON to 0.055f
+            ),
+            claimed = PetConcept.CAT,
+            rawVerdict = rawVerdict,
+            temperature = 112.8f,
+            allowMildFluffyBedToyClutter = true
+        )
+        assertNotNull(monkeyCarved)
+        assertTrue("Monkey/lemur after person carving must reject", monkeyCarved!!.reject)
+        assertFalse("Wildlife veto must NEVER retry at 180 deg", SubjectVerificationJury.shouldRetryMaskedPetAt180Degrees(monkeyCarved))
+
+        // Negative Control 3: ContrastToy & printed vetoes must be recognized as non-pet wild vetoes and block 180 deg retry!
+        assertTrue(SubjectVerificationJury.isNonPetWildRejectionReason("masked-tagger-statue-or-toy"))
+        assertFalse(
+            SubjectVerificationJury.shouldRetryMaskedPetAt180Degrees(
+                SubjectVerificationJury.PetVerdict(0f, 0f, PetConcept.TOY_OR_STATUE, 1f, reject = true, reason = "masked-tagger-statue-or-toy")
+            )
+        )
+        assertFalse(
+            SubjectVerificationJury.shouldRetryMaskedPetAt180Degrees(
+                SubjectVerificationJury.PetVerdict(0f, 0f, PetConcept.TOY_OR_STATUE, 1f, reject = true, reason = "masked-wild-printed-or-screen")
+            )
+        )
+    }
 }

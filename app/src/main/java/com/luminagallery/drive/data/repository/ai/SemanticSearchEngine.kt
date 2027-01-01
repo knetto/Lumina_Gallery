@@ -3712,54 +3712,103 @@ internal class SemanticSearchEngine(private val context: Context) {
         rawVerdict: SubjectVerificationJury.PetVerdict,
         hasLivestockOrZooInScene: Boolean = false,
         strongDualDetectorConfirmation: Boolean = false,
-        isDepthFlatPlane: Boolean = false
+        isDepthFlatPlane: Boolean = false,
+        allowMildFluffyBedToyClutter: Boolean = false,
+        allowOrientationRetry: Boolean = false
     ): SubjectVerificationJury.PetVerdict? {
         if (!isAvailable || maskedCrop.isRecycled || maskedCrop.width < 16 || maskedCrop.height < 16) return null
-        if (!rawVerdict.isClutterOnlyRejection || claimedSpecies.isOptInByDefault) return null
+        val rawEligible = if (allowMildFluffyBedToyClutter) {
+            rawVerdict.isFluffyBedClutterAttachEligible
+        } else {
+            rawVerdict.isClutterOnlyRejection
+        }
+        if (!rawEligible || claimedSpecies.isOptInByDefault) return null
         ensureAllStaticPromptVectors()
         val bank = cachedPetJuryVecs ?: return null
         val subBanks = cachedPetJurySubVecs
         val temp = juryTemperature
-        val maskedVec = encodeRectCropFloat(
-            source = maskedCrop,
-            srcRect = Rect(0, 0, maskedCrop.width, maskedCrop.height)
-        ) ?: return null
-        val maskedScores = scoreConceptBank(
-            maskedVec,
-            bank,
-            subBanks,
-            useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT
-        )
-        // Guard against printed/cartoon/embroidered t-shirt or tote-bag cats carved onto neutral gray!
-        if (evaluatePetDepictionFromVectors(
-                tightVec = maskedVec,
-                wideVec = null,
-                tightScores = maskedScores,
-                wideScores = null,
-                isOnPrintSurface = false,
-                isDepthFlatPlane = isDepthFlatPlane
+        val claimedConcept = SubjectVerificationJury.petConceptFor(claimedSpecies)
+        val contrastToyVec = cachedAnimalTaggerContrastVecs?.lastOrNull()
+        val claimedTagVec = cachedAnimalTaggerVecs?.let { taggerVecs ->
+            val tagName = when (claimedSpecies) {
+                PetRecognitionEngine.PetSpecies.DOG -> "Dog"
+                PetRecognitionEngine.PetSpecies.CAT -> "Cat"
+                else -> null
+            }
+            tagName?.let { name -> taggerVecs.firstOrNull { it.first.equals(name, ignoreCase = true) }?.second }
+        }
+        val cropRect = Rect(0, 0, maskedCrop.width, maskedCrop.height)
+
+        fun evaluateAtOrientation(rollDegrees: Float): SubjectVerificationJury.PetVerdict? {
+            val maskedVec = encodeRectCropFloat(
+                source = maskedCrop,
+                srcRect = cropRect,
+                rollDegrees = rollDegrees
+            ) ?: return null
+            val maskedScores = scoreConceptBank(
+                maskedVec,
+                bank,
+                subBanks,
+                useMeanForPrefixCount = DOMESTIC_PET_CONCEPT_COUNT
             )
-        ) {
-            return SubjectVerificationJury.PetVerdict(
-                domesticPetProb = 0f,
-                claimedSpeciesProb = 0f,
-                topNonPet = SubjectVerificationJury.PetConcept.TOY_OR_STATUE,
-                topNonPetProb = 1f,
-                reject = true,
-                reason = "masked-wild-printed-or-screen"
+            // Guard against printed/cartoon/embroidered t-shirt or tote-bag cats!
+            if (evaluatePetDepictionFromVectors(
+                    tightVec = maskedVec,
+                    wideVec = null,
+                    tightScores = maskedScores,
+                    wideScores = null,
+                    isOnPrintSurface = false,
+                    isDepthFlatPlane = isDepthFlatPlane
+                )
+            ) {
+                return SubjectVerificationJury.PetVerdict(
+                    domesticPetProb = 0f,
+                    claimedSpeciesProb = 0f,
+                    topNonPet = SubjectVerificationJury.PetConcept.TOY_OR_STATUE,
+                    topNonPetProb = 1f,
+                    reject = true,
+                    reason = "masked-wild-printed-or-screen"
+                )
+            }
+            // Guard against real plush toys / statues via ContrastToy vs claimed species!
+            if (contrastToyVec != null && claimedTagVec != null) {
+                val toyCos = FaceClusteringEngine.cosineSimilarity(maskedVec, contrastToyVec)
+                val domCos = FaceClusteringEngine.cosineSimilarity(maskedVec, claimedTagVec)
+                val toyMargin = if (strongDualDetectorConfirmation) 0.045f else 0.035f
+                if (toyCos >= 0.14f && toyCos >= domCos + toyMargin) {
+                    return SubjectVerificationJury.PetVerdict(
+                        domesticPetProb = 0f,
+                        claimedSpeciesProb = 0f,
+                        topNonPet = SubjectVerificationJury.PetConcept.TOY_OR_STATUE,
+                        topNonPetProb = 1f,
+                        reject = true,
+                        reason = "masked-tagger-statue-or-toy",
+                        rawTightToyProb = 1f
+                    )
+                }
+            }
+            val maskedWildRival = scoreWildAnimalRivalForViews(maskedVec, wideVec = null, claimedSpecies = claimedSpecies)
+            return SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
+                maskedScores = maskedScores,
+                claimed = claimedConcept,
+                rawVerdict = rawVerdict,
+                hasLivestockOrZooInScene = hasLivestockOrZooInScene,
+                temperature = temp,
+                strongDualDetectorConfirmation = strongDualDetectorConfirmation,
+                isDepthFlatPlane = isDepthFlatPlane,
+                wildRival = maskedWildRival,
+                allowMildFluffyBedToyClutter = allowMildFluffyBedToyClutter
             )
         }
-        val maskedWildRival = scoreWildAnimalRivalForViews(maskedVec, wideVec = null, claimedSpecies = claimedSpecies)
-        return SubjectVerificationJury.judgeMaskedPetClutterSecondOpinion(
-            maskedScores = maskedScores,
-            claimed = SubjectVerificationJury.petConceptFor(claimedSpecies),
-            rawVerdict = rawVerdict,
-            hasLivestockOrZooInScene = hasLivestockOrZooInScene,
-            temperature = temp,
-            strongDualDetectorConfirmation = strongDualDetectorConfirmation,
-            isDepthFlatPlane = isDepthFlatPlane,
-            wildRival = maskedWildRival
-        )
+
+        val v0 = evaluateAtOrientation(0f) ?: return null
+        if (allowOrientationRetry && SubjectVerificationJury.shouldRetryMaskedPetAt180Degrees(v0)) {
+            val v180 = evaluateAtOrientation(180f)
+            if (v180 != null && !v180.reject && (v0.reject || v180.claimedSpeciesProb > v0.claimedSpeciesProb + 0.05f)) {
+                return v180
+            }
+        }
+        return v0
     }
 
     /**

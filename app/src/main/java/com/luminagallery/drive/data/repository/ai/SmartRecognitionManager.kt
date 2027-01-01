@@ -21468,15 +21468,29 @@ class SmartRecognitionManager(
                             }
                         } else false
 
-                        // Person-carved YOLO-masked SigLIP 2 second opinion: when raw rectangular
-                        // crops rejected SOLELY due to owner/background clutter (`clear-PERSON`,
-                        // `clear-NO_ANIMAL`, `low-domestic`) with ZERO wild/toy/print/flat veto!
+                        // Person-carved YOLO-masked SigLIP 2 second opinion:
+                        // 1. Prefer natural-background person-mask removal (carving ONLY overlapping
+                        //    YOLO `person` pixels into the local rug/couch color while preserving the
+                        //    pet and natural scene, plus 180° check for overhead/upside-down pets!).
+                        //    Also handles mild fluffy-rug TOY clutter (0.12..0.22) ONLY when YOLO is
+                        //    highly confident (>= 0.65), zero teddy-bear cue, and >= 4% person overlap
+                        //    was genuinely carved away — requiring strict post-carve TOY < 0.12 & DOM >= 0.45!
+                        // 2. Fall back to full-foreground studio-gray masking for `isClutterOnlyRejection`
+                        //    when no overlapping YOLO person mask exists or natural-bg retry stayed unsure.
                         var acceptedByMaskedJury = false
                         var maskedVerdictForAttachGuard: SubjectVerificationJury.PetVerdict? = null
                         val rawJuryForMask = resolvedJuryVerdict
+                        val eligibleForNaturalBgPersonCarve = rawJuryForMask != null && (
+                            rawJuryForMask.isClutterOnlyRejection ||
+                                (rawJuryForMask.isFluffyBedClutterAttachEligible &&
+                                    semReg != null &&
+                                    semReg.meanAnimalProb >= 0.65f &&
+                                    (subProbs.getOrNull(850) ?: 0f) < 0.08f &&
+                                    !anyOverlapsTeddyOrStatue)
+                            )
                         if (vetoedByVlm &&
                             rawJuryForMask != null &&
-                            rawJuryForMask.isClutterOnlyRejection &&
+                            eligibleForNaturalBgPersonCarve &&
                             !isConfirmedPrintSurface &&
                             !overlapsConfusableLivestock &&
                             !cropHasWildOrLivestockCue &&
@@ -21486,47 +21500,95 @@ class SmartRecognitionManager(
                             (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT ||
                                 effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG)
                         ) {
-                            val mBmp = maskedBmpForSecondOpinion ?: buildPersonCarvedMaskedPetBitmap(
+                            val effDomMass = if (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT) {
+                                maxOf(
+                                    subAnalysis.massOf(AnimalTaxonomy.Group.CAT),
+                                    maskedAnalysis?.massOf(AnimalTaxonomy.Group.CAT) ?: 0f
+                                )
+                            } else {
+                                maxOf(
+                                    subAnalysis.massOf(AnimalTaxonomy.Group.DOG),
+                                    maskedAnalysis?.massOf(AnimalTaxonomy.Group.DOG) ?: 0f
+                                )
+                            }
+                            fun passesMaskedEff(verdict: SubjectVerificationJury.PetVerdict?): Boolean =
+                                if (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT) {
+                                    effDomMass >= 0.10f || (verdict != null && verdict.domesticPetProb >= 0.35f && semReg.meanAnimalProb >= 0.65f)
+                                } else {
+                                    effDomMass >= 0.18f || (verdict != null && verdict.domesticPetProb >= 0.42f && semReg.meanAnimalProb >= 0.68f)
+                                }
+
+                            val persRemovedBmp = buildPersonRemovedNaturalBgPetBitmap(
                                 source = bitmap,
                                 petBox = region.box,
-                                foregroundMask = semReg.foregroundMask,
-                                maskWidth = semReg.maskWidth,
-                                maskHeight = semReg.maskHeight,
+                                petMask = semReg.foregroundMask,
+                                petMaskW = semReg.maskWidth,
+                                petMaskH = semReg.maskHeight,
                                 humanFaceBoxes = humanFaceBoxes
-                            ).also { maskedBmpForSecondOpinion = it }
-                            if (mBmp != null) {
-                                val maskedVerdict = semanticSearchEngine.verifyMaskedPetCropWithJury(
-                                    maskedCrop = mBmp,
-                                    claimedSpecies = effectiveDet.species,
-                                    rawVerdict = rawJuryForMask,
-                                    hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
-                                    strongDualDetectorConfirmation = strongDualConfirm,
-                                    isDepthFlatPlane = false
-                                )
-                                maskedVerdictForAttachGuard = maskedVerdict
-                                val effDomMass = if (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT) {
-                                    maxOf(
-                                        subAnalysis.massOf(AnimalTaxonomy.Group.CAT),
-                                        maskedAnalysis?.massOf(AnimalTaxonomy.Group.CAT) ?: 0f
+                            )
+                            var naturalBgVetoedWildOrToy = false
+                            if (persRemovedBmp != null) {
+                                try {
+                                    val natVerdict = semanticSearchEngine.verifyMaskedPetCropWithJury(
+                                        maskedCrop = persRemovedBmp,
+                                        claimedSpecies = effectiveDet.species,
+                                        rawVerdict = rawJuryForMask,
+                                        hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
+                                        strongDualDetectorConfirmation = strongDualConfirm,
+                                        isDepthFlatPlane = false,
+                                        allowMildFluffyBedToyClutter = !rawJuryForMask.isClutterOnlyRejection,
+                                        allowOrientationRetry = true
                                     )
-                                } else {
-                                    maxOf(
-                                        subAnalysis.massOf(AnimalTaxonomy.Group.DOG),
-                                        maskedAnalysis?.massOf(AnimalTaxonomy.Group.DOG) ?: 0f
+                                    maskedVerdictForAttachGuard = natVerdict
+                                    naturalBgVetoedWildOrToy = natVerdict?.let { nv ->
+                                        nv.reject && (
+                                            SubjectVerificationJury.isNonPetWildRejectionReason(nv.reason) ||
+                                                nv.reason == "masked-wild-printed-or-screen" ||
+                                                nv.reason == "masked-tagger-statue-or-toy" ||
+                                                nv.reason == "masked-low-cosine"
+                                            )
+                                    } == true
+                                    if (natVerdict != null && !natVerdict.reject && passesMaskedEff(natVerdict)) {
+                                        resolvedJuryVerdict = natVerdict
+                                        vetoedByVlm = false
+                                        acceptedByMaskedJury = true
+                                        emitTrace {
+                                            "PET_JURY_PERSON_CARVE_ACCEPT box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
+                                                "species=$resolvedSpecies reason=${natVerdict.reason} dom=${"%.2f".format(Locale.US, natVerdict.domesticPetProb)} claimed=${"%.2f".format(Locale.US, natVerdict.claimedSpeciesProb)}"
+                                        }
+                                    }
+                                } finally {
+                                    if (persRemovedBmp !== bitmap) persRemovedBmp.recycle()
+                                }
+                            }
+
+                            if (!acceptedByMaskedJury && !naturalBgVetoedWildOrToy && rawJuryForMask.isClutterOnlyRejection) {
+                                val mBmp = maskedBmpForSecondOpinion ?: buildPersonCarvedMaskedPetBitmap(
+                                    source = bitmap,
+                                    petBox = region.box,
+                                    foregroundMask = semReg.foregroundMask,
+                                    maskWidth = semReg.maskWidth,
+                                    maskHeight = semReg.maskHeight,
+                                    humanFaceBoxes = humanFaceBoxes
+                                ).also { maskedBmpForSecondOpinion = it }
+                                if (mBmp != null) {
+                                    val maskedVerdict = semanticSearchEngine.verifyMaskedPetCropWithJury(
+                                        maskedCrop = mBmp,
+                                        claimedSpecies = effectiveDet.species,
+                                        rawVerdict = rawJuryForMask,
+                                        hasLivestockOrZooInScene = cropHasWildOrLivestockCue,
+                                        strongDualDetectorConfirmation = strongDualConfirm,
+                                        isDepthFlatPlane = false
                                     )
-                                }
-                                val mskEffOk = if (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT) {
-                                    effDomMass >= 0.10f || (maskedVerdict != null && maskedVerdict.domesticPetProb >= 0.35f && semReg.meanAnimalProb >= 0.65f)
-                                } else {
-                                    effDomMass >= 0.18f || (maskedVerdict != null && maskedVerdict.domesticPetProb >= 0.42f && semReg.meanAnimalProb >= 0.68f)
-                                }
-                                if (maskedVerdict != null && !maskedVerdict.reject && mskEffOk) {
-                                    resolvedJuryVerdict = maskedVerdict
-                                    vetoedByVlm = false
-                                    acceptedByMaskedJury = true
-                                    emitTrace {
-                                        "PET_JURY_MASKED_ACCEPT box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
-                                            "species=$resolvedSpecies reason=${maskedVerdict.reason} dom=${"%.2f".format(Locale.US, maskedVerdict.domesticPetProb)}"
+                                    maskedVerdictForAttachGuard = maskedVerdict
+                                    if (maskedVerdict != null && !maskedVerdict.reject && passesMaskedEff(maskedVerdict)) {
+                                        resolvedJuryVerdict = maskedVerdict
+                                        vetoedByVlm = false
+                                        acceptedByMaskedJury = true
+                                        emitTrace {
+                                            "PET_JURY_MASKED_ACCEPT box=[${"%.2f".format(Locale.US, region.box.left)},${"%.2f".format(Locale.US, region.box.top)},${"%.2f".format(Locale.US, region.box.right)},${"%.2f".format(Locale.US, region.box.bottom)}] " +
+                                                "species=$resolvedSpecies reason=${maskedVerdict.reason} dom=${"%.2f".format(Locale.US, maskedVerdict.domesticPetProb)}"
+                                        }
                                     }
                                 }
                             }
@@ -30132,6 +30194,181 @@ class SmartRecognitionManager(
                     val b = ((argb and 0xFF) * fgW + 128f * (1f - fgW)).toInt().coerceIn(0, 255)
                     pixels[rowOff + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                 }
+            }
+        }
+        return runCatching {
+            Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888).apply {
+                setPixels(pixels, 0, outW, 0, 0, outW, outH)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Builds a tight `pad = 0.14x` pet crop that preserves the natural indoor background (rug,
+     * couch, floor) and carves **only** overlapping `COCO person=0` instance pixels (hair, head,
+     * petting hand, arm, socks) plus detected human faces into the local clean background median
+     * color. Reuses the cached YOLO11m-seg snapshot in `< 2 ms` (zero extra YOLO inference) and
+     * returns `null` unless at least `4%` of ROI pixels were genuine non-pet person overlap!
+     */
+    private fun buildPersonRemovedNaturalBgPetBitmap(
+        source: Bitmap,
+        petBox: PersonMemoryEngine.FaceBox,
+        petMask: FloatArray,
+        petMaskW: Int,
+        petMaskH: Int,
+        humanFaceBoxes: List<PersonMemoryEngine.FaceBox>
+    ): Bitmap? {
+        if (source.isRecycled || petMaskW < 4 || petMaskH < 4 || petMask.size < petMaskW * petMaskH) return null
+        val imgW = source.width
+        val imgH = source.height
+        if (imgW < 32 || imgH < 32) return null
+        val bw = petBox.width * imgW
+        val bh = petBox.height * imgH
+        val pad = maxOf(bw, bh) * 0.14f
+        val x0 = (petBox.left * imgW - pad).toInt().coerceIn(0, (imgW - 2).coerceAtLeast(0))
+        val y0 = (petBox.top * imgH - pad).toInt().coerceIn(0, (imgH - 2).coerceAtLeast(0))
+        val x1 = (petBox.right * imgW + pad).toInt().coerceIn(x0 + 2, imgW)
+        val y1 = (petBox.bottom * imgH + pad).toInt().coerceIn(y0 + 2, imgH)
+        val cropW = x1 - x0
+        val cropH = y1 - y0
+        if (cropW < 16 || cropH < 16) return null
+
+        val maxOut = 256
+        val scale = if (maxOf(cropW, cropH) > maxOut) maxOut.toFloat() / maxOf(cropW, cropH).toFloat() else 1f
+        val outW = (cropW * scale).toInt().coerceIn(16, maxOut)
+        val outH = (cropH * scale).toInt().coerceIn(16, maxOut)
+
+        val roiL = x0.toFloat() / imgW.toFloat()
+        val roiT = y0.toFloat() / imgH.toFloat()
+        val roiR = x1.toFloat() / imgW.toFloat()
+        val roiB = y1.toFloat() / imgH.toFloat()
+        val personMask = semanticSegmentationEngine.extractPersonForegroundMask(
+            bitmap = source,
+            roiL = roiL,
+            roiT = roiT,
+            roiR = roiR,
+            roiB = roiB,
+            outW = outW,
+            outH = outH
+        )
+        if (personMask == null && humanFaceBoxes.isEmpty()) return null
+
+        val roiNormW = (roiR - roiL).coerceAtLeast(1e-4f)
+        val roiNormH = (roiB - roiT).coerceAtLeast(1e-4f)
+        val invRoiW = 1f / roiNormW
+        val invRoiH = 1f / roiNormH
+        val faceRects = ArrayList<IntArray>(humanFaceBoxes.size)
+        for (hf in humanFaceBoxes) {
+            val fPadX = hf.width * 0.10f
+            val fPadTop = hf.height * 0.14f
+            val fPadBot = hf.height * 0.10f
+            val fl = (((hf.left - fPadX) - roiL) * invRoiW * outW).toInt().coerceIn(0, outW)
+            val ft = (((hf.top - fPadTop) - roiT) * invRoiH * outH).toInt().coerceIn(0, outH)
+            val fr = (((hf.right + fPadX) - roiL) * invRoiW * outW).toInt().coerceIn(0, outW)
+            val fb = (((hf.bottom + fPadBot) - roiT) * invRoiH * outH).toInt().coerceIn(0, outH)
+            if (fr > fl && fb > ft) {
+                faceRects.add(intArrayOf(fl, ft, fr, fb))
+            }
+        }
+        if (personMask == null && faceRects.isEmpty()) return null
+
+        val totalPx = outW * outH
+        val petBoxW = (petBox.right - petBox.left).coerceAtLeast(1e-4f)
+        val petBoxH = (petBox.bottom - petBox.top).coerceAtLeast(1e-4f)
+        val invPetBoxW = 1f / petBoxW
+        val invPetBoxH = 1f / petBoxH
+        val carveWeights = FloatArray(totalPx)
+        val isCleanBg = BooleanArray(totalPx)
+        var carvedCount = 0
+        var cleanBgCount = 0
+        for (y in 0 until outH) {
+            val ny = roiT + ((y + 0.5f) / outH.toFloat()) * roiNormH
+            val inPetY = ny >= petBox.top && ny <= petBox.bottom
+            val pmy = if (inPetY) ((ny - petBox.top) * invPetBoxH * petMaskH).toInt().coerceIn(0, petMaskH - 1) else -1
+            val petRowOff = pmy * petMaskW
+            val rowOff = y * outW
+            for (x in 0 until outW) {
+                val idx = rowOff + x
+                val nx = roiL + ((x + 0.5f) / outW.toFloat()) * roiNormW
+                val petM = if (inPetY && nx >= petBox.left && nx <= petBox.right) {
+                    val pmx = ((nx - petBox.left) * invPetBoxW * petMaskW).toInt().coerceIn(0, petMaskW - 1)
+                    petMask[petRowOff + pmx]
+                } else 0f
+                var inHumanFace = false
+                for (r in faceRects) {
+                    if (x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) {
+                        inHumanFace = true
+                        break
+                    }
+                }
+                val persM = if (inHumanFace) 1f else (personMask?.get(idx) ?: 0f)
+                val petFgW = ((petM - 0.25f) / 0.25f).coerceIn(0f, 1f)
+                val cw = ((persM - 0.30f) / 0.25f).coerceIn(0f, 1f) * (1f - petFgW)
+                carveWeights[idx] = cw
+                if (cw >= 0.35f) carvedCount++
+                if (petM < 0.30f && persM < 0.30f) {
+                    isCleanBg[idx] = true
+                    cleanBgCount++
+                }
+            }
+        }
+        if (carvedCount.toFloat() / totalPx.toFloat() < 0.04f) return null
+
+        val rawCrop = runCatching { Bitmap.createBitmap(source, x0, y0, cropW, cropH) }.getOrNull() ?: return null
+        val pixels = IntArray(totalPx)
+        var scaled: Bitmap? = null
+        try {
+            val active = if (outW == cropW && outH == cropH) {
+                rawCrop
+            } else {
+                Bitmap.createScaledBitmap(rawCrop, outW, outH, true).also { scaled = it }
+            }
+            active.getPixels(pixels, 0, outW, 0, 0, outW, outH)
+        } catch (_: OutOfMemoryError) {
+            return null
+        } finally {
+            scaled?.let { if (it !== rawCrop && it !== source) it.recycle() }
+            if (rawCrop !== source) rawCrop.recycle()
+        }
+
+        // Fast O(N) 32-bin channel medians over clean background pixels (rug/couch/floor)
+        var bgR = 128f
+        var bgG = 128f
+        var bgB = 128f
+        if (cleanBgCount >= (totalPx * 0.05f).toInt().coerceAtLeast(16)) {
+            val histR = IntArray(32)
+            val histG = IntArray(32)
+            val histB = IntArray(32)
+            for (i in 0 until totalPx) {
+                if (!isCleanBg[i]) continue
+                val argb = pixels[i]
+                histR[((argb ushr 16) and 0xFF) ushr 3]++
+                histG[((argb ushr 8) and 0xFF) ushr 3]++
+                histB[(argb and 0xFF) ushr 3]++
+            }
+            fun medianBin(hist: IntArray, total: Int): Float {
+                val half = total / 2
+                var acc = 0
+                for (b in 0 until 32) {
+                    acc += hist[b]
+                    if (acc >= half) return (b * 8 + 4).toFloat()
+                }
+                return 128f
+            }
+            bgR = medianBin(histR, cleanBgCount)
+            bgG = medianBin(histG, cleanBgCount)
+            bgB = medianBin(histB, cleanBgCount)
+        }
+
+        for (i in 0 until totalPx) {
+            val cw = carveWeights[i]
+            if (cw > 0.001f) {
+                val argb = pixels[i]
+                val keep = 1f - cw
+                val r = (((argb ushr 16) and 0xFF) * keep + bgR * cw).toInt().coerceIn(0, 255)
+                val g = (((argb ushr 8) and 0xFF) * keep + bgG * cw).toInt().coerceIn(0, 255)
+                val b = ((argb and 0xFF) * keep + bgB * cw).toInt().coerceIn(0, 255)
+                pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
         return runCatching {
