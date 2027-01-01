@@ -13616,7 +13616,11 @@ object FaceClusteringEngine {
                 catContextBlocked = true
             } else if (rawSim >= minPetSceneRaw && coatOk) {
                 val sharesRecurringHome = hasSharedUniqueHomeForPets(a, b, species, allClusters, outingIndex)
+                val strongCatHomeAndOwners = isCatPair && sharesRecurringHome && strongAnchorComp >= 2 &&
+                    rawSim >= 0.46f && (catCoatSim == null || catCoatSim >= 0.72f)
                 when {
+                    strongCatHomeAndOwners ->
+                        bestBoost = max(bestBoost, 0.055f)
                     bestSceneOutingSim >= 0.78f && (hasSeqFilenameBurst || sharedComp >= 1 || hasSameVenuePet) ->
                         bestBoost = max(bestBoost, if (isCatPair) 0.040f else 0.085f)
                     bestSceneOutingSim >= 0.78f ->
@@ -13645,6 +13649,7 @@ object FaceClusteringEngine {
             }
         }
         val cap = when {
+            isCatPair && bestBoost >= 0.050f -> 0.060f
             isCatPair -> 0.040f
             !isHuman -> 0.090f
             a.ageBand == FaceAgeBand.STANDARD && b.ageBand == FaceAgeBand.STANDARD -> 0.11f
@@ -19025,6 +19030,26 @@ object FaceClusteringEngine {
                             )
                         }
                     }
+                }
+            }
+
+            // Stage 3: Chronological Aging Chains & Mutual-Top1 Member-Consensus Bridges
+            // over remaining unmerged human clusters (zero impact on already-merged groups or pets).
+            if (isHuman && rawKindClusters.size >= 2) {
+                val alreadyGroupedIds = HashSet<String>()
+                for (g in result) {
+                    alreadyGroupedIds.add(g.targetPersonId)
+                    alreadyGroupedIds.addAll(g.sourcePersonIds)
+                }
+                val unmergedHumans = rawKindClusters.filter { it.personId !in alreadyGroupedIds }
+                if (unmergedHumans.size >= 2) {
+                    result.addAll(
+                        ClusterGraphChronoSolver.findAdditionalHumanGraphGroups(
+                            remainingHumanClusters = unmergedHumans,
+                            allHumanClustersForRivals = rawKindClusters,
+                            rejectedPairs = rejectedPairs
+                        )
+                    )
                 }
             }
         }

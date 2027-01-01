@@ -89,7 +89,8 @@ class PetFaceAlignmentEngine(private val context: Context) {
     data class AlignedPetFaceOutcome(
         val face: AlignedPetFace?,
         val modelRan: Boolean,
-        val viewpoint: PetViewpoint = PetViewpoint.UNKNOWN
+        val viewpoint: PetViewpoint = PetViewpoint.UNKNOWN,
+        val canonicalBodyRotationDeg: Int = 0
     )
 
     private val lock = Any()
@@ -189,6 +190,54 @@ class PetFaceAlignmentEngine(private val context: Context) {
         val ortSession = ensureSession()
             ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = false)
 
+        val upright = runSingleOrientationLocked(ortSession, petCrop, outSize)
+        if (upright.face != null || !upright.modelRan || minOf(petCrop.width, petCrop.height) < 64) {
+            return@synchronized upright
+        }
+
+        // Overhead / sideways / upside-down pet head-alignment retry (`180°`, `90°`, `270°`):
+        // When `0°` RTMPose returns null on a sizable crop (`>= 64 px`), probe quarter-turns
+        // strictly for a high-confidence 2-eye frontal lock (`>= 0.58f`, never profile guesses!)
+        // to recover an eye-leveled upright `"PHD2"` head crop (`0 ms` cost on upright pets!).
+        var bestOutcome: AlignedPetFaceOutcome? = null
+        for (deg in ROTATED_RETRY_ANGLES_DEG) {
+            val mat = Matrix().apply { postRotate(deg.toFloat()) }
+            val rotated = runCatching {
+                Bitmap.createBitmap(petCrop, 0, 0, petCrop.width, petCrop.height, mat, true)
+            }.getOrNull() ?: continue
+            val candidate = try {
+                runSingleOrientationLocked(ortSession, rotated, outSize)
+            } finally {
+                if (rotated !== petCrop) rotated.recycle()
+            }
+            val candFace = candidate.face
+            if (candFace != null && !candFace.isProfileFallback && candFace.confidence >= ROTATED_RETRY_MIN_CONFIDENCE) {
+                val prevFace = bestOutcome?.face
+                val candScore = rotatedCandidateRankScore(candFace.confidence, candFace.isProfileFallback)
+                val prevScore = if (prevFace != null) {
+                    rotatedCandidateRankScore(prevFace.confidence, prevFace.isProfileFallback)
+                } else -1f
+                if (candScore > prevScore) {
+                    prevFace?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+                    bestOutcome = candidate.copy(canonicalBodyRotationDeg = deg)
+                } else {
+                    candFace.bitmap.let { if (!it.isRecycled) it.recycle() }
+                }
+                if (candFace.confidence >= ROTATED_RETRY_EARLY_STOP_CONFIDENCE) {
+                    break
+                }
+            } else {
+                candFace?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }
+        bestOutcome ?: upright
+    }
+
+    private fun runSingleOrientationLocked(
+        ortSession: OrtSession,
+        petCrop: Bitmap,
+        outSize: Int
+    ): AlignedPetFaceOutcome {
         val sw = petCrop.width
         val sh = petCrop.height
         val sz = INPUT_SIZE
@@ -203,7 +252,7 @@ class PetFaceAlignmentEngine(private val context: Context) {
             ?: runCatching { Bitmap.createBitmap(sz, sz, Bitmap.Config.ARGB_8888) }.getOrNull()?.also {
                 reusableCanvasBmp = it
                 reusableCanvas = Canvas(it)
-            } ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = false)
+            } ?: return AlignedPetFaceOutcome(face = null, modelRan = false)
         val canvas = reusableCanvas ?: Canvas(canvasBmp).also { reusableCanvas = it }
         var inferenceSucceeded = false
         val landmarks = run {
@@ -284,18 +333,18 @@ class PetFaceAlignmentEngine(private val context: Context) {
             }.onFailure { err ->
                 android.util.Log.w("PetFaceAlign", "RTMPose-AP10K inference failed: ${err.message}")
             }.getOrNull()
-        } ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = inferenceSucceeded)
+        } ?: return AlignedPetFaceOutcome(face = null, modelRan = inferenceSucceeded)
 
         val viewpoint = classifyPetViewpoint(landmarks.allKeypoints)
         val transform = computeAlignedFaceTransform(
             landmarks = landmarks,
             imageWidth = sw,
             imageHeight = sh
-        ) ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true, viewpoint = viewpoint)
+        ) ?: return AlignedPetFaceOutcome(face = null, modelRan = true, viewpoint = viewpoint)
 
         val rendered = renderAlignedPetFace(petCrop, transform, outSize)
-            ?: return@synchronized AlignedPetFaceOutcome(face = null, modelRan = true, viewpoint = viewpoint)
-        AlignedPetFaceOutcome(
+            ?: return AlignedPetFaceOutcome(face = null, modelRan = true, viewpoint = viewpoint)
+        return AlignedPetFaceOutcome(
             face = AlignedPetFace(
                 bitmap = rendered,
                 confidence = transform.confidence,
@@ -337,6 +386,16 @@ class PetFaceAlignmentEngine(private val context: Context) {
         internal const val DEFAULT_CONF_THRESHOLD = 0.48f
         internal const val DEFAULT_EYE_SPAN_RATIO = 0.32f
         internal const val DEFAULT_EYE_Y_RATIO = 0.45f
+        internal val ROTATED_RETRY_ANGLES_DEG = intArrayOf(180, 90, 270)
+        internal const val ROTATED_RETRY_MIN_CONFIDENCE = 0.58f
+        internal const val ROTATED_RETRY_EARLY_STOP_CONFIDENCE = 0.72f
+
+        /**
+         * Ranks rotated RTMPose candidate orientations preferring full 2-eye frontal alignments
+         * over single-eye profile fallbacks at comparable confidence.
+         */
+        internal fun rotatedCandidateRankScore(confidence: Float, isProfileFallback: Boolean): Float =
+            confidence - (if (isProfileFallback) 0.08f else 0f)
 
         private const val MEAN_R = 123.675f
         private const val MEAN_G = 116.28f

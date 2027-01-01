@@ -960,9 +960,10 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                     ?: IntArray(w * h).also { reusablePixels = it }
                 bodyPrep.bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
 
-                // Run lightweight RTMPose-m AP-10K FIRST (~15ms) or prepare fallback head crop BEFORE
-                // OpenNoodle-B Q4 so body + aligned head can be fused into ONE [4, 3, 224, 224]
-                // quad batch (amortizing OpenNoodle's 51ms Resize & 61.5 MB Q4 weight reads)!
+                // Run lightweight RTMPose-m AP-10K FIRST (~15ms, plus quarter-turn head-only retry
+                // when 0° returns null on overhead/upside-down pets) so body + eye-leveled `"PHD2"`
+                // head can be fused into ONE [4, 3, 224, 224] quad batch while keeping the whole-body
+                // crop orientation consistent across all photos of the same pet!
                 var headPixelsReady: IntArray? = null
                 var headConf = 0f
                 var headAgreementFloor = 0.20f
@@ -989,8 +990,8 @@ class PetVisualEmbeddingEngine(private val context: Context) {
                             alignedFace.bitmap.recycle()
                         }
                     } else if (outcome.modelRan) {
-                        // RTMPose genuinely ran and confirmed eyes/nose are hidden (curled-up/back-only):
-                        // skip fallback crop so fur/blanket patches never pollute the head prototype bank!
+                        // RTMPose genuinely ran (including overhead/sideways retries) and confirmed eyes/nose
+                        // are hidden: skip fallback crop so fur/blanket patches never pollute the head bank!
                         rtmRanAndConfirmedHiddenFace = true
                     }
                 }

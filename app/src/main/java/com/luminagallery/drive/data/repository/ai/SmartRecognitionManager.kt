@@ -8275,7 +8275,7 @@ class SmartRecognitionManager(
                                             rawMlLabels = earlyLabels,
                                             hasNearbyChildHint = nearbyChildrenPre.isNotEmpty(),
                                             hasNeonColorCast = hasExtremeColorCast(bitmap)
-                                        ) && blazeFaceDetector.detectCandidates(bitmap, minScore = 0.56f).isEmpty()
+                                        ) && blazeFaceDetector.detectCandidates(bitmap, minScore = 0.52f).isEmpty()
                                     ) {
                                         fastExitedEmptyScene = true
                                         facesResult = Result.success(emptyList())
@@ -12422,7 +12422,18 @@ class SmartRecognitionManager(
                                     (h.yuNetConfidence ?: 0f) >= 0.66f ||
                                     (h.neuralConfidence ?: 0f) >= 0.56f)
                         }
-                        if (!hasCenteredHeadHit() && rawHead.height >= (workBitmap.height * 0.18f).toInt()) {
+                        val tileWidthFrac = hTile.width / imgW
+                        val tileHeightFrac = hTile.height / imgH
+                        val tileAreaFrac = (hTile.width.toFloat() * hTile.height.toFloat()) / (imgW * imgH).coerceAtLeast(1f)
+                        val allowDeepTileRescue = ScanPipelineOptimizer.shouldRunDeepHeadTileRescue(
+                            scenePersonCount = sceneOverview.persons.size,
+                            tileWidthFrac = tileWidthFrac,
+                            tileHeightFrac = tileHeightFrac,
+                            tileAreaFrac = tileAreaFrac,
+                            isSmallScenicRescue = hSpec.isSmallScenicRescue,
+                            forceDeepRescue = forceDeepRescue
+                        )
+                        if (allowDeepTileRescue && !hasCenteredHeadHit() && rawHead.height >= (workBitmap.height * 0.18f).toInt()) {
                             // Tight upper-center head crop for heavily bearded/costumed/hatted standing
                             // persons (e.g. Sinterklaas with bishop miter & full beard) where the full
                             // shoulders+torso head tile was too wide for SCRFD at 0.52.
@@ -12503,7 +12514,7 @@ class SmartRecognitionManager(
                                 }
                             }
                         }
-                        if (!hasStrongCenteredHeadHit()) {
+                        if (allowDeepTileRescue && !hasStrongCenteredHeadHit()) {
                             // Local neon/LED cast monochrome retry on head tile before shadow-lift
                             if (hasExtremeColorCast(headBmp)) {
                                 val monoHead = runCatching { headBmp.copy(Bitmap.Config.ARGB_8888, true) }.getOrNull()
@@ -12518,7 +12529,7 @@ class SmartRecognitionManager(
                                 }
                             }
                         }
-                        if (!hasStrongCenteredHeadHit()) {
+                        if (allowDeepTileRescue && !hasStrongCenteredHeadHit()) {
                             val headMeanLuma = estimateMeanLuma(headBmp)
                             val needsShadowLift = forceDeepRescue ||
                                 isDarkScene ||
@@ -12576,8 +12587,13 @@ class SmartRecognitionManager(
                                 // YuNet at ±75° / ±90° (~6 ms/angle, stops on first hit; Gate 1 + SigLIP-2
                                 // Face Jury still strictly verify every hit!).
                                 if (!hasStrongCenteredHeadHit() &&
-                                    !hSpec.isSmallScenicRescue &&
-                                    minOf(rawHead.width, rawHead.height) >= 96
+                                    ScanPipelineOptimizer.shouldRunExtremeRotatedYuNetOnHeadTile(
+                                        scenePersonCount = sceneOverview.persons.size,
+                                        tileAreaFrac = tileAreaFrac,
+                                        minRawSidePx = minOf(rawHead.width, rawHead.height),
+                                        isSmallScenicRescue = hSpec.isSmallScenicRescue,
+                                        forceDeepRescue = forceDeepRescue
+                                    )
                                 ) {
                                     localHits.addAll(
                                         runRotatedRescueFacePass(
@@ -13538,7 +13554,20 @@ class SmartRecognitionManager(
             singleScenePersonHeight = singleScenePersonHeight
         )
         val needFreshSaliency = precomputedSaliencyMap == null && needsMultiSubjectSceneModels
-        val needFreshDepth = exifSignals.hardwareDepthMap == null && needsMultiSubjectSceneModels && depthSubjectEngine.isAvailable
+        val deferEagerSoloDepth = ScanPipelineOptimizer.canDeferEagerDepthForCleanSoloSubject(
+            gate1Count = gate1Passed.size,
+            scenePersonCount = scenePersonsList.size,
+            hasPrintCue = hasPrintCue,
+            toyScene = toyScene,
+            depictedFaceCount = depictedFaces.size,
+            minFaceRelWidth = minGate1FaceRelWidth,
+            soloScrfdConfidence = gate1Passed.singleOrNull()?.second?.scrfdConfidence ?: 0f,
+            hasWholeAnimal = wholePhotoAnimal != null && wholePhotoAnimal.animalMass >= 0.25f
+        )
+        val needFreshDepth = exifSignals.hardwareDepthMap == null &&
+            needsMultiSubjectSceneModels &&
+            !deferEagerSoloDepth &&
+            depthSubjectEngine.isAvailable
         val wholePhotoHasExtremeColorCast = hasExtremeColorCast(bitmap)
         // Identify WebGPU multi-face batch candidates upfront (zero dependency on saliency/depth)
         // so AdaFace on WebGPU Vulkan can overlap concurrently with U2-Net-P + DepthV2 on Hexagon
@@ -19491,6 +19520,26 @@ class SmartRecognitionManager(
                         faceEmbedding = pf.embedding,
                         faceTorsoDescriptor = pf.torsoDescriptor,
                         photoEpochMs = photoEpochMs,
+                        candidates = humanCandidates,
+                        forbiddenPersonIds = assignmentInputs[index].forbiddenPersonIds,
+                        alreadyUsedPersonIds = usedPersonIdsInPhoto + reserved
+                    ) ?: if (pf.isMaskedOrHeavilyOccluded && pf.confirmedFace) {
+                        VideoAndOcclusionMatcher.findOccludedKnownPersonMatch(
+                            faceEmbedding = pf.embedding,
+                            faceTorsoDescriptor = pf.torsoDescriptor,
+                            photoEpochMs = photoEpochMs,
+                            coOccurringPersonIdsInPhoto = usedPersonIdsInPhoto + reserved,
+                            candidates = humanCandidates,
+                            forbiddenPersonIds = assignmentInputs[index].forbiddenPersonIds,
+                            alreadyUsedPersonIds = usedPersonIdsInPhoto + reserved
+                        )
+                    } else null
+                } else if (pf.isMaskedOrHeavilyOccluded && !pf.ageBand.isYouth && pf.confirmedFace) {
+                    VideoAndOcclusionMatcher.findOccludedKnownPersonMatch(
+                        faceEmbedding = pf.embedding,
+                        faceTorsoDescriptor = pf.torsoDescriptor,
+                        photoEpochMs = photoEpochMs,
+                        coOccurringPersonIdsInPhoto = usedPersonIdsInPhoto + reserved,
                         candidates = humanCandidates,
                         forbiddenPersonIds = assignmentInputs[index].forbiddenPersonIds,
                         alreadyUsedPersonIds = usedPersonIdsInPhoto + reserved
@@ -39390,7 +39439,14 @@ class SmartRecognitionManager(
                     latitude = photoLatitude,
                     longitude = photoLongitude
                 )
-                for (m in pooledMatches) {
+                val pooledIds = pooledMatches.mapTo(HashSet()) { it.personId }
+                val spatialTrackMatches = VideoAndOcclusionMatcher.matchSpatiallyTrackedVideoHumans(
+                    observations = allVideoHumanTracks,
+                    candidates = humanCands,
+                    alreadyUsedPersonIds = seenIds + pooledIds,
+                    rejectedPairs = savedMemoryLookup.rejectedPairs
+                )
+                for (m in (pooledMatches + spatialTrackMatches)) {
                     if (m.personId in seenIds) continue
                     val rep = allVideoHumanTracks.firstOrNull {
                         it.frameIndex == m.representativeFrameIndex && it.observationIndex == m.representativeObservationIndex
@@ -41758,7 +41814,14 @@ class SmartRecognitionManager(
                     conf >= 0.55f && raw.trim().lowercase(Locale.US) in WHOLE_PHOTO_HUMAN_OR_GROUP_LABELS
                 }
             ) return false
-            return isPureNonSubjectScene(rawMlLabels)
+            return isPureNonSubjectScene(rawMlLabels) ||
+                ScanPipelineOptimizer.canFastExitZeroSubjectNonLandscapeScene(
+                    sceneOverview = sceneOverview,
+                    wholeAnimal = wholeAnimal,
+                    rawMlLabels = rawMlLabels,
+                    hasNearbyChildHint = hasNearbyChildHint,
+                    hasNeonColorCast = hasNeonColorCast
+                )
         }
 
         /** True when ML Kit FaceDetection (CPU) can safely overlap SCRFD-10G running on NPU/GPU. */
