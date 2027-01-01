@@ -763,8 +763,8 @@ internal object SubjectVerificationJury {
      */
     private val INDOOR_CURLED_FUR_MIMIC_LABELS = setOf(
         "Sloth", "Hedgehog", "Beaver", "Wombat", "Skunk", "Otter",
-        "Badger", "Squirrel", "Raccoon", "Capybara", "Prairie Dog",
-        "Ferret", "Marten", "Weasel", "Mongoose"
+        "Badger", "Squirrel", "Raccoon", "Coati", "Owl", "Capybara",
+        "Prairie Dog", "Ferret", "Marten", "Weasel", "Mongoose"
     )
     private val PRIMATE_TAGGER_LABELS = setOf("Monkey", "Lemur", "Gorilla")
 
@@ -818,7 +818,8 @@ internal object SubjectVerificationJury {
         val allowIndoorCurledFurMimic = strongDualDetectorConfirmation &&
             !hasLivestockOrZooInScene &&
             (claimed == PetConcept.CAT || claimed == PetConcept.DOG)
-        val mimics = if (allowIndoorCurledFurMimic) baseMimics + INDOOR_CURLED_FUR_MIMIC_LABELS else baseMimics
+        val curledMimics = if (allowIndoorCurledFurMimic) INDOOR_CURLED_FUR_MIMIC_LABELS else emptySet()
+        val mimics = if (allowIndoorCurledFurMimic) baseMimics + curledMimics else baseMimics
 
         val hasTight = evidence.tightRivalLabel != null &&
             evidence.tightRivalCos.isFinite() && evidence.tightClaimedCos.isFinite()
@@ -826,11 +827,19 @@ internal object SubjectVerificationJury {
             evidence.wideRivalCos.isFinite() && evidence.wideClaimedCos.isFinite()
         val tightIsMimic = hasTight && evidence.tightRivalLabel in mimics
         val wideIsMimic = hasWide && evidence.wideRivalLabel in mimics
+        val tightIsCurledMimic = hasTight && evidence.tightRivalLabel in curledMimics
+        val wideIsCurledMimic = hasWide && evidence.wideRivalLabel in curledMimics
 
         // Non-mimic wild/zoo rivals (e.g. Lemur, Monkey, Red Panda, Raccoon, Meerkat, Capybara...)
         if (hasTight && !tightIsMimic) {
             val tightMargin = if (sigLip) 0.004f else 0.012f
-            if (evidence.tightRivalCos >= minCos &&
+            val wideOverwhelminglyConfirmsIndoorPet = allowIndoorCurledFurMimic &&
+                hasWide &&
+                evidence.tightRivalLabel !in PERSON_CARVE_BLOCKED_WILD_RIVALS &&
+                evidence.tightRivalCos < (if (sigLip) 0.105f else 0.250f) &&
+                (evidence.wideClaimedCos - evidence.wideRivalCos) >= (if (sigLip) 0.020f else 0.036f)
+            if (!wideOverwhelminglyConfirmsIndoorPet &&
+                evidence.tightRivalCos >= minCos &&
                 evidence.tightRivalCos >= evidence.tightClaimedCos + tightMargin
             ) {
                 return "wild-rival-${evidence.tightRivalLabel}"
@@ -847,31 +856,60 @@ internal object SubjectVerificationJury {
                 return "wild-rival-wide-${evidence.wideRivalLabel}"
             }
         }
-        if (hasTight && hasWide && (!tightIsMimic || !wideIsMimic)) {
-            val avgMargin = if (sigLip) 0.002f else 0.008f
+        if (hasTight && hasWide) {
             val avgDelta = ((evidence.tightRivalCos - evidence.tightClaimedCos) +
                 (evidence.wideRivalCos - evidence.wideClaimedCos)) * 0.5f
-            if (evidence.tightRivalCos >= minCos && evidence.wideRivalCos >= minCos && avgDelta >= avgMargin) {
-                val lbl = if (evidence.tightRivalCos >= evidence.wideRivalCos) evidence.tightRivalLabel else evidence.wideRivalLabel
-                return "wild-rival-$lbl"
+            if (!tightIsMimic && !wideIsMimic) {
+                val avgMargin = if (sigLip) 0.002f else 0.008f
+                if (evidence.tightRivalCos >= minCos && evidence.wideRivalCos >= minCos && avgDelta >= avgMargin) {
+                    val lbl = if (evidence.tightRivalCos >= evidence.wideRivalCos) evidence.tightRivalLabel else evidence.wideRivalLabel
+                    return "wild-rival-$lbl"
+                }
+            } else if (!tightIsMimic || !wideIsMimic) {
+                // Mixed protected-mimic + non-mimic views: ONLY trigger if the non-mimic view itself
+                // beats the claimed pet decisively (never let a losing non-mimic strip protection off
+                // an indoor curled-fur mimic like Sloth/Hedgehog/Coati/Raccoon!).
+                val nmCos = if (!tightIsMimic) evidence.tightRivalCos else evidence.wideRivalCos
+                val nmClaimed = if (!tightIsMimic) evidence.tightClaimedCos else evidence.wideClaimedCos
+                val nmLabel = if (!tightIsMimic) evidence.tightRivalLabel else evidence.wideRivalLabel
+                val nmWinMargin = if (sigLip) 0.004f else 0.012f
+                val mixedAvgMargin = if (sigLip) 0.004f else 0.012f
+                if (nmCos >= minCos && nmCos >= nmClaimed + nmWinMargin && avgDelta >= mixedAvgMargin) {
+                    return "wild-rival-$nmLabel"
+                }
             }
         }
 
-        // Breed-mimic wild rivals (e.g. Wolf/Fox on DOG, Lynx/Leopard/Tiger on CAT): require
-        // stronger margin / dual-view agreement so Huskies, Shibas, Bengals & Tabbies stay 100% safe!
+        // Breed-mimic (Lynx/Leopard/Wolf) & dual-confirmed indoor curled-fur mimic (Sloth/Hedgehog/
+        // Beaver/Raccoon/Coati/Owl/Otter/Skunk) wild rivals: require decisive dual-view agreement so
+        // Huskies, Shibas, Bengals, and top-down/curled indoor tabby cats stay 100% safe!
         if (hasTight && tightIsMimic) {
             if (hasWide) {
-                val avgMargin = if (sigLip) 0.015f else 0.030f
-                val mimicPeak = if (sigLip) 0.098f else 0.240f
                 val avgDelta = ((evidence.tightRivalCos - evidence.tightClaimedCos) +
                     (evidence.wideRivalCos - evidence.wideClaimedCos)) * 0.5f
                 if (wideIsMimic &&
                     evidence.tightRivalCos > evidence.tightClaimedCos &&
-                    evidence.wideRivalCos > evidence.wideClaimedCos &&
-                    max(evidence.tightRivalCos, evidence.wideRivalCos) >= mimicPeak &&
-                    avgDelta >= avgMargin
+                    evidence.wideRivalCos > evidence.wideClaimedCos
                 ) {
-                    return "wild-rival-${evidence.tightRivalLabel}"
+                    val isIndoorCurledPair = tightIsCurledMimic || wideIsCurledMimic
+                    val maxCos = max(evidence.tightRivalCos, evidence.wideRivalCos)
+                    val minPairCos = min(evidence.tightRivalCos, evidence.wideRivalCos)
+                    val exceedsBar = if (isIndoorCurledPair) {
+                        val peak = if (sigLip) 0.108f else 0.252f
+                        val floor = if (sigLip) 0.098f else 0.238f
+                        val avgM = if (sigLip) 0.022f else 0.042f
+                        val strongPeak = if (sigLip) 0.118f else 0.268f
+                        val strongAvgM = if (sigLip) 0.020f else 0.038f
+                        (maxCos >= peak && minPairCos >= floor && avgDelta >= avgM) ||
+                            (maxCos >= strongPeak && avgDelta >= strongAvgM)
+                    } else {
+                        val avgMargin = if (sigLip) 0.015f else 0.030f
+                        val mimicPeak = if (sigLip) 0.098f else 0.240f
+                        maxCos >= mimicPeak && avgDelta >= avgMargin
+                    }
+                    if (exceedsBar) {
+                        return "wild-rival-${evidence.tightRivalLabel}"
+                    }
                 }
             } else {
                 val singlePeak = if (sigLip) 0.105f else 0.250f

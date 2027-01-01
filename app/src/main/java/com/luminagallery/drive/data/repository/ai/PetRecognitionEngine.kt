@@ -541,6 +541,91 @@ object PetRecognitionEngine {
         )
     }
 
+    /**
+     * Pure-Kotlin dual-detector confirmation used by [SubjectVerificationJury.judgePet] so an
+     * indoor/held/top-down domestic pet independently confirmed by BOTH YOLO instance segmentation
+     * AND EfficientNet-Lite2 (with zero wildlife/toy/primate/rodent/small-mammal/bird cues) is
+     * protected from clutter & curled-fur mimic blips (`Sloth`/`Hedgehog`/`Beaver`/`Coati`/
+     * `Raccoon`/`Owl`), while real wildlife never satisfies dual-detector domestic dominance.
+     */
+    internal fun hasStrongDualDetectorPetConfirmation(
+        species: PetSpecies,
+        cocoClassId: Int?,
+        semanticScore: Float,
+        probs: FloatArray,
+        analysis: AnimalTaxonomy.Analysis,
+        hasConfirmedSameSpeciesPeer: Boolean = false
+    ): Boolean {
+        if (cocoClassId == null) return false
+        if (analysis.humanCueMass >= 0.25f ||
+            analysis.fakeFaceMass >= 0.15f ||
+            analysis.hoofedOrPigMass >= 0.04f ||
+            analysis.massOf(AnimalTaxonomy.Group.BEAR) >= 0.04f ||
+            analysis.primateMass >= 0.03f ||
+            (probs.size > 850 && probs[850] >= 0.10f)
+        ) {
+            return false
+        }
+        return when (species) {
+            PetSpecies.BIRD -> {
+                val birdMass = analysis.massOf(AnimalTaxonomy.Group.BIRD)
+                val parrotMass = birdMass * analysis.parrotShareOfBirds
+                val nonParrotBirdMass = (birdMass - parrotMass).coerceAtLeast(0f)
+                cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD &&
+                    analysis.dominant == AnimalTaxonomy.Group.BIRD &&
+                    nonParrotBirdMass < 0.08f &&
+                    ((semanticScore >= 0.35f && parrotMass >= 0.36f && analysis.parrotShareOfBirds >= 0.75f) ||
+                        (semanticScore >= 0.22f && parrotMass >= 0.50f && analysis.parrotShareOfBirds >= 0.82f) ||
+                        (hasConfirmedSameSpeciesPeer && semanticScore >= 0.22f && parrotMass >= 0.28f && analysis.parrotShareOfBirds >= 0.72f))
+            }
+            PetSpecies.CAT -> {
+                val catMass = analysis.massOf(AnimalTaxonomy.Group.CAT)
+                val bigCatMass = analysis.massOf(AnimalTaxonomy.Group.BIG_CAT)
+                val lynxProb = probs.getOrNull(287)?.coerceAtLeast(0f) ?: 0f
+                val nonLynxBigCat = (bigCatMass - lynxProb).coerceAtLeast(0f)
+                val tabbyBleedSafe = bigCatMass < 0.20f &&
+                    lynxProb < catMass * 0.25f &&
+                    (nonLynxBigCat < 0.04f ||
+                        (catMass >= 0.45f && nonLynxBigCat < catMass * 0.22f && nonLynxBigCat < 0.14f))
+                val highYoloDominantCleanCat = semanticScore >= 0.80f &&
+                    catMass >= 0.25f &&
+                    catMass >= analysis.runnerUpMass * 4.0f &&
+                    analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) < 0.03f &&
+                    analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.03f &&
+                    analysis.massOf(AnimalTaxonomy.Group.BIRD) < 0.03f &&
+                    analysis.wildCanineOrFoxMass < 0.03f
+                cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
+                    analysis.dominant == AnimalTaxonomy.Group.CAT &&
+                    tabbyBleedSafe &&
+                    ((semanticScore >= 0.55f && catMass >= 0.42f) || highYoloDominantCleanCat)
+            }
+            PetSpecies.DOG -> {
+                val dogMass = analysis.massOf(AnimalTaxonomy.Group.DOG)
+                val highYoloDominantCleanDog = semanticScore >= 0.80f &&
+                    dogMass >= 0.28f &&
+                    dogMass >= analysis.runnerUpMass * 4.0f &&
+                    analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) < 0.03f &&
+                    analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.03f &&
+                    analysis.massOf(AnimalTaxonomy.Group.BIRD) < 0.03f
+                cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG &&
+                    analysis.dominant == AnimalTaxonomy.Group.DOG &&
+                    analysis.wildCanineOrFoxMass < 0.05f &&
+                    ((semanticScore >= 0.55f && dogMass >= 0.45f) || highYoloDominantCleanDog)
+            }
+            PetSpecies.RABBIT,
+            PetSpecies.GUINEA_PIG,
+            PetSpecies.SMALL_PET,
+            PetSpecies.REPTILE -> false
+            PetSpecies.HORSE -> {
+                cocoClassId == SemanticSegmentationEngine.COCO_CLASS_HORSE &&
+                    semanticScore >= 0.60f &&
+                    analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < 0.04f &&
+                    analysis.massOf(AnimalTaxonomy.Group.DOG) < 0.25f &&
+                    analysis.massOf(AnimalTaxonomy.Group.CAT) < 0.25f
+            }
+        }
+    }
+
     internal fun dualConfirmedIndoorPetProposal(
         crop: AnimalTaxonomy.Analysis,
         labels: List<Pair<String, Float>>,

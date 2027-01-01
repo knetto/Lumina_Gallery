@@ -917,4 +917,237 @@ class CatAndCollageDetectionTest {
         assertFalse(rejectedControl.verifiedProposal)
         assertFalse(rejectedControl.attachOnlyRescuePass)
     }
+
+    // -------------------------------------------------------------------------
+    // 9. Top-down eating & curled basket tabby cats vs real wildlife rivals
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun topDownEatingAndBasketTabbyCats_getDualDetectorMimicProtectionWhileWildlifeStaysRejected() {
+        // 1. Dual-detector confirmation for high-YOLO zero-wildlife dominant indoor cats/dogs:
+        //    Eating tabby cat (watch11 seq=866): YOLO=0.934, EffNet CAT=0.379, runnerUp=0.012 (31x lead, zero wildlife)
+        val eatingCatProbs = probs(281 to 0.250f, 285 to 0.129f, 232 to 0.012f)
+        assertTrue(
+            "High-YOLO zero-wildlife dominant top-down eating cat (EffNet=0.379) must earn dual-detector confirmation",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.934f,
+                probs = eatingCatProbs,
+                analysis = AnimalTaxonomy.analyze(eatingCatProbs)
+            )
+        )
+
+        //    Basket tabby cat (20260508_182221.jpg, seq=868): YOLO=0.902, EffNet CAT=0.316, zero wildlife
+        val basketCatProbs = probs(281 to 0.216f, 282 to 0.100f, 285 to 0.000f)
+        assertTrue(
+            "High-YOLO zero-wildlife dominant basket cat (EffNet=0.316) must earn dual-detector confirmation",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.902f,
+                probs = basketCatProbs,
+                analysis = AnimalTaxonomy.analyze(basketCatProbs)
+            )
+        )
+
+        //    Negative Control 1A: Small-mammal / wildlife bleed (e.g. hedgehog/raccoon/otter) MUST stay dual=false!
+        val wildlifeBleedProbs = probs(281 to 0.34f, 334 to 0.06f /* porcupine/hedgehog SM */)
+        assertFalse(
+            "Crop with SMALL_MAMMAL EfficientNet mass >= 0.03 must NOT get high-YOLO dual confirmation",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.92f,
+                probs = wildlifeBleedProbs,
+                analysis = AnimalTaxonomy.analyze(wildlifeBleedProbs)
+            )
+        )
+
+        //    Negative Control 1B: Owl / bird bleed MUST stay dual=false!
+        val owlBleedProbs = probs(281 to 0.34f, 24 to 0.05f /* great grey owl */)
+        assertFalse(
+            "Crop with BIRD EfficientNet mass >= 0.03 must NOT get high-YOLO dual confirmation",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.92f,
+                probs = owlBleedProbs,
+                analysis = AnimalTaxonomy.analyze(owlBleedProbs)
+            )
+        )
+
+        //    Negative Control 1C: Weak YOLO (< 0.80) with EffNet < 0.42 MUST stay dual=false!
+        assertFalse(
+            "Low-YOLO crop below 0.42 catMass must stay dual=false",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.65f,
+                probs = eatingCatProbs,
+                analysis = AnimalTaxonomy.analyze(eatingCatProbs)
+            )
+        )
+
+        //    Negative Control 1D: Non-dominant runner-up (< 4x lead) MUST stay dual=false!
+        val closeRunnerUpProbs = probs(281 to 0.32f, 207 to 0.12f /* golden retriever */)
+        assertFalse(
+            "Ambiguous cat/dog split (< 4x runner-up lead) must stay dual=false below 0.42",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.90f,
+                probs = closeRunnerUpProbs,
+                analysis = AnimalTaxonomy.analyze(closeRunnerUpProbs)
+            )
+        )
+
+        // 2. Wild-animal rival veto for dual-confirmed top-down/curled indoor cats:
+        //    2A: Top-down eating tabby cat @1920 & @2560 (ringed tail + pointy ears -> Owl tight, Coati/Raccoon wide)
+        val eatingCat2560 = SubjectVerificationJury.WildRivalEvidence(
+            tightRivalLabel = "Owl",
+            tightRivalCos = 0.105f,
+            tightClaimedCos = 0.088f,
+            wideRivalLabel = "Coati",
+            wideRivalCos = 0.095f,
+            wideClaimedCos = 0.085f,
+            isSigLip2 = true
+        )
+        assertNull(
+            "Dual-confirmed top-down eating tabby cat (Owl/Coati mild blip) must NOT be vetoed",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = eatingCat2560,
+                strongDualDetectorConfirmation = true,
+                hasLivestockOrZooInScene = false
+            )
+        )
+
+        //    2B: Basket tabby cat @1920 & @2560 (curled gray-brown fur -> Hedgehog/Coati)
+        val basketCat = SubjectVerificationJury.WildRivalEvidence(
+            tightRivalLabel = "Hedgehog",
+            tightRivalCos = 0.099f,
+            tightClaimedCos = 0.085f,
+            wideRivalLabel = "Hedgehog",
+            wideRivalCos = 0.098f,
+            wideClaimedCos = 0.084f,
+            isSigLip2 = true
+        )
+        assertNull(
+            "Dual-confirmed curled basket tabby cat (Hedgehog mild blip) must NOT be vetoed",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = basketCat,
+                strongDualDetectorConfirmation = true,
+                hasLivestockOrZooInScene = false
+            )
+        )
+
+        //    2C: Mixed-view bug fix — losing non-mimic on tight (Bear=0.075 < Cat=0.092) must NEVER
+        //        strip indoor curled-fur mimic protection from wide (Hedgehog/Raccoon/Sloth)!
+        val mixedLosingNonMimic = SubjectVerificationJury.WildRivalEvidence(
+            tightRivalLabel = "Bear",
+            tightRivalCos = 0.075f,
+            tightClaimedCos = 0.092f,
+            wideRivalLabel = "Hedgehog",
+            wideRivalCos = 0.101f,
+            wideClaimedCos = 0.082f,
+            isSigLip2 = true
+        )
+        assertNull(
+            "Losing non-mimic tight rival must NOT strip indoor mimic protection from wide view",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = mixedLosingNonMimic,
+                strongDualDetectorConfirmation = true,
+                hasLivestockOrZooInScene = false
+            )
+        )
+
+        //    2D: Tight non-primate Bear blip (0.091 vs 0.085) when wide overwhelmingly confirms indoor cat!
+        val tightBearBlipWideCat = SubjectVerificationJury.WildRivalEvidence(
+            tightRivalLabel = "Bear",
+            tightRivalCos = 0.091f,
+            tightClaimedCos = 0.085f,
+            wideRivalLabel = "Raccoon",
+            wideRivalCos = 0.080f,
+            wideClaimedCos = 0.104f,
+            isSigLip2 = true
+        )
+        assertNull(
+            "Mild tight Bear blip (<0.105) overridden by overwhelming wide indoor cat (+0.024) must pass",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = tightBearBlipWideCat,
+                strongDualDetectorConfirmation = true,
+                hasLivestockOrZooInScene = false
+            )
+        )
+
+        // 3. Strict wildlife negative controls — real wild animals MUST stay rejected!
+        //    3A: Real Owl / Coati / Raccoon / Hedgehog without dual confirmation (or in a zoo/outdoor scene)
+        assertNotNull(
+            "Eating-cat-level Owl/Coati scores WITHOUT dual confirmation must STILL be rejected",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = eatingCat2560,
+                strongDualDetectorConfirmation = false,
+                hasLivestockOrZooInScene = false
+            )
+        )
+        assertNotNull(
+            "Owl/Coati scores in a zoo/livestock scene must STILL be rejected even if dual=true",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = eatingCat2560,
+                strongDualDetectorConfirmation = true,
+                hasLivestockOrZooInScene = true
+            )
+        )
+
+        //    3B: Real Raccoon / Coati / Owl / Hedgehog / Sloth with decisive dual-view SigLIP-2 margin
+        //        MUST STILL be rejected EVEN if dual=true!
+        for (wildSpecies in listOf("Raccoon", "Coati", "Owl", "Hedgehog", "Sloth")) {
+            val realWild = SubjectVerificationJury.WildRivalEvidence(
+                tightRivalLabel = wildSpecies,
+                tightRivalCos = 0.118f,
+                tightClaimedCos = 0.090f,
+                wideRivalLabel = wildSpecies,
+                wideRivalCos = 0.112f,
+                wideClaimedCos = 0.088f,
+                isSigLip2 = true
+            )
+            assertNotNull(
+                "Real $wildSpecies with decisive dual-view margin must STAY rejected even with dual=true",
+                SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                    claimed = PetConcept.CAT,
+                    evidence = realWild,
+                    strongDualDetectorConfirmation = true,
+                    hasLivestockOrZooInScene = false
+                )
+            )
+        }
+
+        //    3C: Unmistakable zoo primates (Monkey/Lemur) MUST NEVER get tight-blip forgiveness!
+        for (primate in listOf("Monkey", "Lemur")) {
+            val tightPrimate = SubjectVerificationJury.WildRivalEvidence(
+                tightRivalLabel = primate,
+                tightRivalCos = 0.094f,
+                tightClaimedCos = 0.086f,
+                wideRivalLabel = "Raccoon",
+                wideRivalCos = 0.075f,
+                wideClaimedCos = 0.105f,
+                isSigLip2 = true
+            )
+            assertNotNull(
+                "Zoo primate '$primate' must NEVER be forgiven by wide indoor cat confirmation",
+                SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                    claimed = PetConcept.CAT,
+                    evidence = tightPrimate,
+                    strongDualDetectorConfirmation = true,
+                    hasLivestockOrZooInScene = false
+                )
+            )
+        }
+    }
 }

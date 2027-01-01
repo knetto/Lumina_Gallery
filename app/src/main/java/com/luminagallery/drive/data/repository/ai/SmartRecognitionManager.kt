@@ -30748,64 +30748,14 @@ class SmartRecognitionManager(
         probs: FloatArray,
         analysis: AnimalTaxonomy.Analysis,
         hasConfirmedSameSpeciesPeer: Boolean
-    ): Boolean {
-        if (semReg == null) return false
-        if (analysis.humanCueMass >= 0.25f ||
-            analysis.fakeFaceMass >= 0.15f ||
-            analysis.hoofedOrPigMass >= 0.04f ||
-            analysis.massOf(AnimalTaxonomy.Group.BEAR) >= 0.04f ||
-            analysis.primateMass >= 0.03f ||
-            (probs.size > 850 && probs[850] >= 0.10f)
-        ) {
-            return false
-        }
-        return when (species) {
-            PetRecognitionEngine.PetSpecies.BIRD -> {
-                val birdMass = analysis.massOf(AnimalTaxonomy.Group.BIRD)
-                val parrotMass = birdMass * analysis.parrotShareOfBirds
-                val nonParrotBirdMass = (birdMass - parrotMass).coerceAtLeast(0f)
-                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_BIRD &&
-                    analysis.dominant == AnimalTaxonomy.Group.BIRD &&
-                    nonParrotBirdMass < 0.08f &&
-                    ((semReg.meanAnimalProb >= 0.35f && parrotMass >= 0.36f && analysis.parrotShareOfBirds >= 0.75f) ||
-                        (semReg.meanAnimalProb >= 0.22f && parrotMass >= 0.50f && analysis.parrotShareOfBirds >= 0.82f) ||
-                        (hasConfirmedSameSpeciesPeer && semReg.meanAnimalProb >= 0.22f && parrotMass >= 0.28f && analysis.parrotShareOfBirds >= 0.72f))
-            }
-            PetRecognitionEngine.PetSpecies.CAT -> {
-                val catMass = analysis.massOf(AnimalTaxonomy.Group.CAT)
-                val bigCatMass = analysis.massOf(AnimalTaxonomy.Group.BIG_CAT)
-                val lynxProb = probs.getOrNull(287)?.coerceAtLeast(0f) ?: 0f
-                val nonLynxBigCat = (bigCatMass - lynxProb).coerceAtLeast(0f)
-                val tabbyBleedSafe = bigCatMass < 0.20f &&
-                    lynxProb < catMass * 0.25f &&
-                    (nonLynxBigCat < 0.04f ||
-                        (catMass >= 0.45f && nonLynxBigCat < catMass * 0.22f && nonLynxBigCat < 0.14f))
-                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
-                    semReg.meanAnimalProb >= 0.55f &&
-                    analysis.dominant == AnimalTaxonomy.Group.CAT &&
-                    catMass >= 0.42f &&
-                    tabbyBleedSafe
-            }
-            PetRecognitionEngine.PetSpecies.DOG -> {
-                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG &&
-                    semReg.meanAnimalProb >= 0.55f &&
-                    analysis.dominant == AnimalTaxonomy.Group.DOG &&
-                    analysis.massOf(AnimalTaxonomy.Group.DOG) >= 0.45f &&
-                    analysis.wildCanineOrFoxMass < 0.05f
-            }
-            PetRecognitionEngine.PetSpecies.RABBIT,
-            PetRecognitionEngine.PetSpecies.GUINEA_PIG,
-            PetRecognitionEngine.PetSpecies.SMALL_PET,
-            PetRecognitionEngine.PetSpecies.REPTILE -> false
-            PetRecognitionEngine.PetSpecies.HORSE -> {
-                semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_HORSE &&
-                    semReg.meanAnimalProb >= 0.60f &&
-                    analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < 0.04f &&
-                    analysis.massOf(AnimalTaxonomy.Group.DOG) < 0.25f &&
-                    analysis.massOf(AnimalTaxonomy.Group.CAT) < 0.25f
-            }
-        }
-    }
+    ): Boolean = PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+        species = species,
+        cocoClassId = semReg?.cocoClassId,
+        semanticScore = semReg?.meanAnimalProb ?: 0f,
+        probs = probs,
+        analysis = analysis,
+        hasConfirmedSameSpeciesPeer = hasConfirmedSameSpeciesPeer
+    )
 
     /**
      * One-time lightweight startup repair (v3):

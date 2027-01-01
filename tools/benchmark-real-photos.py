@@ -674,6 +674,106 @@ def main() -> int:
                 if len(ys):
                     _verify_overhead_cat_variant("dimmed screenshot band", im_s.crop((0, int(ys[0]), im_s.width, int(ys[-1]) + 1)))
 
+            # ── 3A2. Top-down eating tabby cat & basket tabby cat (dual-confirm + curled-fur mimic guard) ─
+            sse_src = (Path(__file__).resolve().parent.parent / "app/src/main/java/com/luminagallery/drive/data/repository/ai/SemanticSearchEngine.kt").read_text(encoding="utf-8")
+            m_tag = re.search(r"private val ANIMAL_TAGGER_SPECS[^=]*=\s*listOf\((.*?)\n        \)", sse_src, re.S)
+            tag_pairs = re.findall(r'"([^"]+)"\s+to\s+"([^"]+)"', m_tag.group(1)) if m_tag else []
+            tag_labels = [x[0] for x in tag_pairs]
+            tag_vecs = _enc_txts([x[1] for x in tag_pairs]) if tag_pairs else []
+            HOUSEHOLD_TAGS = {"Dog", "Cat", "Rabbit", "Guinea Pig", "Hamster", "Parrot", "Budgie", "Cockatiel"}
+            CURLED_MIMICS = {"Sloth", "Hedgehog", "Beaver", "Wombat", "Skunk", "Otter", "Badger", "Squirrel",
+                             "Raccoon", "Coati", "Owl", "Capybara", "Prairie Dog", "Ferret", "Marten", "Weasel", "Mongoose"}
+            CAT_BASE_MIMICS = {"Lynx", "Leopard", "Tiger", "Lion", "Cheetah", "Cougar"}
+
+            def _rival_for(vec):
+                bc = bhh = bcd = brv = -1e9; brl = None
+                for lbl, tv in zip(tag_labels, tag_vecs):
+                    cos = float(vec @ tv)
+                    if lbl == "Cat": bc = max(bc, cos)
+                    elif lbl in HOUSEHOLD_TAGS:
+                        bhh = max(bhh, cos)
+                        if lbl == "Dog": bcd = max(bcd, cos)
+                    elif cos > brv: brv, brl = cos, lbl
+                eff_cl = bhh if bhh >= bc + 0.020 else (bcd if (bc >= 0.072 and bcd >= bc + 0.005) else bc)
+                return brl, brv, eff_cl
+
+            def _eval_topdown_cat(label: str, im_td: Image.Image):
+                st_td = time.perf_counter()
+                W, H = im_td.size
+                _, animals = yolo.detect(im_td, animal_thr=0.22)
+                cats = [a for a in animals if a[0] == "cat"]
+                if not cats:
+                    record(f"Top-down tabby E2E ({label})", False, "no YOLO cat", st_td); return
+                bc = max(cats, key=lambda x: x[5])
+                bx1, by1, bx2, by2, csc = bc[1], bc[2], bc[3], bc[4], bc[5]
+                crop = im_td.crop((int(bx1 * W), int(by1 * H), int(bx2 * W), int(by2 * H)))
+                ep = _run_eff(crop)
+                cat_m = float(ep[281:286].sum()); dog_m = float(ep[151:269].sum())
+                sm_m = float(ep[356:365].sum()); rod_m = float(ep[333:339].sum())
+                prim_m = float(ep[365:385].sum()); bird_m = float(ep[7:25].sum() + ep[80:101].sum() + ep[127:147].sum())
+                runner = max(dog_m, sm_m, rod_m, prim_m, bird_m)
+                dual = csc >= 0.55 and ((cat_m >= 0.42) or (csc >= 0.80 and cat_m >= 0.25 and cat_m >= runner * 4.0 and sm_m < 0.03 and rod_m < 0.03 and bird_m < 0.03))
+                def _pad(pf):
+                    p = max((bx2 - bx1) * W, (by2 - by1) * H) * pf
+                    return im_td.crop((max(0, int(bx1 * W - p)), max(0, int(by1 * H - p)), min(W, int(bx2 * W + p)), min(H, int(by2 * H + p))))
+                tv = _enc_img_skia(_pad(0.14)); wv = _enc_img_skia(_pad(0.85))
+                # Fused 50/50 open-set Pet Jury
+                def _raw_pet(vec):
+                    raw = []
+                    for is_dom, cent, subs in pet_bank:
+                        sims = [float(vec @ sv) for sv in subs]
+                        if is_dom or len(sims) < 2: raw.append(float(np.mean(sims)))
+                        else:
+                            mx = max(sims)
+                            lse = mx + math.log(sum(math.exp((x - mx) * 28.0) for x in sims) / len(sims)) / 28.0
+                            raw.append(0.65 * lse + 0.35 * float(vec @ cent))
+                    return np.array(raw, dtype=np.float64)
+                fr = 0.5 * _raw_pet(tv) + 0.5 * _raw_pet(wv)
+                mx = max(0.042, float(fr.max())); ex = np.exp((fr - mx) * 112.8)
+                fp = ex / (float(ex.sum()) + math.exp((0.042 - mx) * 112.8))
+                dom_p = float(fp[:6].sum()); cat_p = float(fp[1]); wild_p = float(fp[11])
+                tl, tc, tcl = _rival_for(tv); wl, wc, wcl = _rival_for(wv)
+                curled = CURLED_MIMICS if dual else set()
+                mimics = CAT_BASE_MIMICS | curled
+                tm = tl in mimics; wm = wl in mimics
+                vetoed = None
+                if not tm and tc >= 0.088 and tc >= tcl + 0.004: vetoed = f"wild-rival-{tl}"
+                elif not wm and wc >= 0.088 and wc >= wcl + 0.008 and (tcl - tc) < 0.024: vetoed = f"wild-rival-wide-{wl}"
+                else:
+                    ad = ((tc - tcl) + (wc - wcl)) * 0.5
+                    if (not tm) and (not wm) and tc >= 0.088 and wc >= 0.088 and ad >= 0.002: vetoed = f"wild-rival-{tl}"
+                    elif (tm ^ wm):
+                        nm_c, nm_cl, nm_l = (tc, tcl, tl) if not tm else (wc, wcl, wl)
+                        if nm_c >= 0.088 and nm_c >= nm_cl + 0.004 and ad >= 0.004: vetoed = f"wild-rival-{nm_l}"
+                    elif tm and wm and tc > tcl and wc > wcl:
+                        if (tl in curled or wl in curled):
+                            if ((max(tc, wc) >= 0.108 and min(tc, wc) >= 0.098 and ad >= 0.022) or (max(tc, wc) >= 0.118 and ad >= 0.020)):
+                                vetoed = f"wild-rival-{tl}"
+                        elif max(tc, wc) >= 0.098 and ad >= 0.015:
+                            vetoed = f"wild-rival-{tl}"
+                ok = dual and vetoed is None and dom_p >= 0.45 and cat_p >= 0.18 and wild_p < 0.05
+                record(f"Top-down tabby E2E ({label})", ok,
+                       f"yolo={csc:.3f} effCat={cat_m:.3f} dual={dual} dom={dom_p:.3f} cat={cat_p:.3f} T={tl}:{tc:.3f} W={wl}:{wc:.3f} veto={vetoed}", st_td)
+
+            p_eat_scr = find_photo("media_1798822142469_b72b962a.jpg", search_dirs)
+            if p_eat_scr:
+                im_es = Image.open(p_eat_scr).convert("RGB")
+                rb = np.asarray(im_es).mean(axis=(1, 2))
+                ys = np.where((np.arange(len(rb)) >= 300) & (np.arange(len(rb)) <= 1800) & (rb > 15))[0]
+                if len(ys):
+                    eband = im_es.crop((0, int(ys[0]), im_es.width, int(ys[-1]) + 1))
+                    eunscr = Image.fromarray(np.clip(np.asarray(eband, dtype=np.float32) / 0.75, 0, 255).astype(np.uint8))
+                    _eval_topdown_cat("eating cat @1920", eunscr.resize((1440, 1920), Image.Resampling.BILINEAR))
+                    _eval_topdown_cat("eating cat @2560 Rescan", eunscr.resize((1920, 2560), Image.Resampling.BILINEAR))
+                    _eval_topdown_cat("eating cat dimmed band", eband)
+            p_basket = find_photo("20260508_182221.jpg", search_dirs)
+            if p_basket:
+                _eval_topdown_cat("basket cat @1920", load_rgb(p_basket, max_side=1920))
+                _eval_topdown_cat("basket cat @2560 Rescan", load_rgb(p_basket, max_side=2560))
+            p_bed = find_photo("20260509_133911.jpg", search_dirs)
+            if p_bed:
+                _eval_topdown_cat("bed cat @1920", load_rgb(p_bed, max_side=1920))
+
     # ── 3B. Upright cat 0-deg zero-retry fast path ────────────────────────────
     p_cat_up = find_photo("20251008_213723.jpg", search_dirs)
     if p_cat_up:
