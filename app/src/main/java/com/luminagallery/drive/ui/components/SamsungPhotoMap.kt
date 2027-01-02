@@ -1,6 +1,7 @@
 package com.luminagallery.drive.ui.components
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.graphics.PointF
 import android.os.Looper
 import android.os.SystemClock
@@ -160,6 +161,112 @@ internal object MapPinHitTest {
 private const val STYLE_OPENFREEMAP_LIBERTY = "https://tiles.openfreemap.org/styles/liberty"
 private const val STYLE_OPENFREEMAP_DARK = "https://tiles.openfreemap.org/styles/dark"
 
+private class LiveMapCaptureHolder {
+    // Double-buffered ping/pong bitmaps so RenderThread never reads a bitmap while UI thread
+    // writes a fresh TextureView frame into it, and Skia always sees a distinct Bitmap for upload.
+    private val buffers = arrayOfNulls<Bitmap>(2)
+    private var nextSlot: Int = 0
+    private var lastCaptureUptimeMs: Long = 0L
+    private var lastCapLat: Double = Double.NaN
+    private var lastCapLon: Double = Double.NaN
+    private var lastCapWorldPx: Float = 0f
+    private var lastCapBearing: Double = Double.NaN
+    private var lastCapDark: Boolean? = null
+    private var revision: Int = 0
+
+    fun reset() {
+        lastCaptureUptimeMs = 0L
+        lastCapLat = Double.NaN
+        lastCapLon = Double.NaN
+        lastCapWorldPx = 0f
+        lastCapBearing = Double.NaN
+        lastCapDark = null
+    }
+
+    fun capture(
+        mapView: MapView,
+        map: MapLibreMap,
+        density: Float,
+        isDarkStyle: Boolean,
+        force: Boolean = false
+    ): LiveMapGlobeSnapshot? {
+        val now = SystemClock.uptimeMillis()
+        val vw = mapView.width
+        val vh = mapView.height
+        if (vw < 32 || vh < 32) return null
+        if (abs(map.cameraPosition.tilt) > 1.5) return null
+        val tv = findMapTextureView(mapView) ?: return null
+        if (!tv.isAvailable) return null
+
+        val proj = map.projection
+        val center = proj.fromScreenLocation(PointF(vw * 0.5f, vh * 0.5f))
+        val cLat = center.latitude.coerceIn(-85.0, 85.0)
+        val cLon = center.longitude
+        val pCenter = proj.toScreenLocation(LatLng(cLat, cLon))
+        val dLon = if (cLon > 179.0) -0.05 else 0.05
+        val pEast = proj.toScreenLocation(LatLng(cLat, cLon + dLon))
+        val pxPerDeg = hypot((pEast.x - pCenter.x).toDouble(), (pEast.y - pCenter.y).toDouble()) / abs(dLon)
+        val mapWorldPx = if (pxPerDeg > 0.01) {
+            pxPerDeg * 360.0
+        } else {
+            512.0 * density.toDouble().coerceAtLeast(1.0) * 2.0.pow(map.cameraPosition.zoom.coerceIn(0.0, 22.0))
+        }
+        val maxSide = 720
+        val scale = (maxSide.toFloat() / maxOf(vw, vh).toFloat()).coerceAtMost(1f)
+        val bw = (vw * scale).roundToInt().coerceAtLeast(32)
+        val bh = (vh * scale).roundToInt().coerceAtLeast(32)
+        val capWorldPx = (mapWorldPx * (bw.toDouble() / vw.toDouble())).toFloat()
+        val bearing = map.cameraPosition.bearing
+
+        val cameraMoved = !lastCapLat.isFinite() ||
+            abs(cLat - lastCapLat) > 1e-4 ||
+            abs(cLon - lastCapLon) > 1e-4 ||
+            abs(capWorldPx - lastCapWorldPx) > 1.5f ||
+            abs(bearing - lastCapBearing) > 0.25 ||
+            lastCapDark != isDarkStyle
+
+        // MapLibre is demand-driven and only fires frame-rendered callbacks when camera moves or
+        // new vector tiles/labels finish drawing. Throttle smoothly so streamed tiles ALWAYS land
+        // on the 3D globe without ever skipping newly decoded network tiles!
+        val minIntervalMs = if (cameraMoved) 65L else 180L
+        if (!force && now - lastCaptureUptimeMs < minIntervalMs) return null
+
+        val slot = nextSlot
+        var target = buffers[slot]
+        if (target == null || target.isRecycled || target.width != bw || target.height != bh) {
+            // Do not synchronously recycle a bitmap that RenderThread might still reference;
+            // drop our reference cleanly so GC reclaims it after the current GPU frame finishes.
+            target = runCatching { Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888) }.getOrNull()
+                ?: return null
+            buffers[slot] = target
+        }
+        val captured = runCatching { tv.getBitmap(target) }.getOrNull() ?: return null
+        nextSlot = 1 - slot
+        lastCaptureUptimeMs = now
+        lastCapLat = cLat
+        lastCapLon = cLon
+        lastCapWorldPx = capWorldPx
+        lastCapBearing = bearing
+        lastCapDark = isDarkStyle
+        revision++
+        return LiveMapGlobeSnapshot(
+            bitmap = captured,
+            revision = revision,
+            centerLatDeg = cLat,
+            centerLonDeg = cLon,
+            worldPx = capWorldPx,
+            bearingDeg = bearing,
+            isDarkStyle = isDarkStyle
+        )
+    }
+
+    fun release() {
+        buffers[0] = null
+        buffers[1] = null
+        reset()
+    }
+}
+
 /**
  * Flagship 120Hz GPU-accelerated Vector Photo Map powered by MapLibre Native + OpenFreeMap
  * (100% API-key-free, zero watermarks, silky native C++ fling/pinch/scroll-wheel/rotate/tilt controls!):
@@ -207,10 +314,20 @@ fun SamsungPhotoMap(
     var globeCenterLon by remember { mutableDoubleStateOf(5.3) }
     var globeBearing by remember { mutableDoubleStateOf(0.0) }
     var isGlobeGestureActive by remember { mutableStateOf(false) }
+    var isSideZoomActive by remember { mutableStateOf(false) }
+    var isPinchGlobeTakeover by remember { mutableStateOf(false) }
     var isMapTouchActive by remember { mutableStateOf(false) }
     var isCameraAnimating by remember { mutableStateOf(false) }
     var hasFittedInitial by remember(initialFocusItems) { mutableStateOf(false) }
     var pressedClusterId by remember { mutableStateOf<String?>(null) }
+    var liveGlobeSnapshot by remember { mutableStateOf<LiveMapGlobeSnapshot?>(null) }
+    val liveCaptureHolder = remember { LiveMapCaptureHolder() }
+    val flatEdgeZoomTracker = remember { HiddenRightEdgeZoomTracker() }
+    val latestIsDarkStyle by rememberUpdatedState(isDarkStyle)
+    val latestCurrentZoom by rememberUpdatedState(currentZoom)
+    val fullEdgeWidthDp = 38.dp
+    val fullEdgeWidthPx = with(density) { fullEdgeWidthDp.toPx() }
+    val fullEdgeSlopPx = with(density) { 6.dp.toPx() }
 
     // Camera fingerprint to avoid idle recompositions while guaranteeing zero missed frames
     var lastProjCenterLat by remember { mutableDoubleStateOf(Double.NaN) }
@@ -260,38 +377,161 @@ fun SamsungPhotoMap(
         )
     }
 
+    fun applyDirectZoomFromTouch(targetZoom: Double) {
+        isCameraAnimating = false
+        val prevZoom = currentZoom
+        val clamped = targetZoom.coerceIn(MapGlobeMath.MIN_ZOOM, MapGlobeMath.MAX_ZOOM)
+        if (MapGlobeMath.crossedGlobeBoundary(prevZoom, clamped)) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+        currentZoom = clamped
+        val map = mapLibreRef ?: return
+        val camPos = CameraPosition.Builder(map.cameraPosition)
+            .target(LatLng(globeCenterLat, globeCenterLon))
+            .zoom(clamped)
+            .bearing(globeBearing)
+            .tilt(if (clamped <= MapGlobeMath.GLOBE_ENTER_ZOOM) 0.0 else map.cameraPosition.tilt)
+            .build()
+        map.moveCamera(CameraUpdateFactory.newCameraPosition(camPos))
+        lastProjCenterLat = globeCenterLat
+        lastProjCenterLon = globeCenterLon
+        lastProjZoom = clamped
+        lastProjBearing = globeBearing
+        cameraTick++
+    }
+
     val mapView = remember {
         val options = MapLibreMapOptions.createFromAttributes(context)
             .textureMode(true) // TextureView respects Compose rounded corners & overlapping sheets cleanly!
             .attributionEnabled(false)
             .logoEnabled(false)
             .compassEnabled(false)
+        var prevPinchSpan = 0f
         MapView(context, options).apply {
             onCreate(null)
-            // Keep ALL multi-touch gestures (pinch-zoom, pan, rotate, tilt) inside MapView even when
-            // fingers start directly over photo pins! Never consume events here (always return false).
+            // Unified gesture handler on MapView:
+            //  1. Snapchat 100% hidden full-right-edge vertical swipe-to-zoom (top to bottom!)
+            //     — only locks on vertical drag so taps on pins & horizontal pans stay 100% free!
+            //  2. Continuous 2-finger pinch-out past MapLibre's viewport minZoom clamp into 3D Globe!
+            //  3. Multi-touch gestures stay inside MapView even when fingers start over photo pins!
             setOnTouchListener { v, event ->
                 v.parent?.requestDisallowInterceptTouchEvent(true)
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         isMapTouchActive = true
                         isCameraAnimating = false
+                        isSideZoomActive = false
+                        isPinchGlobeTakeover = false
+                        prevPinchSpan = 0f
+                        flatEdgeZoomTracker.onDown(
+                            x = event.x,
+                            y = event.y,
+                            viewportWidthPx = v.width.toFloat(),
+                            edgeWidthPx = fullEdgeWidthPx,
+                            currentZoom = latestCurrentZoom
+                        )
                         val hit = mapLibreRef?.let { hitTestPinAtScreenPoint(it, event.x, event.y) }
                         pressedClusterId = hit?.id
+                        false
                     }
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         isMapTouchActive = true
                         isCameraAnimating = false
-                        // Second finger touched down for pinch-zoom -> clear pin press & focus map
+                        flatEdgeZoomTracker.onMultiTouchOrCancel()
+                        isSideZoomActive = false
+                        if (event.pointerCount >= 2) {
+                            prevPinchSpan = hypot(
+                                event.getX(0) - event.getX(1),
+                                event.getY(0) - event.getY(1)
+                            )
+                        }
                         pressedClusterId = null
                         latestOnUserInteract?.invoke()
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (event.pointerCount == 1 && !isPinchGlobeTakeover) {
+                            val outcome = flatEdgeZoomTracker.onMove(
+                                x = event.x,
+                                y = event.y,
+                                viewportHeightPx = v.height.toFloat(),
+                                slopPx = fullEdgeSlopPx
+                            )
+                            if (outcome.consumed) {
+                                if (outcome.justLocked) {
+                                    isSideZoomActive = true
+                                    pressedClusterId = null
+                                    latestOnUserInteract?.invoke()
+                                    mapLibreRef?.let { m ->
+                                        if (v.width > 0 && v.height > 0) {
+                                            val c = m.projection.fromScreenLocation(PointF(v.width * 0.5f, v.height * 0.5f))
+                                            globeCenterLat = MapGlobeMath.clampLatitude(c.latitude)
+                                            globeCenterLon = MapGlobeMath.normalizeLongitude(c.longitude)
+                                            globeBearing = m.cameraPosition.bearing
+                                        }
+                                    }
+                                    val cancel = MotionEvent.obtain(event).apply {
+                                        action = MotionEvent.ACTION_CANCEL
+                                    }
+                                    try {
+                                        onTouchEvent(cancel)
+                                    } finally {
+                                        cancel.recycle()
+                                    }
+                                }
+                                if (outcome.crossedGlobe) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                } else if (outcome.hapticStepTick) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                outcome.nextZoom?.let { applyDirectZoomFromTouch(it) }
+                                return@setOnTouchListener true
+                            }
+                        } else if (event.pointerCount >= 2) {
+                            val curSpan = hypot(
+                                event.getX(0) - event.getX(1),
+                                event.getY(0) - event.getY(1)
+                            )
+                            val activeZ = latestCurrentZoom
+                            if (prevPinchSpan > 20f && curSpan > 20f &&
+                                (isPinchGlobeTakeover || (activeZ <= MapGlobeMath.GLOBE_INTERACTIVE_ZOOM && curSpan < prevPinchSpan))
+                            ) {
+                                if (!isPinchGlobeTakeover) {
+                                    isPinchGlobeTakeover = true
+                                    val cancel = MotionEvent.obtain(event).apply {
+                                        action = MotionEvent.ACTION_CANCEL
+                                    }
+                                    try {
+                                        onTouchEvent(cancel)
+                                    } finally {
+                                        cancel.recycle()
+                                    }
+                                }
+                                val scale = (curSpan / prevPinchSpan).toDouble().coerceIn(0.4, 2.5)
+                                prevPinchSpan = curSpan
+                                applyDirectZoomFromTouch(activeZ + ln(scale) / ln(2.0))
+                                return@setOnTouchListener true
+                            }
+                            prevPinchSpan = curSpan
+                        }
+                        false
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        prevPinchSpan = 0f
+                        isPinchGlobeTakeover
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         isMapTouchActive = false
                         pressedClusterId = null
+                        prevPinchSpan = 0f
+                        val wasEdge = flatEdgeZoomTracker.onUp()
+                        val wasPinch = isPinchGlobeTakeover
+                        isSideZoomActive = false
+                        isPinchGlobeTakeover = false
+                        wasEdge || wasPinch
                     }
+                    else -> false
                 }
-                false
             }
             // Mouse-wheel / trackpad scroll zoom (e.g. Phone Link / DeX) -> also focus map & hide sheet!
             setOnGenericMotionListener { _, event ->
@@ -308,7 +548,7 @@ fun SamsungPhotoMap(
      * (never stale `Transform.cameraPosition` cache!) and triggers pin re-projection/re-clustering
      * whenever the camera moved, zoomed, rotated, or tilted.
      */
-    fun syncCameraFromMap(map: MapLibreMap, force: Boolean = false) {
+    fun syncCameraFromMap(map: MapLibreMap, force: Boolean = false, unlockGlobe: Boolean = false) {
         val now = SystemClock.uptimeMillis()
         if (!force && now - lastSyncUptimeMs < 16L) return
         val applySync = {
@@ -349,13 +589,27 @@ fun SamsungPhotoMap(
                     lastProjZoom = liveZoom
                     lastProjBearing = cam.bearing
                     lastProjTilt = cam.tilt
-                    if (!isGlobeGestureActive && (force || isMapTouchActive || isCameraAnimating || !MapGlobeMath.isGlobeInteractive(currentZoom))) {
+                    val waitingForInitialFit = !hasFittedInitial && latestFocusItems.isNotEmpty()
+                    val lockedInGlobe = !unlockGlobe && (
+                        isGlobeGestureActive || isSideZoomActive || isPinchGlobeTakeover ||
+                            (!isCameraAnimating && MapGlobeMath.isGlobeInteractive(currentZoom))
+                        )
+                    if (!waitingForInitialFit && !lockedInGlobe && (unlockGlobe || force || isMapTouchActive || isCameraAnimating)) {
                         currentZoom = liveZoom
                         globeCenterLat = MapGlobeMath.clampLatitude(cLat)
                         globeCenterLon = MapGlobeMath.normalizeLongitude(cLon)
                         globeBearing = cam.bearing
                     }
                     cameraTick++
+                }
+                if (currentZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8 || liveZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8) {
+                    liveCaptureHolder.capture(
+                        mapView = mapView,
+                        map = map,
+                        density = density.density,
+                        isDarkStyle = latestIsDarkStyle,
+                        force = force || liveGlobeSnapshot == null
+                    )?.let { liveGlobeSnapshot = it }
                 }
             }
         }
@@ -373,11 +627,41 @@ fun SamsungPhotoMap(
         val cameraDidChangeListener = MapView.OnCameraDidChangeListener { _ ->
             mapLibreRef?.let { syncCameraFromMap(it, force = true) }
         }
+        val frameRenderedListener = MapView.OnDidFinishRenderingFrameListener { _, _, _ ->
+            val map = mapLibreRef ?: return@OnDidFinishRenderingFrameListener
+            if (latestCurrentZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8) {
+                mapView.post {
+                    liveCaptureHolder.capture(
+                        mapView = mapView,
+                        map = map,
+                        density = density.density,
+                        isDarkStyle = latestIsDarkStyle,
+                        force = liveGlobeSnapshot == null || liveGlobeSnapshot?.isDarkStyle != latestIsDarkStyle
+                    )?.let { liveGlobeSnapshot = it }
+                }
+            }
+        }
+        val mapRenderedListener = MapView.OnDidFinishRenderingMapListener { fully ->
+            val map = mapLibreRef ?: return@OnDidFinishRenderingMapListener
+            if (fully && latestCurrentZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8) {
+                mapView.post {
+                    liveCaptureHolder.capture(
+                        mapView = mapView,
+                        map = map,
+                        density = density.density,
+                        isDarkStyle = latestIsDarkStyle,
+                        force = true
+                    )?.let { liveGlobeSnapshot = it }
+                }
+            }
+        }
         val failLoadListener = MapView.OnDidFailLoadingMapListener {
             mapLoadFailed = true
         }
         mapView.addOnCameraIsChangingListener(cameraChangingListener)
         mapView.addOnCameraDidChangeListener(cameraDidChangeListener)
+        mapView.addOnDidFinishRenderingFrameListener(frameRenderedListener)
+        mapView.addOnDidFinishRenderingMapListener(mapRenderedListener)
         mapView.addOnDidFailLoadingMapListener(failLoadListener)
 
         val observer = LifecycleEventObserver { _, event ->
@@ -399,8 +683,11 @@ fun SamsungPhotoMap(
         onDispose {
             mapView.removeOnCameraIsChangingListener(cameraChangingListener)
             mapView.removeOnCameraDidChangeListener(cameraDidChangeListener)
+            mapView.removeOnDidFinishRenderingFrameListener(frameRenderedListener)
+            mapView.removeOnDidFinishRenderingMapListener(mapRenderedListener)
             mapView.removeOnDidFailLoadingMapListener(failLoadListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
+            liveCaptureHolder.release()
             mapView.onPause()
             mapView.onStop()
             mapView.onDestroy()
@@ -465,6 +752,8 @@ fun SamsungPhotoMap(
         val map = mapLibreRef ?: return@LaunchedEffect
         val targetUri = if (isDarkStyle) STYLE_OPENFREEMAP_DARK else STYLE_OPENFREEMAP_LIBERTY
         if (map.style?.uri != targetUri) {
+            liveGlobeSnapshot = null
+            liveCaptureHolder.reset()
             map.setStyle(Style.Builder().fromUri(targetUri)) {
                 syncCameraFromMap(map, force = true)
             }
@@ -504,67 +793,23 @@ fun SamsungPhotoMap(
                 object : MapLibreMap.CancelableCallback {
                     override fun onCancel() {
                         isCameraAnimating = false
-                        syncCameraFromMap(map, force = true)
+                        syncCameraFromMap(map, force = true, unlockGlobe = true)
                     }
                     override fun onFinish() {
                         isCameraAnimating = false
-                        syncCameraFromMap(map, force = true)
+                        syncCameraFromMap(map, force = true, unlockGlobe = true)
                     }
                 }
             )
         } else {
             isCameraAnimating = false
             map.moveCamera(update)
-            syncCameraFromMap(map, force = true)
+            syncCameraFromMap(map, force = true, unlockGlobe = true)
         }
     }
 
     fun applyDirectZoom(targetZoom: Double) {
-        isCameraAnimating = false
-        val prevZoom = currentZoom
-        val clamped = targetZoom.coerceIn(MapGlobeMath.MIN_ZOOM, MapGlobeMath.MAX_ZOOM)
-        if (MapGlobeMath.crossedGlobeBoundary(prevZoom, clamped)) {
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        }
-        currentZoom = clamped
-        val map = mapLibreRef ?: return
-        val camPos = CameraPosition.Builder(map.cameraPosition)
-            .target(LatLng(globeCenterLat, globeCenterLon))
-            .zoom(clamped)
-            .bearing(globeBearing)
-            .build()
-        map.moveCamera(CameraUpdateFactory.newCameraPosition(camPos))
-        lastProjCenterLat = globeCenterLat
-        lastProjCenterLon = globeCenterLon
-        lastProjZoom = clamped
-        lastProjBearing = globeBearing
-        cameraTick++
-    }
-
-    fun stepZoomSmooth(delta: Double) {
-        val next = (currentZoom + delta).coerceIn(MapGlobeMath.MIN_ZOOM, MapGlobeMath.MAX_ZOOM)
-        if (MapGlobeMath.isGlobeInteractive(currentZoom) || MapGlobeMath.isGlobeInteractive(next)) {
-            applyDirectZoom(next)
-        } else {
-            val map = mapLibreRef ?: return
-            isCameraAnimating = true
-            val camPos = CameraPosition.Builder(map.cameraPosition)
-                .target(LatLng(globeCenterLat, globeCenterLon))
-                .zoom(next)
-                .bearing(globeBearing)
-                .build()
-            map.animateCamera(
-                CameraUpdateFactory.newCameraPosition(camPos),
-                240,
-                object : MapLibreMap.CancelableCallback {
-                    override fun onCancel() { isCameraAnimating = false }
-                    override fun onFinish() {
-                        isCameraAnimating = false
-                        syncCameraFromMap(map, force = true)
-                    }
-                }
-            )
-        }
+        applyDirectZoomFromTouch(targetZoom)
     }
 
     BoxWithConstraints(
@@ -580,16 +825,20 @@ fun SamsungPhotoMap(
             label = "globeBottomPad"
         )
         val usableGlobeHeightPx = (heightPx - animatedBottomPadPx).coerceAtLeast(heightPx * 0.44f)
+        val globeAlpha = MapGlobeMath.globeBlend(currentZoom)
+        val isGlobeMode = MapGlobeMath.isGlobeInteractive(currentZoom)
         val globeCenterX = widthPx * 0.5f
-        val globeCenterY = usableGlobeHeightPx * 0.5f
+        // Smoothly align globe center with MapView center (`heightPx * 0.5`) at the flat handoff
+        // and gently float up above the bottom sheet as it shrinks into the round 3D Earth!
+        val floatingCenterY = usableGlobeHeightPx * 0.5f
+        val globeCenterY = heightPx * 0.5f + (floatingCenterY - heightPx * 0.5f) * globeAlpha
         val globeRadiusPx = MapGlobeMath.computeGlobeRadiusPx(
             zoom = currentZoom,
             viewportWidthPx = widthPx,
             viewportHeightPx = usableGlobeHeightPx,
-            density = density.density
+            density = density.density,
+            centerLatDeg = globeCenterLat
         )
-        val globeAlpha = MapGlobeMath.globeBlend(currentZoom)
-        val isGlobeMode = MapGlobeMath.isGlobeInteractive(currentZoom)
 
         // Auto-fit initial camera onto `initialFocusItems` (e.g. Netherlands or selected city!)
         // Wait until the MapView has real measured bounds so `newLatLngBounds` centers dead-on!
@@ -598,8 +847,8 @@ fun SamsungPhotoMap(
             if (!hasFittedInitial && latestFocusItems.isNotEmpty() && widthPx > 0f && heightPx > 0f) {
                 mapView.post {
                     if (!hasFittedInitial && mapView.width > 0 && mapView.height > 0) {
-                        fitCameraTo(map, latestFocusItems, animated = false)
                         hasFittedInitial = true
+                        fitCameraTo(map, latestFocusItems, animated = false)
                     }
                 }
             }
@@ -611,7 +860,7 @@ fun SamsungPhotoMap(
             modifier = Modifier.fillMaxSize()
         )
 
-        // 1B. Seamless 3D Spherical Earth Globe (fades in smoothly when zoomed far out!)
+        // 1B. Seamless 3D Spherical Earth Globe powered by our LIVE OpenFreeMap vector map!
         Interactive3DEarthGlobeLayer(
             centerLat = globeCenterLat,
             centerLon = globeCenterLon,
@@ -623,6 +872,8 @@ fun SamsungPhotoMap(
             centerX = globeCenterX,
             centerY = globeCenterY,
             radiusPx = globeRadiusPx,
+            liveSnapshot = liveGlobeSnapshot,
+            hiddenEdgeWidthDp = fullEdgeWidthDp,
             onDragGlobe = { dx, dy ->
                 val (nextLat, nextLon) = MapGlobeMath.applyGlobeDrag(
                     centerLatDeg = globeCenterLat,
@@ -636,23 +887,28 @@ fun SamsungPhotoMap(
                 globeCenterLon = nextLon
                 pressedClusterId = null
                 latestOnUserInteract?.invoke()
-                if (currentZoom >= 2.0) {
-                    mapLibreRef?.moveCamera(
-                        CameraUpdateFactory.newCameraPosition(
-                            CameraPosition.Builder()
-                                .target(LatLng(nextLat, nextLon))
-                                .zoom(currentZoom)
-                                .bearing(globeBearing)
-                                .build()
-                        )
+                // Keep hidden MapView synced to the spun hemisphere so fresh live OpenFreeMap tiles
+                // & country/city labels stream continuously onto the 3D sphere!
+                mapLibreRef?.moveCamera(
+                    CameraUpdateFactory.newCameraPosition(
+                        CameraPosition.Builder()
+                            .target(LatLng(nextLat, nextLon))
+                            .zoom(currentZoom.coerceAtLeast(MapGlobeMath.MIN_ZOOM))
+                            .bearing(globeBearing)
+                            .build()
                     )
-                }
+                )
                 cameraTick++
             },
             onPinchZoomGlobe = { zoomScale ->
                 val zoomDelta = ln(zoomScale.toDouble().coerceIn(0.25, 4.0)) / ln(2.0)
                 latestOnUserInteract?.invoke()
                 applyDirectZoom(currentZoom + zoomDelta)
+            },
+            onEdgeZoomDirect = { nextZoom ->
+                pressedClusterId = null
+                latestOnUserInteract?.invoke()
+                applyDirectZoom(nextZoom)
             },
             onGlobeGestureActiveChanged = { active ->
                 isGlobeGestureActive = active
@@ -667,6 +923,13 @@ fun SamsungPhotoMap(
                                     .build()
                             )
                         )
+                        liveCaptureHolder.capture(
+                            mapView = mapView,
+                            map = map,
+                            density = density.density,
+                            isDarkStyle = isDarkStyle,
+                            force = true
+                        )?.let { liveGlobeSnapshot = it }
                         cameraTick++
                     }
                 }
@@ -713,14 +976,15 @@ fun SamsungPhotoMap(
 
         // Read `cameraTick` so pins re-project smoothly on EVERY camera & render frame!
         val activeTick = cameraTick
-        if (map != null && activeTick >= 0) {
-            val projection = map.projection
+        if ((map != null || globeAlpha >= 0.95f) && activeTick >= 0) {
+            val projection = map?.projection
 
             for (cluster in clusters) {
                 val sx: Float
                 val sy: Float
                 val pinAlpha: Float
                 val pinDepthScale: Float
+                val pinZDepth: Float
 
                 if (globeAlpha >= 0.01f) {
                     val gp = MapGlobeMath.projectLatLonToGlobe(
@@ -733,31 +997,35 @@ fun SamsungPhotoMap(
                         centerY = globeCenterY,
                         radiusPx = globeRadiusPx
                     )
-                    if (globeAlpha >= 0.95f) {
+                    if (globeAlpha >= 0.95f || projection == null) {
                         if (!gp.isVisible) continue
                         sx = gp.screenX
                         sy = gp.screenY
                         pinAlpha = gp.limbAlpha
-                        pinDepthScale = 0.84f + 0.16f * gp.zDepth.coerceIn(0f, 1f)
+                        pinZDepth = gp.zDepth.coerceIn(0f, 1f)
+                        pinDepthScale = 0.84f + 0.16f * pinZDepth
                     } else {
                         val flatPt = projection.toScreenLocation(LatLng(cluster.latitude, cluster.longitude))
                         if (gp.isVisible) {
                             sx = flatPt.x + (gp.screenX - flatPt.x) * globeAlpha
                             sy = flatPt.y + (gp.screenY - flatPt.y) * globeAlpha
                             pinAlpha = 1f - (1f - gp.limbAlpha) * globeAlpha
-                            pinDepthScale = 1f - (1f - (0.84f + 0.16f * gp.zDepth.coerceIn(0f, 1f))) * globeAlpha
+                            pinZDepth = gp.zDepth.coerceIn(0f, 1f)
+                            pinDepthScale = 1f - (1f - (0.84f + 0.16f * pinZDepth)) * globeAlpha
                         } else {
                             sx = flatPt.x
                             sy = flatPt.y
                             pinAlpha = (1f - globeAlpha).coerceIn(0f, 1f)
+                            pinZDepth = 0f
                             pinDepthScale = 1f
                         }
                     }
                 } else {
-                    val pt = projection.toScreenLocation(LatLng(cluster.latitude, cluster.longitude))
+                    val pt = projection?.toScreenLocation(LatLng(cluster.latitude, cluster.longitude)) ?: continue
                     sx = pt.x
                     sy = pt.y
                     pinAlpha = 1f
+                    pinZDepth = 0.5f
                     pinDepthScale = 1f
                 }
 
@@ -775,7 +1043,7 @@ fun SamsungPhotoMap(
                         isSelected = isSelected,
                         isPressed = isPressed,
                         modifier = Modifier
-                            .zIndex(if (isSelected) 10f else 1f)
+                            .zIndex(if (isSelected) 10f else 1f + pinZDepth * 2f)
                             .offset {
                                 IntOffset(
                                     x = (sx - pinWidthPx / 2f).roundToInt(),
@@ -786,6 +1054,7 @@ fun SamsungPhotoMap(
                                 alpha = pinAlpha
                                 scaleX = pinDepthScale
                                 scaleY = pinDepthScale
+                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
                             }
                     )
                 }
@@ -823,18 +1092,11 @@ fun SamsungPhotoMap(
             )
         }
 
-        // 3B. Snapchat-style Right-Edge Vertical Swipe-to-Zoom Control (zooms all the way out to 3D Globe!)
-        SnapchatSideZoomControl(
-            currentZoom = currentZoom,
-            onZoomChange = { nextZoom -> applyDirectZoom(nextZoom) },
-            onStepZoom = { delta -> stepZoomSmooth(delta) },
-            onDragStart = {
-                pressedClusterId = null
-                latestOnUserInteract?.invoke()
-            },
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 10.dp, top = 112.dp, bottom = 52.dp)
+        // 3B. Non-consuming system back-gesture exclusion along the ENTIRE hidden right side edge
+        //     (Snapchat-style invisible full-edge swipe-to-zoom handled seamlessly in MapView & Globe!)
+        HiddenRightEdgeSystemGestureExclusion(
+            edgeWidth = fullEdgeWidthDp,
+            modifier = Modifier.align(Alignment.CenterEnd)
         )
 
         // Subtle OpenFreeMap / 3D Globe attribution badge
@@ -1050,8 +1312,33 @@ fun PhotoLocationMiniMap(
     var globeCenterLat by remember(latitude, longitude) { mutableDoubleStateOf(MapGlobeMath.clampLatitude(latitude)) }
     var globeCenterLon by remember(latitude, longitude) { mutableDoubleStateOf(MapGlobeMath.normalizeLongitude(longitude)) }
     var isGlobeGestureActive by remember { mutableStateOf(false) }
+    var isMiniSideZoomActive by remember { mutableStateOf(false) }
+    var isMiniPinchGlobeTakeover by remember { mutableStateOf(false) }
     var isMapTouchActive by remember { mutableStateOf(false) }
     var isMiniCameraAnimating by remember { mutableStateOf(false) }
+    var miniLiveGlobeSnapshot by remember { mutableStateOf<LiveMapGlobeSnapshot?>(null) }
+    val miniLiveCaptureHolder = remember { LiveMapCaptureHolder() }
+    val miniEdgeZoomTracker = remember { HiddenRightEdgeZoomTracker() }
+    val latestMiniIsDark by rememberUpdatedState(isDarkStyle)
+    val latestMiniZoom by rememberUpdatedState(currentZoom)
+    val miniEdgeWidthDp = 32.dp
+    val miniEdgeWidthPx = with(density) { miniEdgeWidthDp.toPx() }
+    val miniEdgeSlopPx = with(density) { 5.dp.toPx() }
+
+    fun applyMiniDirectZoomFromTouch(targetZoom: Double) {
+        isMiniCameraAnimating = false
+        val prevZoom = currentZoom
+        val clamped = targetZoom.coerceIn(MapGlobeMath.MIN_ZOOM, MapGlobeMath.MAX_ZOOM)
+        if (MapGlobeMath.crossedGlobeBoundary(prevZoom, clamped)) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+        currentZoom = clamped
+        val map = mapLibreRef ?: return
+        map.moveCamera(
+            CameraUpdateFactory.newLatLngZoom(LatLng(globeCenterLat, globeCenterLon), clamped)
+        )
+        cameraTick++
+    }
 
     val mapView = remember {
         val options = MapLibreMapOptions.createFromAttributes(context)
@@ -1059,25 +1346,127 @@ fun PhotoLocationMiniMap(
             .attributionEnabled(false)
             .logoEnabled(false)
             .compassEnabled(false)
+        var prevMiniPinchSpan = 0f
         MapView(context, options).apply {
             onCreate(null)
-            // Keep pinch-zoom and pan gestures inside the mini-map rather than letting the
-            // parent ModalBottomSheet / verticalScroll steal them
+            // Keep pinch-zoom, pan, and Snapchat hidden full-right-edge vertical swipe-to-zoom
+            // inside the mini-map so parent ModalBottomSheet / verticalScroll never steals them!
             setOnTouchListener { v, event ->
                 v.parent?.requestDisallowInterceptTouchEvent(true)
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    MotionEvent.ACTION_DOWN -> {
                         isMapTouchActive = true
                         isMiniCameraAnimating = false
+                        isMiniSideZoomActive = false
+                        isMiniPinchGlobeTakeover = false
+                        prevMiniPinchSpan = 0f
+                        miniEdgeZoomTracker.onDown(
+                            x = event.x,
+                            y = event.y,
+                            viewportWidthPx = v.width.toFloat(),
+                            edgeWidthPx = miniEdgeWidthPx,
+                            currentZoom = latestMiniZoom
+                        )
+                        false
                     }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> isMapTouchActive = false
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        isMapTouchActive = true
+                        isMiniCameraAnimating = false
+                        miniEdgeZoomTracker.onMultiTouchOrCancel()
+                        isMiniSideZoomActive = false
+                        if (event.pointerCount >= 2) {
+                            prevMiniPinchSpan = hypot(
+                                event.getX(0) - event.getX(1),
+                                event.getY(0) - event.getY(1)
+                            )
+                        }
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (event.pointerCount == 1 && !isMiniPinchGlobeTakeover) {
+                            val outcome = miniEdgeZoomTracker.onMove(
+                                x = event.x,
+                                y = event.y,
+                                viewportHeightPx = v.height.toFloat(),
+                                slopPx = miniEdgeSlopPx,
+                                zoomLevelsPerViewport = 15.5
+                            )
+                            if (outcome.consumed) {
+                                if (outcome.justLocked) {
+                                    isMiniSideZoomActive = true
+                                    mapLibreRef?.let { m ->
+                                        if (v.width > 0 && v.height > 0) {
+                                            val c = m.projection.fromScreenLocation(PointF(v.width * 0.5f, v.height * 0.5f))
+                                            globeCenterLat = MapGlobeMath.clampLatitude(c.latitude)
+                                            globeCenterLon = MapGlobeMath.normalizeLongitude(c.longitude)
+                                        }
+                                    }
+                                    val cancel = MotionEvent.obtain(event).apply {
+                                        action = MotionEvent.ACTION_CANCEL
+                                    }
+                                    try {
+                                        onTouchEvent(cancel)
+                                    } finally {
+                                        cancel.recycle()
+                                    }
+                                }
+                                if (outcome.crossedGlobe) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                } else if (outcome.hapticStepTick) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                outcome.nextZoom?.let { applyMiniDirectZoomFromTouch(it) }
+                                return@setOnTouchListener true
+                            }
+                        } else if (event.pointerCount >= 2) {
+                            val curSpan = hypot(
+                                event.getX(0) - event.getX(1),
+                                event.getY(0) - event.getY(1)
+                            )
+                            val activeZ = latestMiniZoom
+                            if (prevMiniPinchSpan > 16f && curSpan > 16f &&
+                                (isMiniPinchGlobeTakeover || (activeZ <= MapGlobeMath.GLOBE_INTERACTIVE_ZOOM && curSpan < prevMiniPinchSpan))
+                            ) {
+                                if (!isMiniPinchGlobeTakeover) {
+                                    isMiniPinchGlobeTakeover = true
+                                    val cancel = MotionEvent.obtain(event).apply {
+                                        action = MotionEvent.ACTION_CANCEL
+                                    }
+                                    try {
+                                        onTouchEvent(cancel)
+                                    } finally {
+                                        cancel.recycle()
+                                    }
+                                }
+                                val scale = (curSpan / prevMiniPinchSpan).toDouble().coerceIn(0.4, 2.5)
+                                prevMiniPinchSpan = curSpan
+                                applyMiniDirectZoomFromTouch(activeZ + ln(scale) / ln(2.0))
+                                return@setOnTouchListener true
+                            }
+                            prevMiniPinchSpan = curSpan
+                        }
+                        false
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        prevMiniPinchSpan = 0f
+                        isMiniPinchGlobeTakeover
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        isMapTouchActive = false
+                        prevMiniPinchSpan = 0f
+                        val wasEdge = miniEdgeZoomTracker.onUp()
+                        val wasPinch = isMiniPinchGlobeTakeover
+                        isMiniSideZoomActive = false
+                        isMiniPinchGlobeTakeover = false
+                        wasEdge || wasPinch
+                    }
+                    else -> false
                 }
-                false
             }
         }
     }
 
-    fun syncMiniCameraFromMap(map: MapLibreMap? = mapLibreRef, force: Boolean = false) {
+    fun syncMiniCameraFromMap(map: MapLibreMap? = mapLibreRef, force: Boolean = false, unlockGlobe: Boolean = false) {
         val applySync: () -> Unit = {
             if (map != null && mapView.width > 0 && mapView.height > 0) {
                 val proj = map.projection
@@ -1095,10 +1484,23 @@ fun PhotoLocationMiniMap(
                 } else {
                     map.cameraPosition.zoom.coerceIn(MapGlobeMath.MIN_ZOOM, MapGlobeMath.MAX_ZOOM)
                 }
-                if (!isGlobeGestureActive && (force || isMapTouchActive || isMiniCameraAnimating || !MapGlobeMath.isGlobeInteractive(currentZoom))) {
+                val lockedInMiniGlobe = !unlockGlobe && (
+                    isGlobeGestureActive || isMiniSideZoomActive || isMiniPinchGlobeTakeover ||
+                        (!isMiniCameraAnimating && MapGlobeMath.isGlobeInteractive(currentZoom))
+                    )
+                if (!lockedInMiniGlobe && (unlockGlobe || force || isMapTouchActive || isMiniCameraAnimating)) {
                     currentZoom = liveZoom
                     globeCenterLat = MapGlobeMath.clampLatitude(cLat)
                     globeCenterLon = MapGlobeMath.normalizeLongitude(cLon)
+                }
+                if (currentZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8 || liveZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8) {
+                    miniLiveCaptureHolder.capture(
+                        mapView = mapView,
+                        map = map,
+                        density = density.density,
+                        isDarkStyle = latestMiniIsDark,
+                        force = force || miniLiveGlobeSnapshot == null
+                    )?.let { miniLiveGlobeSnapshot = it }
                 }
             }
             cameraTick++
@@ -1120,9 +1522,39 @@ fun PhotoLocationMiniMap(
         val cameraDidChangeListener = MapView.OnCameraDidChangeListener { _ ->
             syncMiniCameraFromMap()
         }
+        val frameRenderedListener = MapView.OnDidFinishRenderingFrameListener { _, _, _ ->
+            val map = mapLibreRef ?: return@OnDidFinishRenderingFrameListener
+            if (latestMiniZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8) {
+                mapView.post {
+                    miniLiveCaptureHolder.capture(
+                        mapView = mapView,
+                        map = map,
+                        density = density.density,
+                        isDarkStyle = latestMiniIsDark,
+                        force = miniLiveGlobeSnapshot == null || miniLiveGlobeSnapshot?.isDarkStyle != latestMiniIsDark
+                    )?.let { miniLiveGlobeSnapshot = it }
+                }
+            }
+        }
+        val mapRenderedListener = MapView.OnDidFinishRenderingMapListener { fully ->
+            val map = mapLibreRef ?: return@OnDidFinishRenderingMapListener
+            if (fully && latestMiniZoom <= MapGlobeMath.GLOBE_ENTER_ZOOM + 1.8) {
+                mapView.post {
+                    miniLiveCaptureHolder.capture(
+                        mapView = mapView,
+                        map = map,
+                        density = density.density,
+                        isDarkStyle = latestMiniIsDark,
+                        force = true
+                    )?.let { miniLiveGlobeSnapshot = it }
+                }
+            }
+        }
         mapView.addOnDidFailLoadingMapListener(failListener)
         mapView.addOnCameraIsChangingListener(cameraChangingListener)
         mapView.addOnCameraDidChangeListener(cameraDidChangeListener)
+        mapView.addOnDidFinishRenderingFrameListener(frameRenderedListener)
+        mapView.addOnDidFinishRenderingMapListener(mapRenderedListener)
 
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -1144,7 +1576,10 @@ fun PhotoLocationMiniMap(
             mapView.removeOnDidFailLoadingMapListener(failListener)
             mapView.removeOnCameraIsChangingListener(cameraChangingListener)
             mapView.removeOnCameraDidChangeListener(cameraDidChangeListener)
+            mapView.removeOnDidFinishRenderingFrameListener(frameRenderedListener)
+            mapView.removeOnDidFinishRenderingMapListener(mapRenderedListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
+            miniLiveCaptureHolder.release()
             mapView.onPause()
             mapView.onStop()
             mapView.onDestroy()
@@ -1188,54 +1623,24 @@ fun PhotoLocationMiniMap(
         globeCenterLat = MapGlobeMath.clampLatitude(latitude)
         globeCenterLon = MapGlobeMath.normalizeLongitude(longitude)
         map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(latitude, longitude), 14.5))
-        syncMiniCameraFromMap(map, force = true)
+        syncMiniCameraFromMap(map, force = true, unlockGlobe = true)
     }
 
     LaunchedEffect(isDarkStyle, mapLibreRef) {
         val map = mapLibreRef ?: return@LaunchedEffect
         val targetUri = if (isDarkStyle) STYLE_OPENFREEMAP_DARK else STYLE_OPENFREEMAP_LIBERTY
         if (map.style?.uri != targetUri) {
+            miniLiveGlobeSnapshot = null
+            miniLiveCaptureHolder.reset()
             map.setStyle(Style.Builder().fromUri(targetUri)) {
                 mapLoadFailed = false
-                syncMiniCameraFromMap(map)
+                syncMiniCameraFromMap(map, force = true)
             }
         }
     }
 
     fun applyMiniDirectZoom(targetZoom: Double) {
-        isMiniCameraAnimating = false
-        val prevZoom = currentZoom
-        val clamped = targetZoom.coerceIn(MapGlobeMath.MIN_ZOOM, MapGlobeMath.MAX_ZOOM)
-        if (MapGlobeMath.crossedGlobeBoundary(prevZoom, clamped)) {
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        }
-        currentZoom = clamped
-        val map = mapLibreRef ?: return
-        map.moveCamera(
-            CameraUpdateFactory.newLatLngZoom(LatLng(globeCenterLat, globeCenterLon), clamped)
-        )
-        cameraTick++
-    }
-
-    fun stepMiniZoomSmooth(delta: Double) {
-        val next = (currentZoom + delta).coerceIn(MapGlobeMath.MIN_ZOOM, MapGlobeMath.MAX_ZOOM)
-        if (MapGlobeMath.isGlobeInteractive(currentZoom) || MapGlobeMath.isGlobeInteractive(next)) {
-            applyMiniDirectZoom(next)
-        } else {
-            val map = mapLibreRef ?: return
-            isMiniCameraAnimating = true
-            map.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(LatLng(globeCenterLat, globeCenterLon), next),
-                240,
-                object : MapLibreMap.CancelableCallback {
-                    override fun onCancel() { isMiniCameraAnimating = false }
-                    override fun onFinish() {
-                        isMiniCameraAnimating = false
-                        syncMiniCameraFromMap(map, force = true)
-                    }
-                }
-            )
-        }
+        applyMiniDirectZoomFromTouch(targetZoom)
     }
 
     val thumbRequest = remember(thumbnailData, thumbnailMemoryKey) {
@@ -1267,7 +1672,8 @@ fun PhotoLocationMiniMap(
             zoom = currentZoom,
             viewportWidthPx = widthPx,
             viewportHeightPx = heightPx,
-            density = density.density
+            density = density.density,
+            centerLatDeg = globeCenterLat
         )
         val globeAlpha = MapGlobeMath.globeBlend(currentZoom)
         val isGlobeMode = MapGlobeMath.isGlobeInteractive(currentZoom)
@@ -1277,7 +1683,7 @@ fun PhotoLocationMiniMap(
             modifier = Modifier.fillMaxSize()
         )
 
-        // Seamless 3D Spherical Earth Globe inside the Photo Details mini-map when zoomed out!
+        // Seamless 3D Spherical Earth Globe powered by our LIVE OpenFreeMap vector map!
         Interactive3DEarthGlobeLayer(
             centerLat = globeCenterLat,
             centerLon = globeCenterLon,
@@ -1289,6 +1695,8 @@ fun PhotoLocationMiniMap(
             centerX = globeCenterX,
             centerY = globeCenterY,
             radiusPx = globeRadiusPx,
+            liveSnapshot = miniLiveGlobeSnapshot,
+            hiddenEdgeWidthDp = miniEdgeWidthDp,
             onDragGlobe = { dx, dy ->
                 val (nextLat, nextLon) = MapGlobeMath.applyGlobeDrag(
                     centerLatDeg = globeCenterLat,
@@ -1300,23 +1708,33 @@ fun PhotoLocationMiniMap(
                 )
                 globeCenterLat = nextLat
                 globeCenterLon = nextLon
-                if (currentZoom >= 2.0) {
-                    mapLibreRef?.moveCamera(
-                        CameraUpdateFactory.newLatLngZoom(LatLng(nextLat, nextLon), currentZoom)
-                    )
-                }
+                mapLibreRef?.moveCamera(
+                    CameraUpdateFactory.newLatLngZoom(LatLng(nextLat, nextLon), currentZoom.coerceAtLeast(MapGlobeMath.MIN_ZOOM))
+                )
                 cameraTick++
             },
             onPinchZoomGlobe = { zoomScale ->
                 val zoomDelta = ln(zoomScale.toDouble().coerceIn(0.25, 4.0)) / ln(2.0)
                 applyMiniDirectZoom(currentZoom + zoomDelta)
             },
+            onEdgeZoomDirect = { nextZoom ->
+                applyMiniDirectZoom(nextZoom)
+            },
             onGlobeGestureActiveChanged = { active ->
                 isGlobeGestureActive = active
                 if (!active) {
-                    mapLibreRef?.moveCamera(
-                        CameraUpdateFactory.newLatLngZoom(LatLng(globeCenterLat, globeCenterLon), currentZoom)
-                    )
+                    mapLibreRef?.let { map ->
+                        map.moveCamera(
+                            CameraUpdateFactory.newLatLngZoom(LatLng(globeCenterLat, globeCenterLon), currentZoom)
+                        )
+                        miniLiveCaptureHolder.capture(
+                            mapView = mapView,
+                            map = map,
+                            density = density.density,
+                            isDarkStyle = isDarkStyle,
+                            force = true
+                        )?.let { miniLiveGlobeSnapshot = it }
+                    }
                     cameraTick++
                 }
             },
@@ -1329,7 +1747,7 @@ fun PhotoLocationMiniMap(
         val activeTick = cameraTick
         var pinAlpha = 1f
         var pinScale = 1f
-        val projectedPt: PointF? = if (map != null && activeTick >= 0 && mapView.width > 0 && mapView.height > 0) {
+        val projectedPt: PointF? = if ((map != null || globeAlpha >= 0.95f) && activeTick >= 0 && widthPx > 0f && heightPx > 0f) {
             if (globeAlpha >= 0.01f) {
                 val gp = MapGlobeMath.projectLatLonToGlobe(
                     latDeg = latitude,
@@ -1341,7 +1759,7 @@ fun PhotoLocationMiniMap(
                     centerY = globeCenterY,
                     radiusPx = globeRadiusPx
                 )
-                if (globeAlpha >= 0.95f) {
+                if (globeAlpha >= 0.95f || map == null || mapView.width <= 0 || mapView.height <= 0) {
                     pinAlpha = if (gp.isVisible) gp.limbAlpha else 0f
                     pinScale = 0.80f + 0.20f * gp.zDepth.coerceIn(0f, 1f)
                     PointF(gp.screenX, gp.screenY)
@@ -1359,8 +1777,10 @@ fun PhotoLocationMiniMap(
                         flatPt
                     }
                 }
-            } else {
+            } else if (map != null && mapView.width > 0 && mapView.height > 0) {
                 map.projection.toScreenLocation(LatLng(latitude, longitude))
+            } else {
+                null
             }
         } else {
             null
@@ -1387,6 +1807,7 @@ fun PhotoLocationMiniMap(
                     alpha = pinAlpha
                     scaleX = pinScale
                     scaleY = pinScale
+                    transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
                 },
                 contentAlignment = Alignment.BottomCenter
             ) {
@@ -1564,11 +1985,11 @@ fun PhotoLocationMiniMap(
                                 object : MapLibreMap.CancelableCallback {
                                     override fun onCancel() {
                                         isMiniCameraAnimating = false
-                                        syncMiniCameraFromMap(map, force = true)
+                                        syncMiniCameraFromMap(map, force = true, unlockGlobe = true)
                                     }
                                     override fun onFinish() {
                                         isMiniCameraAnimating = false
-                                        syncMiniCameraFromMap(map, force = true)
+                                        syncMiniCameraFromMap(map, force = true, unlockGlobe = true)
                                     }
                                 }
                             )
@@ -1578,15 +1999,10 @@ fun PhotoLocationMiniMap(
             }
         }
 
-        // Snapchat-style compact right-edge vertical swipe-to-zoom rail (tap +/- or swipe up/down into 3D Globe!)
-        SnapchatSideZoomControl(
-            currentZoom = currentZoom,
-            onZoomChange = { nextZoom -> applyMiniDirectZoom(nextZoom) },
-            onStepZoom = { delta -> stepMiniZoomSmooth(delta) },
-            compact = true,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(end = 8.dp, bottom = 10.dp)
+        // Non-consuming system back-gesture exclusion along the ENTIRE hidden right side edge of the mini-map
+        HiddenRightEdgeSystemGestureExclusion(
+            edgeWidth = miniEdgeWidthDp,
+            modifier = Modifier.align(Alignment.CenterEnd)
         )
 
         // Subtle OpenFreeMap / 3D Globe / offline attribution pill

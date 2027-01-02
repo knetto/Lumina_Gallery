@@ -6,52 +6,29 @@ import android.graphics.BitmapShader
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Public
-import androidx.compose.material.icons.rounded.Remove
-import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -62,14 +39,10 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -80,7 +53,7 @@ import kotlin.math.pow
 import kotlin.math.sin
 
 /**
- * Pure-Kotlin 3D spherical Earth globe math & Snapchat-style side edge-zoom math.
+ * Pure-Kotlin 3D spherical Earth globe math & Snapchat-style hidden full-edge vertical zoom math.
  *
  * The orthographic forward projection ([projectLatLonToGlobe]) is the exact analytic inverse of
  * the per-pixel AGSL GPU ray-sphere shader ([EARTH_GLOBE_AGSL_SHADER]), ensuring photo pins stay
@@ -130,23 +103,27 @@ internal object MapGlobeMath {
     fun clampLatitude(latDeg: Double): Double = latDeg.coerceIn(-82.0, 82.0)
 
     /**
-     * Computes the on-screen 3D Earth sphere radius in pixels for [zoom]:
+     * Computes the on-screen 3D Earth sphere radius in pixels for [zoom] and [centerLatDeg]:
      *  - At `zoom = 0.0`, fits the entire floating planet + atmospheric halo cleanly inside ANY
      *    viewport (both full-screen Locations map AND the `196.dp` Photo Details mini-map).
-     *  - At `zoom = GLOBE_INTERACTIVE_ZOOM (3.15)`, scales smoothly to match MapLibre's Mercator
-     *    continent scale for a seamless globe <-> flat-map handoff.
+     *  - At `zoom = GLOBE_INTERACTIVE_ZOOM (3.15)`, scales smoothly to match MapLibre's exact
+     *    Web Mercator tangent scale `worldPx / (2*PI*cos(centerLat))` so continents & photo pins
+     *    transition seamlessly from flat MapLibre onto the 3D globe at EVERY latitude!
      */
     fun computeGlobeRadiusPx(
         zoom: Double,
         viewportWidthPx: Float,
         viewportHeightPx: Float,
-        density: Float
+        density: Float,
+        centerLatDeg: Double = 0.0
     ): Float {
         val minSide = min(viewportWidthPx, viewportHeightPx).coerceAtLeast(1f)
-        val minRadius = minSide * 0.405f
-        val mercatorHandoffRadius = ((512.0 * density.coerceAtLeast(1f) * 2.0.pow(GLOBE_INTERACTIVE_ZOOM)) / (2.0 * PI)).toFloat()
+        val minRadius = minSide * 0.415f
+        val cosLat = cos(Math.toRadians(clampLatitude(centerLatDeg))).coerceAtLeast(0.28)
+        val mercatorHandoffRadius =
+            ((512.0 * density.coerceAtLeast(1f) * 2.0.pow(GLOBE_INTERACTIVE_ZOOM)) / (2.0 * PI * cosLat)).toFloat()
         val handoffRadius = max(minRadius * 2.15f, mercatorHandoffRadius)
-        val t = (zoom.coerceIn(MIN_ZOOM, GLOBE_ENTER_ZOOM + 0.4) / GLOBE_INTERACTIVE_ZOOM).toFloat()
+        val t = (zoom.coerceIn(MIN_ZOOM, GLOBE_ENTER_ZOOM + 0.5) / GLOBE_INTERACTIVE_ZOOM).toFloat()
         val ratio = (handoffRadius / minRadius).coerceAtLeast(1.01f)
         return minRadius * ratio.toDouble().pow(t.toDouble()).toFloat()
     }
@@ -231,7 +208,7 @@ internal object MapGlobeMath {
     }
 
     /**
-     * Snapchat-style vertical side-edge swipe-to-zoom math:
+     * Snapchat-style hidden full-side-edge vertical swipe-to-zoom math:
      *  - Swiping **UP** (`dragDyPx < 0`) zooms **IN** (`+zoom`).
      *  - Swiping **DOWN** (`dragDyPx > 0`) zooms **OUT** (`-zoom`, smoothly entering 3D Globe).
      */
@@ -264,24 +241,196 @@ internal object MapGlobeMath {
 }
 
 /**
- * Hardware-accelerated Android 13+ (API 33+) AGSL GPU ray-sphere 3D Earth shader:
- *  - Exact inverse orthographic projection matching [MapGlobeMath.projectLatLonToGlobe] bit-for-bit
- *  - Seamless 360° wrapping across the International Date Line
- *  - Sculpted directional 3D sunlight, subtle spherical graticule, Rayleigh atmospheric Fresnel rim
- *    glow, deep-space starfield in dark mode, and soft daylight sky halo in light mode.
+ * Pure-Kotlin state machine for Snapchat's **100% hidden full-right-edge vertical swipe-to-zoom**:
+ *  - Spans the ENTIRE vertical height (`0..viewportHeight`) along the right edge (`x >= width - edgeWidthPx`).
+ *  - Completely invisible (zero bars, zero pills, zero `+`/`-` cluttering the map).
+ *  - Only locks when a single finger drags vertically (`abs(dy) >= slop && abs(dy) > abs(dx) * 1.15f`),
+ *    so tapping pins on the right edge, horizontal panning, or 2-finger pinch-zooming are NEVER stolen!
  */
-private const val EARTH_GLOBE_AGSL_SHADER = """
+internal class HiddenRightEdgeZoomTracker {
+    var armed: Boolean = false
+        private set
+    var locked: Boolean = false
+        private set
+    private var downX: Float = 0f
+    private var downY: Float = 0f
+    private var lastY: Float = 0f
+    private var workingZoom: Double = 0.0
+    private var lastHapticZoom: Double = 0.0
+
+    data class MoveOutcome(
+        val consumed: Boolean,
+        val justLocked: Boolean = false,
+        val nextZoom: Double? = null,
+        val crossedGlobe: Boolean = false,
+        val hapticStepTick: Boolean = false
+    )
+
+    fun onDown(
+        x: Float,
+        y: Float,
+        viewportWidthPx: Float,
+        edgeWidthPx: Float,
+        currentZoom: Double
+    ): Boolean {
+        val inRightEdge = viewportWidthPx > 0f && x >= (viewportWidthPx - edgeWidthPx)
+        armed = inRightEdge
+        locked = false
+        downX = x
+        downY = y
+        lastY = y
+        workingZoom = currentZoom
+        lastHapticZoom = currentZoom
+        return inRightEdge
+    }
+
+    fun onMultiTouchOrCancel() {
+        armed = false
+        locked = false
+    }
+
+    fun onMove(
+        x: Float,
+        y: Float,
+        viewportHeightPx: Float,
+        slopPx: Float,
+        zoomLevelsPerViewport: Double = 14.5,
+        minZoom: Double = MapGlobeMath.MIN_ZOOM,
+        maxZoom: Double = MapGlobeMath.MAX_ZOOM
+    ): MoveOutcome {
+        if (!armed) return MoveOutcome(consumed = false)
+        val trackSpan = (viewportHeightPx * 0.68f).coerceAtLeast(110f)
+        if (!locked) {
+            val adx = abs(x - downX)
+            val ady = abs(y - downY)
+            if (ady >= slopPx && ady > adx * 1.15f) {
+                locked = true
+                val prev = workingZoom
+                val next = MapGlobeMath.applyEdgeSwipeZoom(
+                    currentZoom = workingZoom,
+                    dragDyPx = y - downY,
+                    trackSpanPx = trackSpan,
+                    zoomLevelsPerFullTrack = zoomLevelsPerViewport,
+                    minZoom = minZoom,
+                    maxZoom = maxZoom
+                )
+                workingZoom = next
+                lastY = y
+                val crossed = MapGlobeMath.crossedGlobeBoundary(prev, next)
+                if (crossed) lastHapticZoom = next
+                return MoveOutcome(
+                    consumed = true,
+                    justLocked = true,
+                    nextZoom = next,
+                    crossedGlobe = crossed,
+                    hapticStepTick = !crossed
+                )
+            }
+            if (adx >= slopPx && adx >= ady) {
+                // Intentional horizontal pan from right edge -> let map/globe pan normally
+                armed = false
+            }
+            return MoveOutcome(consumed = false)
+        }
+
+        val dy = y - lastY
+        lastY = y
+        if (abs(dy) < 0.05f) return MoveOutcome(consumed = true)
+        val prev = workingZoom
+        val next = MapGlobeMath.applyEdgeSwipeZoom(
+            currentZoom = workingZoom,
+            dragDyPx = dy,
+            trackSpanPx = trackSpan,
+            zoomLevelsPerFullTrack = zoomLevelsPerViewport,
+            minZoom = minZoom,
+            maxZoom = maxZoom
+        )
+        workingZoom = next
+        val crossed = MapGlobeMath.crossedGlobeBoundary(prev, next)
+        val stepTick = if (crossed) {
+            lastHapticZoom = next
+            false
+        } else if (abs(next - lastHapticZoom) >= 2.4) {
+            lastHapticZoom = next
+            true
+        } else {
+            false
+        }
+        return MoveOutcome(
+            consumed = true,
+            justLocked = false,
+            nextZoom = next,
+            crossedGlobe = crossed,
+            hapticStepTick = stepTick
+        )
+    }
+
+    fun onUp(): Boolean {
+        val wasLocked = locked
+        armed = false
+        locked = false
+        return wasLocked
+    }
+}
+
+/**
+ * Snapshot of our LIVE OpenFreeMap vector `MapView` (`TextureView`) paired with its exact Web
+ * Mercator projection parameters at capture time so the GPU AGSL sphere shader wraps the ACTUAL
+ * live map (roads, lakes, rivers, parks, borders, country & city labels!) onto the 3D globe with
+ * pixel-accurate alignment to every photo pin!
+ */
+@Immutable
+internal data class LiveMapGlobeSnapshot(
+    val bitmap: Bitmap,
+    val revision: Int,
+    val centerLatDeg: Double,
+    val centerLonDeg: Double,
+    val worldPx: Float,
+    val bearingDeg: Double,
+    val isDarkStyle: Boolean
+)
+
+/** Walks a MapLibre [ViewGroup] (`MapView` with `textureMode(true)`) to locate its live [TextureView]. */
+internal fun findMapTextureView(root: View): TextureView? {
+    if (root is TextureView) return root
+    if (root is ViewGroup) {
+        for (i in 0 until root.childCount) {
+            val found = findMapTextureView(root.getChildAt(i))
+            if (found != null) return found
+        }
+    }
+    return null
+}
+
+/**
+ * Hardware-accelerated Android 13+ (API 33+) AGSL GPU ray-sphere 3D Earth shader:
+ *  - Uses strictly valid SkSL/AGSL float syntax (no `h` literal suffixes!)
+ *  - Exact inverse orthographic projection matching [MapGlobeMath.projectLatLonToGlobe] bit-for-bit
+ *  - Projects the LIVE OpenFreeMap vector map ([liveMapTex], exact Mercator `(lat, lon)` inverse)
+ *    directly onto the 3D spinning sphere, seamlessly feathering into the exact OpenFreeMap-matched
+ *    equirectangular [earthTex] at polar caps (`|lat| > 84°`) and fast-spin limbs!
+ *  - Clean Snapchat-style 3D atmosphere rim glow & subtle spherical lighting that preserves crisp
+ *    map labels and borders in both Dark and Light styles.
+ */
+internal const val EARTH_GLOBE_AGSL_SHADER = """
 uniform shader earthTex;
+uniform shader liveMapTex;
 uniform float2 texSize;
+uniform float2 liveSize;
 uniform float2 center;
 uniform float radius;
 uniform float centerLat;
 uniform float centerLon;
 uniform float bearing;
 uniform float isDark;
+uniform float hasLiveTex;
+uniform float capCenterLat;
+uniform float capCenterLon;
+uniform float capWorldPx;
+uniform float capBearing;
 
-const float PI = 3.14159265359;
-const float TWO_PI = 6.28318530718;
+const float PI = 3.14159265;
+const float TWO_PI = 6.28318531;
 
 float hash21(float2 p) {
     p = fract(p * float2(123.34, 456.21));
@@ -296,39 +445,35 @@ half4 main(float2 fragCoord) {
     float r2 = dx * dx + dy * dy;
     float r = sqrt(r2);
 
-    // Space / daylight backdrop outside the planet
+    // Clean Snapchat-style space / sky backdrop outside the planet
     float3 bg;
     if (isDark > 0.5) {
         float bgGrad = clamp(1.0 - r * 0.42, 0.0, 1.0);
-        bg = mix(float3(0.024, 0.036, 0.068), float3(0.048, 0.078, 0.145), bgGrad);
-        // Subtle deterministic crisp starfield in outer space
-        float2 cell = floor(fragCoord / 26.0);
-        float2 local = fract(fragCoord / 26.0) - 0.5;
+        bg = mix(float3(0.020, 0.026, 0.044), float3(0.042, 0.062, 0.106), bgGrad);
+        float2 cell = floor(fragCoord / 28.0);
+        float2 local = fract(fragCoord / 28.0) - 0.5;
         float h = hash21(cell);
-        if (h > 0.87) {
-            float2 starPos = float2(hash21(cell + 19.7) - 0.5, hash21(cell + 73.1) - 0.5) * 0.72;
+        if (h > 0.89) {
+            float2 starPos = float2(hash21(cell + 19.7) - 0.5, hash21(cell + 73.1) - 0.5) * 0.70;
             float dist = length(local - starPos);
-            float star = smoothstep(0.09, 0.012, dist) * (0.30 + 0.65 * fract(h * 37.3));
+            float star = smoothstep(0.085, 0.012, dist) * (0.24 + 0.55 * fract(h * 37.3));
             bg += float3(0.84, 0.90, 1.0) * star;
         }
-        // Electric-blue atmospheric outer glow hugging Earth's horizon
-        float outerHalo = exp(-max(0.0, r - 1.0) * 10.5) * 0.62;
-        float wideHalo = exp(-max(0.0, r - 1.0) * 3.8) * 0.16;
-        bg += float3(0.18, 0.52, 1.0) * (outerHalo + wideHalo);
+        float outerHalo = exp(-max(0.0, r - 1.0) * 11.5) * 0.52;
+        float wideHalo = exp(-max(0.0, r - 1.0) * 4.2) * 0.14;
+        bg += float3(0.22, 0.55, 1.0) * (outerHalo + wideHalo);
     } else {
-        float bgGrad = clamp(1.0 - r * 0.38, 0.0, 1.0);
-        bg = mix(float3(0.80, 0.87, 0.94), float3(0.90, 0.94, 0.98), bgGrad);
-        // Subtle drop shadow + sky-blue atmospheric halo
-        float outerHalo = exp(-max(0.0, r - 1.0) * 9.5) * 0.32;
-        bg = mix(bg, float3(0.36, 0.66, 0.98), outerHalo);
+        float bgGrad = clamp(1.0 - r * 0.36, 0.0, 1.0);
+        bg = mix(float3(0.75, 0.84, 0.95), float3(0.89, 0.94, 0.99), bgGrad);
+        float outerHalo = exp(-max(0.0, r - 1.0) * 10.5) * 0.30;
+        bg = mix(bg, float3(0.38, 0.68, 0.99), outerHalo);
     }
 
     float edgePx = 1.6 / max(radius, 1.0);
     if (r > 1.0 + edgePx) {
-        return half4(half3(bg), 1.0h);
+        return half4(half3(bg), 1.0);
     }
 
-    // Clamp slightly inside unit disk for clean anti-aliased edge sampling
     float clampedR2 = min(r2, 0.9998);
     float z2 = sqrt(max(0.0, 1.0 - clampedR2));
 
@@ -347,40 +492,60 @@ half4 main(float2 fragCoord) {
     float lat = asin(clamp(y0, -1.0, 1.0));
     float lon = centerLon + atan(x0, z0);
 
+    // 1. Instant exact-palette OpenFreeMap base world map (covers poles, fast spins & offline mode)
     float u = fract((lon / TWO_PI) + 0.5);
     float v = clamp(0.5 - (lat / PI), 0.001, 0.999);
     float3 texCol = float3(earthTex.eval(float2(u * texSize.x, v * texSize.y)).rgb);
 
-    // Subtle 30-degree latitude/longitude graticule lines for unmistakable 3D spherical rotation cues
-    float lonDeg = fract((lon / TWO_PI) + 0.5) * 360.0;
-    float latDeg = (lat / PI) * 180.0 + 90.0;
-    float lonGrid = abs(fract(lonDeg / 30.0 + 0.5) - 0.5) * 30.0 * max(0.2, cos(lat));
-    float latGrid = abs(fract(latDeg / 30.0 + 0.5) - 0.5) * 30.0;
-    float gridLine = max(smoothstep(0.35, 0.05, lonGrid), smoothstep(0.35, 0.05, latGrid));
-    if (isDark > 0.5) {
-        texCol = mix(texCol, float3(0.26, 0.42, 0.65), gridLine * 0.14);
-    } else {
-        texCol = mix(texCol, float3(0.35, 0.56, 0.78), gridLine * 0.12);
+    // 2. LIVE OpenFreeMap vector map projected from captured TextureView (Web Mercator -> 3D Sphere!)
+    if (hasLiveTex > 0.5 && capWorldPx > 10.0) {
+        float dLon = lon - capCenterLon;
+        dLon = dLon - TWO_PI * floor((dLon + PI) / TWO_PI);
+        float mx = (dLon / TWO_PI) * capWorldPx;
+
+        float clampedLat = clamp(lat, -1.4844, 1.4844);
+        float clampedCapLat = clamp(capCenterLat, -1.4844, 1.4844);
+        float mercY = log(tan(0.78539816 + clampedLat * 0.5));
+        float capMercY = log(tan(0.78539816 + clampedCapLat * 0.5));
+        float my = -(mercY - capMercY) / TWO_PI * capWorldPx;
+
+        float cB = cos(capBearing);
+        float sB = sin(capBearing);
+        float tx = liveSize.x * 0.5 + (mx * cB + my * sB);
+        float ty = liveSize.y * 0.5 + (-mx * sB + my * cB);
+
+        float edgeDist = min(min(tx, liveSize.x - tx), min(ty, liveSize.y - ty));
+        float latFade = smoothstep(1.482, 1.380, abs(lat));
+        float liveMask = smoothstep(2.0, 26.0, edgeDist) * latFade;
+        if (liveMask > 0.001) {
+            float2 samplePt = float2(
+                clamp(tx, 0.5, max(1.0, liveSize.x - 0.5)),
+                clamp(ty, 0.5, max(1.0, liveSize.y - 0.5))
+            );
+            float3 liveCol = float3(liveMapTex.eval(samplePt).rgb);
+            texCol = mix(texCol, liveCol, liveMask);
+        }
     }
 
-    // 3D directional spherical lighting + Rayleigh atmospheric Fresnel rim
+    // Clean 3D spherical lighting + soft Rayleigh atmospheric Fresnel rim (keeps map labels crisp!)
     float3 normal = normalize(float3(dx, dy, z2));
-    float3 sunDir = normalize(float3(-0.38, 0.34, 0.86));
+    float3 sunDir = normalize(float3(-0.34, 0.30, 0.89));
     float ndotl = max(0.0, dot(normal, sunDir));
-    float fresnel = pow(clamp(1.0 - z2, 0.0, 1.0), 3.1);
+    float fresnel = pow(clamp(1.0 - z2, 0.0001, 1.0), 3.3);
+    float safeZ = max(z2, 0.0001);
 
     float3 litCol;
     if (isDark > 0.5) {
-        float shade = (0.64 + 0.42 * ndotl) * mix(0.76, 1.0, pow(z2, 0.36));
-        litCol = texCol * shade + float3(0.20, 0.56, 1.0) * fresnel * 0.68;
+        float shade = (0.86 + 0.18 * ndotl) * mix(0.84, 1.0, pow(safeZ, 0.30));
+        litCol = texCol * shade + float3(0.24, 0.58, 1.0) * fresnel * 0.46;
     } else {
-        float shade = (0.78 + 0.25 * ndotl) * mix(0.84, 1.0, pow(z2, 0.32));
-        litCol = texCol * shade + float3(0.46, 0.76, 1.0) * fresnel * 0.48;
+        float shade = (0.91 + 0.11 * ndotl) * mix(0.89, 1.0, pow(safeZ, 0.28));
+        litCol = texCol * shade + float3(0.45, 0.76, 1.0) * fresnel * 0.30;
     }
 
     float aa = smoothstep(1.0 + edgePx, 1.0 - edgePx, r);
     float3 finalCol = mix(bg, clamp(litCol, 0.0, 1.0), aa);
-    return half4(half3(finalCol), 1.0h);
+    return half4(half3(finalCol), 1.0);
 }
 """
 
@@ -412,14 +577,13 @@ private object GlobeEarthTextureCache {
 }
 
 /**
- * Interactive 3D Spherical Earth Globe Surface.
+ * Interactive 3D Spherical Earth Globe Surface using OUR ACTUAL OpenFreeMap vector map wrapped
+ * onto a 3D sphere at 120Hz via AGSL [RuntimeShader] (Android 13+) with a textured spherical
+ * `Canvas.drawBitmapMesh` fallback on Android 8–12 (never a blank blue circle!).
  *
- * Renders the planet on GPU at 120Hz via AGSL [RuntimeShader] on Android 13+ (API 33+) with a
- * clean Canvas 3D orthographic graticule fallback on Android 8–12 (API 26–32).
- *
- * When [interactive] is true, handles 1-finger spherical spinning, 2-finger pinch zoom (including
- * seamlessly zooming back into flat MapLibre street tiles without dropping the gesture!), and
- * single-tap pin selection.
+ * Also integrates Snapchat's **100% hidden full-right-edge vertical swipe-to-zoom** so swiping
+ * UP/DOWN anywhere along the entire right edge zooms seamlessly from full 3D Globe (`0.0`) all
+ * the way back to street level (`18.5`) in one continuous gesture!
  */
 @Composable
 internal fun Interactive3DEarthGlobeLayer(
@@ -433,8 +597,11 @@ internal fun Interactive3DEarthGlobeLayer(
     centerX: Float,
     centerY: Float,
     radiusPx: Float,
+    liveSnapshot: LiveMapGlobeSnapshot?,
+    hiddenEdgeWidthDp: Dp,
     onDragGlobe: (dxPx: Float, dyPx: Float) -> Unit,
     onPinchZoomGlobe: (zoomScaleFactor: Float) -> Unit,
+    onEdgeZoomDirect: (nextZoom: Double) -> Unit,
     onGlobeGestureActiveChanged: (Boolean) -> Unit,
     onTapGlobe: (Offset) -> Unit,
     modifier: Modifier = Modifier
@@ -443,52 +610,104 @@ internal fun Interactive3DEarthGlobeLayer(
 
     val context = LocalContext.current
     val hostView = LocalView.current
+    val haptic = LocalHapticFeedback.current
 
     val earthBitmap = remember(context, isDarkStyle) {
         GlobeEarthTextureCache.get(context, isDarkStyle)
     }
 
     val latestInteractive by rememberUpdatedState(interactive)
+    val latestZoom by rememberUpdatedState(zoom)
     val latestOnDrag by rememberUpdatedState(onDragGlobe)
     val latestOnPinch by rememberUpdatedState(onPinchZoomGlobe)
+    val latestOnEdgeZoom by rememberUpdatedState(onEdgeZoomDirect)
     val latestOnActive by rememberUpdatedState(onGlobeGestureActiveChanged)
     val latestOnTap by rememberUpdatedState(onTapGlobe)
 
-    val shaderState = remember(earthBitmap) {
+    val shaderBundle = remember(earthBitmap) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && earthBitmap != null) {
             runCatching {
                 val runtimeShader = RuntimeShader(EARTH_GLOBE_AGSL_SHADER)
-                val bitmapShader = BitmapShader(
+                val earthShader = BitmapShader(
                     earthBitmap,
                     Shader.TileMode.REPEAT,
                     Shader.TileMode.CLAMP
                 )
-                runtimeShader.setInputShader("earthTex", bitmapShader)
+                runtimeShader.setInputShader("earthTex", earthShader)
+                // Bind earthShader initially to liveMapTex as a valid placeholder until a live frame arrives
+                runtimeShader.setInputShader("liveMapTex", earthShader)
                 runtimeShader.setFloatUniform(
                     "texSize",
                     earthBitmap.width.toFloat(),
                     earthBitmap.height.toFloat()
                 )
-                runtimeShader
+                runtimeShader.setFloatUniform(
+                    "liveSize",
+                    earthBitmap.width.toFloat(),
+                    earthBitmap.height.toFloat()
+                )
+                runtimeShader to earthShader
+            }.onFailure { err ->
+                android.util.Log.e("MapGlobe", "AGSL globe shader init failed", err)
             }.getOrNull()
         } else {
             null
         }
     }
 
-    // Track whether an active gesture started while the globe was interactive so pinching IN
-    // past the globe->flat threshold stays 100% continuous until fingers lift!
+    val validLiveSnap = liveSnapshot?.takeIf {
+        it.isDarkStyle == isDarkStyle && !it.bitmap.isRecycled && it.bitmap.width > 16 && it.bitmap.height > 16
+    }
+
+    // Re-bind liveMapTex BitmapShader whenever a fresh live OpenFreeMap TextureView frame arrives
+    val boundLiveRevision = remember(shaderBundle, validLiveSnap?.revision, validLiveSnap?.bitmap) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shaderBundle != null) {
+            val (rtShader, fallbackEarthShader) = shaderBundle
+            if (validLiveSnap != null) {
+                val liveShader = BitmapShader(
+                    validLiveSnap.bitmap,
+                    Shader.TileMode.CLAMP,
+                    Shader.TileMode.CLAMP
+                )
+                rtShader.setInputShader("liveMapTex", liveShader)
+                rtShader.setFloatUniform(
+                    "liveSize",
+                    validLiveSnap.bitmap.width.toFloat(),
+                    validLiveSnap.bitmap.height.toFloat()
+                )
+                validLiveSnap.revision
+            } else {
+                rtShader.setInputShader("liveMapTex", fallbackEarthShader)
+                -1
+            }
+        } else {
+            -1
+        }
+    }
+
+    // Keep an active gesture alive across the globe <-> flat threshold so pinching or edge-swiping
+    // IN past zoom 3.15 stays 100% continuous until the user lifts their finger!
     var ownGestureActive by remember { mutableStateOf(false) }
 
     val gestureModifier = if (interactive || ownGestureActive) {
-        Modifier.pointerInput(Unit) {
+        Modifier.pointerInput(hiddenEdgeWidthDp) {
             val tapSlopPx = 10.dp.toPx()
+            val edgeSlopPx = 6.dp.toPx()
+            val edgeWidthPx = hiddenEdgeWidthDp.toPx()
+            val edgeTracker = HiddenRightEdgeZoomTracker()
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 if (!latestInteractive) return@awaitEachGesture
                 hostView.parent?.requestDisallowInterceptTouchEvent(true)
                 ownGestureActive = true
                 latestOnActive(true)
+                edgeTracker.onDown(
+                    x = down.position.x,
+                    y = down.position.y,
+                    viewportWidthPx = size.width.toFloat(),
+                    edgeWidthPx = edgeWidthPx,
+                    currentZoom = latestZoom
+                )
                 var totalTravelPx = 0f
                 var isMultiTouch = false
                 var lastTapPos = down.position
@@ -501,6 +720,7 @@ internal fun Interactive3DEarthGlobeLayer(
                         hostView.parent?.requestDisallowInterceptTouchEvent(true)
                         if (pressedChanges.size >= 2) {
                             isMultiTouch = true
+                            edgeTracker.onMultiTouchOrCancel()
                             val zoomChange = event.calculateZoom()
                             val pan = event.calculatePan()
                             if (abs(zoomChange - 1f) > 0.0005f) {
@@ -511,21 +731,41 @@ internal fun Interactive3DEarthGlobeLayer(
                             }
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         } else {
-                            val pan = event.calculatePan()
-                            if (pan != Offset.Zero) {
-                                totalTravelPx += hypot(pan.x, pan.y)
-                                lastTapPos = pressedChanges.first().position
-                                if (totalTravelPx > tapSlopPx * 0.45f) {
-                                    latestOnDrag(pan.x, pan.y)
+                            val primary = pressedChanges.first()
+                            val edgeOut = edgeTracker.onMove(
+                                x = primary.position.x,
+                                y = primary.position.y,
+                                viewportHeightPx = size.height.toFloat(),
+                                slopPx = edgeSlopPx
+                            )
+                            if (edgeOut.consumed) {
+                                totalTravelPx = tapSlopPx + 1f
+                                if (edgeOut.crossedGlobe) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                } else if (edgeOut.hapticStepTick) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 }
-                                pressedChanges.first().consume()
+                                edgeOut.nextZoom?.let(latestOnEdgeZoom)
+                                primary.consume()
+                            } else {
+                                val pan = event.calculatePan()
+                                if (pan != Offset.Zero) {
+                                    totalTravelPx += hypot(pan.x, pan.y)
+                                    lastTapPos = primary.position
+                                    if (totalTravelPx > tapSlopPx * 0.45f) {
+                                        latestOnDrag(pan.x, pan.y)
+                                    }
+                                    primary.consume()
+                                }
                             }
                         }
                     }
-                    if (!isMultiTouch && totalTravelPx <= tapSlopPx) {
+                    val wasEdgeZoom = edgeTracker.onUp()
+                    if (!wasEdgeZoom && !isMultiTouch && totalTravelPx <= tapSlopPx) {
                         latestOnTap(lastTapPos)
                     }
                 } finally {
+                    edgeTracker.onMultiTouchOrCancel()
                     ownGestureActive = false
                     latestOnActive(false)
                 }
@@ -540,20 +780,34 @@ internal fun Interactive3DEarthGlobeLayer(
             .fillMaxSize()
             .then(gestureModifier)
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shaderState != null) {
-            shaderState.setFloatUniform("center", centerX, centerY)
-            shaderState.setFloatUniform("radius", radiusPx.coerceAtLeast(1f))
-            shaderState.setFloatUniform("centerLat", Math.toRadians(MapGlobeMath.clampLatitude(centerLat)).toFloat())
-            shaderState.setFloatUniform("centerLon", Math.toRadians(MapGlobeMath.normalizeLongitude(centerLon)).toFloat())
-            shaderState.setFloatUniform("bearing", Math.toRadians(bearingDeg).toFloat())
-            shaderState.setFloatUniform("isDark", if (isDarkStyle) 1f else 0f)
-            drawRect(brush = ShaderBrush(shaderState), alpha = globeAlpha)
-        } else {
-            // API 26–32 hardware Canvas 3D sphere fallback (space + halo + shaded globe + 3D graticule)
-            val spaceColors = if (isDarkStyle) {
-                listOf(Color(0xFF0B1426), Color(0xFF060912))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shaderBundle != null) {
+            val (rtShader, _) = shaderBundle
+            val liveSnap = if (boundLiveRevision >= 0) validLiveSnap else null
+            rtShader.setFloatUniform("center", centerX, centerY)
+            rtShader.setFloatUniform("radius", radiusPx.coerceAtLeast(1f))
+            rtShader.setFloatUniform("centerLat", Math.toRadians(MapGlobeMath.clampLatitude(centerLat)).toFloat())
+            rtShader.setFloatUniform("centerLon", Math.toRadians(MapGlobeMath.normalizeLongitude(centerLon)).toFloat())
+            rtShader.setFloatUniform("bearing", Math.toRadians(bearingDeg).toFloat())
+            rtShader.setFloatUniform("isDark", if (isDarkStyle) 1f else 0f)
+            rtShader.setFloatUniform("hasLiveTex", if (liveSnap != null) 1f else 0f)
+            if (liveSnap != null) {
+                rtShader.setFloatUniform("capCenterLat", Math.toRadians(MapGlobeMath.clampLatitude(liveSnap.centerLatDeg)).toFloat())
+                rtShader.setFloatUniform("capCenterLon", Math.toRadians(MapGlobeMath.normalizeLongitude(liveSnap.centerLonDeg)).toFloat())
+                rtShader.setFloatUniform("capWorldPx", liveSnap.worldPx)
+                rtShader.setFloatUniform("capBearing", Math.toRadians(liveSnap.bearingDeg).toFloat())
             } else {
-                listOf(Color(0xFFE6EEF7), Color(0xFFCDDCEB))
+                rtShader.setFloatUniform("capCenterLat", 0f)
+                rtShader.setFloatUniform("capCenterLon", 0f)
+                rtShader.setFloatUniform("capWorldPx", 0f)
+                rtShader.setFloatUniform("capBearing", 0f)
+            }
+            drawRect(brush = ShaderBrush(rtShader), alpha = globeAlpha)
+        } else {
+            // API 26–32 textured 3D spherical mesh fallback using actual OpenFreeMap-matched earthBitmap!
+            val spaceColors = if (isDarkStyle) {
+                listOf(Color(0xFF0A101B), Color(0xFF05070B))
+            } else {
+                listOf(Color(0xFFE3EEF9), Color(0xFFC2D7F0))
             }
             drawRect(
                 brush = Brush.radialGradient(
@@ -563,24 +817,22 @@ internal fun Interactive3DEarthGlobeLayer(
                 ),
                 alpha = globeAlpha
             )
-            // Atmospheric outer halo
             drawCircle(
                 brush = Brush.radialGradient(
                     colorStops = arrayOf(
                         0.82f to Color.Transparent,
-                        0.96f to Color(0xFF3388FF).copy(alpha = (if (isDarkStyle) 0.55f else 0.30f) * globeAlpha),
+                        0.96f to Color(0xFF388EFF).copy(alpha = (if (isDarkStyle) 0.48f else 0.28f) * globeAlpha),
                         1.0f to Color.Transparent
                     ),
                     center = Offset(centerX, centerY),
-                    radius = radiusPx * 1.18f
+                    radius = radiusPx * 1.16f
                 ),
-                radius = radiusPx * 1.18f,
+                radius = radiusPx * 1.16f,
                 center = Offset(centerX, centerY)
             )
-            // Lit sphere body
             val spherePath = Path().apply {
                 addOval(
-                    androidx.compose.ui.geometry.Rect(
+                    Rect(
                         left = centerX - radiusPx,
                         top = centerY - radiusPx,
                         right = centerX + radiusPx,
@@ -589,72 +841,62 @@ internal fun Interactive3DEarthGlobeLayer(
                 )
             }
             clipPath(spherePath) {
-                val oceanColors = if (isDarkStyle) {
-                    listOf(Color(0xFF1A2D4A), Color(0xFF101A2C), Color(0xFF0A101D))
-                } else {
-                    listOf(Color(0xFFB3D8F4), Color(0xFF8BBCE3), Color(0xFF6B9EC8))
-                }
                 drawCircle(
-                    brush = Brush.radialGradient(
-                        colors = oceanColors,
-                        center = Offset(centerX - radiusPx * 0.28f, centerY - radiusPx * 0.28f),
-                        radius = radiusPx * 1.35f
-                    ),
+                    color = if (isDarkStyle) Color(0xFF1B1B1D) else Color(0xFF9EBDFF),
                     radius = radiusPx,
                     center = Offset(centerX, centerY),
                     alpha = globeAlpha
                 )
-                val gridColor = (if (isDarkStyle) Color(0xFF4C72A6) else Color(0xFF4A78A8)).copy(alpha = 0.30f * globeAlpha)
-                // Draw 3D latitude circles
-                for (lat in -60..60 step 30) {
-                    var prev: Offset? = null
-                    for (lon in -180..180 step 10) {
-                        val pt = MapGlobeMath.projectLatLonToGlobe(
-                            latDeg = lat.toDouble(),
-                            lonDeg = lon.toDouble(),
-                            centerLatDeg = centerLat,
-                            centerLonDeg = centerLon,
-                            bearingDeg = bearingDeg,
-                            centerX = centerX,
-                            centerY = centerY,
-                            radiusPx = radiusPx
-                        )
-                        if (pt.zDepth > 0f) {
-                            val cur = Offset(pt.screenX, pt.screenY)
-                            prev?.let { drawLine(gridColor, it, cur, strokeWidth = 1.2f) }
-                            prev = cur
-                        } else {
-                            prev = null
-                        }
-                    }
-                }
-                // Draw 3D longitude meridians
-                for (lon in -180 until 180 step 30) {
-                    var prev: Offset? = null
-                    for (lat in -80..80 step 8) {
-                        val pt = MapGlobeMath.projectLatLonToGlobe(
-                            latDeg = lat.toDouble(),
-                            lonDeg = lon.toDouble(),
-                            centerLatDeg = centerLat,
-                            centerLonDeg = centerLon,
-                            bearingDeg = bearingDeg,
-                            centerX = centerX,
-                            centerY = centerY,
-                            radiusPx = radiusPx
-                        )
-                        if (pt.zDepth > 0f) {
-                            val cur = Offset(pt.screenX, pt.screenY)
-                            prev?.let { drawLine(gridColor, it, cur, strokeWidth = 1.2f) }
-                            prev = cur
-                        } else {
-                            prev = null
+                if (earthBitmap != null && !earthBitmap.isRecycled) {
+                    // Project only the front-facing hemisphere around (centerLat, centerLon) via exact
+                    // inverse orthographic sampling so continents render crisply with zero back-side foldover!
+                    val texW = earthBitmap.width
+                    val texH = earthBitmap.height
+                    val step = 12
+                    val cols = (radiusPx * 2f / step).toInt().coerceIn(24, 64)
+                    val rows = cols
+                    val cellW = (radiusPx * 2f) / cols
+                    val cellH = (radiusPx * 2f) / rows
+                    val phi0 = Math.toRadians(MapGlobeMath.clampLatitude(centerLat))
+                    val lam0 = Math.toRadians(MapGlobeMath.normalizeLongitude(centerLon))
+                    val beta = Math.toRadians(bearingDeg)
+                    val cosPhi0 = cos(phi0)
+                    val sinPhi0 = sin(phi0)
+                    val cosB = cos(beta)
+                    val sinB = sin(beta)
+                    for (ry in 0 until rows) {
+                        val sy = centerY - radiusPx + (ry + 0.5f) * cellH
+                        val dy = -(sy - centerY) / radiusPx.coerceAtLeast(1f)
+                        for (rx in 0 until cols) {
+                            val sx = centerX - radiusPx + (rx + 0.5f) * cellW
+                            val dx = (sx - centerX) / radiusPx.coerceAtLeast(1f)
+                            val r2 = dx * dx + dy * dy
+                            if (r2 >= 1f) continue
+                            val z2 = kotlin.math.sqrt((1f - r2).coerceAtLeast(0f)).toDouble()
+                            val x1 = dx * cosB + dy * sinB
+                            val y1 = -dx * sinB + dy * cosB
+                            val y0 = y1 * cosPhi0 + z2 * sinPhi0
+                            val z0 = -y1 * sinPhi0 + z2 * cosPhi0
+                            val lat = kotlin.math.asin(y0.coerceIn(-1.0, 1.0))
+                            val lon = lam0 + kotlin.math.atan2(x1, z0)
+                            val u = (((lon / (2.0 * PI)) + 0.5) % 1.0 + 1.0) % 1.0
+                            val v = (0.5 - lat / PI).coerceIn(0.0, 0.999)
+                            val pxColor = earthBitmap.getPixel(
+                                (u * texW).toInt().coerceIn(0, texW - 1),
+                                (v * texH).toInt().coerceIn(0, texH - 1)
+                            )
+                            drawRect(
+                                color = Color(pxColor),
+                                topLeft = Offset(sx - cellW * 0.55f, sy - cellH * 0.55f),
+                                size = androidx.compose.ui.geometry.Size(cellW * 1.15f, cellH * 1.15f),
+                                alpha = globeAlpha
+                            )
                         }
                     }
                 }
             }
-            // Inner atmospheric rim
             drawCircle(
-                color = Color(0xFF55A2FF).copy(alpha = 0.42f * globeAlpha),
+                color = Color(0xFF5AA6FF).copy(alpha = (if (isDarkStyle) 0.42f else 0.28f) * globeAlpha),
                 radius = radiusPx - 1.5f,
                 center = Offset(centerX, centerY),
                 style = Stroke(width = 3f)
@@ -664,261 +906,18 @@ internal fun Interactive3DEarthGlobeLayer(
 }
 
 /**
- * Snapchat-style one-handed vertical side-edge zoom rail shared by both [SamsungPhotoMap] and
- * [PhotoLocationMiniMap]:
- *  - Swipe **UP** along the right side to smoothly zoom **IN** to street level.
- *  - Swipe **DOWN** along the right side to smoothly zoom **OUT** into the spinning **3D Globe**.
- *  - Tapping the top `+` or bottom `-`/Globe cap steps zoom smoothly for quick one-tap adjustments.
- *  - Applies [Modifier.systemGestureExclusion] + parent scroll disallow so Android system back
- *    gestures and bottom-sheet vertical scrolling never hijack the thumb swipe!
+ * Non-touch-consuming system back-gesture exclusion strip along the full right edge of the map so
+ * Android's edge-back gesture never steals Snapchat's hidden full-side swipe-to-zoom!
  */
 @Composable
-internal fun SnapchatSideZoomControl(
-    currentZoom: Double,
-    onZoomChange: (Double) -> Unit,
-    onStepZoom: (delta: Double) -> Unit,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false,
-    minZoom: Double = MapGlobeMath.MIN_ZOOM,
-    maxZoom: Double = MapGlobeMath.MAX_ZOOM,
-    onDragStart: (() -> Unit)? = null
+internal fun HiddenRightEdgeSystemGestureExclusion(
+    edgeWidth: Dp,
+    modifier: Modifier = Modifier
 ) {
-    val density = LocalDensity.current
-    val haptic = LocalHapticFeedback.current
-    val hostView = LocalView.current
-
-    var isDragging by remember { mutableStateOf(false) }
-    var showFeedbackBadge by remember { mutableStateOf(false) }
-    var lastHapticZoom by remember { mutableFloatStateOf(currentZoom.toFloat()) }
-
-    val latestZoom by rememberUpdatedState(currentZoom)
-    val latestOnZoomChange by rememberUpdatedState(onZoomChange)
-    val latestOnStepZoom by rememberUpdatedState(onStepZoom)
-    val latestOnDragStart by rememberUpdatedState(onDragStart)
-
-    LaunchedEffect(isDragging) {
-        if (isDragging) {
-            showFeedbackBadge = true
-        } else if (showFeedbackBadge) {
-            delay(520L)
-            showFeedbackBadge = false
-        }
-    }
-
-    val isGlobe = MapGlobeMath.isGlobeInteractive(currentZoom)
-    val normalized = MapGlobeMath.zoomToNormalized(currentZoom, minZoom, maxZoom)
-    val smoothNorm by animateFloatAsState(
-        targetValue = normalized,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 750f),
-        label = "edgeZoomThumbNorm"
-    )
-
-    val railHeight: Dp = if (compact) 118.dp else 188.dp
-    val visualWidth by animateDpAsState(
-        targetValue = when {
-            isDragging -> if (compact) 34.dp else 38.dp
-            compact -> 30.dp
-            else -> 28.dp
-        },
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 560f),
-        label = "edgeZoomWidth"
-    )
-    val trackSpanPx = with(density) { (railHeight - 40.dp).toPx() }.coerceAtLeast(64f)
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Box(
         modifier = modifier
-    ) {
-        // Floating live zoom / "3D Globe" pill shown cleanly beside the thumb while dragging
-        AnimatedVisibility(
-            visible = showFeedbackBadge,
-            enter = fadeIn(),
-            exit = fadeOut()
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .shadow(6.dp, RoundedCornerShape(14.dp))
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        if (isGlobe) Color(0xEB15305C) else Color(0xE6181A20)
-                    )
-                    .border(
-                        width = 0.8.dp,
-                        color = if (isGlobe) Color(0xFF4DA3FF).copy(alpha = 0.7f) else Color.White.copy(alpha = 0.18f),
-                        shape = RoundedCornerShape(14.dp)
-                    )
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
-            ) {
-                if (isGlobe) {
-                    Icon(
-                        imageVector = Icons.Rounded.Public,
-                        contentDescription = null,
-                        tint = Color(0xFF66B2FF),
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-                Text(
-                    text = if (isGlobe) "3D Globe" else "${"%.1f".format(java.util.Locale.US, currentZoom)}z",
-                    color = Color.White,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-
-        // Generous right-edge touch zone with system back-gesture exclusion
-        Box(
-            contentAlignment = Alignment.CenterEnd,
-            modifier = Modifier
-                .width(if (compact) 40.dp else 44.dp)
-                .height(railHeight)
-                .systemGestureExclusion()
-                .pointerInput(compact, minZoom, maxZoom, trackSpanPx) {
-                    val dragSlopPx = 5.dp.toPx()
-                    val fullHeightPx = size.height.toFloat().coerceAtLeast(1f)
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        hostView.parent?.requestDisallowInterceptTouchEvent(true)
-                        var accumY = 0f
-                        var startedDrag = false
-                        var workingZoom = latestZoom
-                        lastHapticZoom = workingZoom.toFloat()
-                        try {
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                if (!change.pressed) break
-                                hostView.parent?.requestDisallowInterceptTouchEvent(true)
-                                val dy = change.position.y - change.previousPosition.y
-                                accumY += dy
-                                if (!startedDrag && abs(accumY) >= dragSlopPx) {
-                                    startedDrag = true
-                                    isDragging = true
-                                    latestOnDragStart?.invoke()
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    val prev = workingZoom
-                                    workingZoom = MapGlobeMath.applyEdgeSwipeZoom(
-                                        currentZoom = workingZoom,
-                                        dragDyPx = accumY,
-                                        trackSpanPx = trackSpanPx,
-                                        zoomLevelsPerFullTrack = if (compact) 13.0 else 12.0,
-                                        minZoom = minZoom,
-                                        maxZoom = maxZoom
-                                    )
-                                    if (MapGlobeMath.crossedGlobeBoundary(prev, workingZoom)) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    }
-                                    latestOnZoomChange(workingZoom)
-                                    change.consume()
-                                } else if (startedDrag && abs(dy) > 0.01f) {
-                                    val prev = workingZoom
-                                    workingZoom = MapGlobeMath.applyEdgeSwipeZoom(
-                                        currentZoom = workingZoom,
-                                        dragDyPx = dy,
-                                        trackSpanPx = trackSpanPx,
-                                        zoomLevelsPerFullTrack = if (compact) 13.0 else 12.0,
-                                        minZoom = minZoom,
-                                        maxZoom = maxZoom
-                                    )
-                                    if (MapGlobeMath.crossedGlobeBoundary(prev, workingZoom)) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        lastHapticZoom = workingZoom.toFloat()
-                                    } else if (abs(workingZoom.toFloat() - lastHapticZoom) >= 2.2f) {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        lastHapticZoom = workingZoom.toFloat()
-                                    }
-                                    latestOnZoomChange(workingZoom)
-                                    change.consume()
-                                }
-                            }
-                            if (!startedDrag) {
-                                // Clean single tap on top half -> zoom in, bottom half -> zoom out (towards 3D Globe!)
-                                latestOnDragStart?.invoke()
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                val tapY = down.position.y
-                                val step = if (tapY < fullHeightPx * 0.5f) 1.35 else -1.35
-                                latestOnStepZoom(step)
-                                showFeedbackBadge = true
-                            }
-                        } finally {
-                            isDragging = false
-                        }
-                    }
-                }
-        ) {
-            // Frosted vertical pill track with live gradient fill & glowing thumb indicator
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier
-                    .width(visualWidth)
-                    .fillMaxHeight()
-                    .shadow(if (isDragging) 8.dp else 4.dp, RoundedCornerShape(20.dp))
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(
-                        if (isDragging) Color(0xEB151821) else Color(0xCC181A20)
-                    )
-                    .border(
-                        width = if (isDragging) 1.dp else 0.7.dp,
-                        color = if (isGlobe) Color(0xFF4DA3FF).copy(alpha = 0.65f)
-                        else Color.White.copy(alpha = if (isDragging) 0.28f else 0.16f),
-                        shape = RoundedCornerShape(20.dp)
-                    )
-                    .padding(vertical = if (compact) 6.dp else 8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "Swipe up to zoom in",
-                    tint = Color.White.copy(alpha = if (isDragging) 0.96f else 0.80f),
-                    modifier = Modifier.size(if (compact) 14.dp else 15.dp)
-                )
-
-                // Live vertical zoom slider rail
-                Box(
-                    contentAlignment = Alignment.BottomCenter,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(vertical = if (compact) 4.dp else 6.dp)
-                        .width(if (isDragging) 5.dp else 3.5.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.18f))
-                ) {
-                    val fillFraction = smoothNorm.coerceIn(0.04f, 1f)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .fillMaxHeight(fillFraction)
-                            .clip(CircleShape)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color(0xFF66B2FF),
-                                        Color(0xFF2B7CFF)
-                                    )
-                                )
-                            )
-                    )
-                    // Subtle thumb dot right at the live fill tip
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val thumbY = size.height * (1f - smoothNorm)
-                        drawCircle(
-                            color = Color.White,
-                            radius = if (isDragging) 5.dp.toPx() else 3.5.dp.toPx(),
-                            center = Offset(size.width * 0.5f, thumbY.coerceIn(3f, size.height - 3f))
-                        )
-                    }
-                }
-
-                Icon(
-                    imageVector = if (isGlobe) Icons.Rounded.Public else Icons.Rounded.Remove,
-                    contentDescription = "Swipe down to zoom out to 3D globe",
-                    tint = if (isGlobe) Color(0xFF66B2FF) else Color.White.copy(alpha = if (isDragging) 0.96f else 0.80f),
-                    modifier = Modifier.size(if (compact) 14.dp else 15.dp)
-                )
-            }
-        }
-    }
+            .fillMaxHeight()
+            .width(edgeWidth)
+            .systemGestureExclusion()
+    )
 }

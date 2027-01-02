@@ -19,7 +19,9 @@ import com.luminagallery.drive.domain.model.SidebarAlbumNode
 import com.luminagallery.drive.ui.components.AlbumCoverMorphInfo
 import com.luminagallery.drive.ui.components.AlbumTransitionOriginTracker
 import com.luminagallery.drive.ui.components.BackNavigationGuard
+import com.luminagallery.drive.ui.components.EARTH_GLOBE_AGSL_SHADER
 import com.luminagallery.drive.ui.components.EdgeBackTouchGuardState
+import com.luminagallery.drive.ui.components.HiddenRightEdgeZoomTracker
 import com.luminagallery.drive.ui.components.HyperOsDepthStackMath
 import com.luminagallery.drive.ui.components.LuminaControlMath
 import com.luminagallery.drive.ui.components.LuminaStaggerMath
@@ -1516,5 +1518,73 @@ class MotionPolishTest {
         assertTrue("Swiping DOWN must zoom OUT into 3D Globe mode", zoomedOut < MapGlobeMath.GLOBE_INTERACTIVE_ZOOM)
         assertEquals(MapGlobeMath.MAX_ZOOM, MapGlobeMath.applyEdgeSwipeZoom(17.0, -500f, 300f), 1e-6)
         assertEquals(MapGlobeMath.MIN_ZOOM, MapGlobeMath.applyEdgeSwipeZoom(1.0, 500f, 300f), 1e-6)
+
+        // 6. Latitude-aware Mercator handoff radius at 52.1°N (Netherlands) matches Web Mercator scale!
+        val rNl = MapGlobeMath.computeGlobeRadiusPx(
+            zoom = MapGlobeMath.GLOBE_INTERACTIVE_ZOOM,
+            viewportWidthPx = 1080f,
+            viewportHeightPx = 2000f,
+            density = 3f,
+            centerLatDeg = 52.1
+        )
+        val mercWorldPx = 512.0 * 3.0 * Math.pow(2.0, MapGlobeMath.GLOBE_INTERACTIVE_ZOOM)
+        val expectedOneDegLonPx = mercWorldPx / 360.0
+        val p0 = MapGlobeMath.projectLatLonToGlobe(52.1, 5.3, 52.1, 5.3, 0.0, 540f, 1000f, rNl)
+        val pEast = MapGlobeMath.projectLatLonToGlobe(52.1, 6.3, 52.1, 5.3, 0.0, 540f, 1000f, rNl)
+        val actualOneDegLonPx = (pEast.screenX - p0.screenX).toDouble()
+        assertEquals(
+            "1 deg East on 3D globe at 52.1°N handoff must match flat Web Mercator pixel width",
+            expectedOneDegLonPx,
+            actualOneDegLonPx,
+            expectedOneDegLonPx * 0.02
+        )
+
+        // 7. AGSL RuntimeShader syntax guard: NEVER allow invalid SkSL `h` float literal suffixes (e.g. `1.0h`)
+        assertFalse(
+            "AGSL shader must not contain invalid SkSL 'h' float suffixes",
+            Regex("""\b\d+\.\d+h\b""").containsMatchIn(EARTH_GLOBE_AGSL_SHADER)
+        )
+        assertTrue(
+            "AGSL shader must bind live OpenFreeMap vector TextureView sampler",
+            EARTH_GLOBE_AGSL_SHADER.contains("uniform shader liveMapTex;") &&
+                EARTH_GLOBE_AGSL_SHADER.contains("uniform float capWorldPx;")
+        )
+
+        // 8. Hidden full-right-edge Snapchat vertical swipe-to-zoom state machine
+        val tracker = HiddenRightEdgeZoomTracker()
+        val vw = 1080f
+        val vh = 2200f
+        val edgeW = 114f
+        val slop = 18f
+
+        // Works across the ENTIRE right side (top, middle, AND bottom!)
+        for (startY in listOf(40f, 1100f, 2140f)) {
+            assertTrue("Right edge at y=$startY must arm tracker", tracker.onDown(vw - 20f, startY, vw, edgeW, 8.0))
+            val out = tracker.onMove(vw - 18f, startY + 260f, vh, slop)
+            assertTrue("Vertical swipe down along full right edge at y=$startY must lock & zoom out", out.consumed && out.justLocked && (out.nextZoom ?: 99.0) < 8.0)
+            assertTrue("Releasing locked edge swipe must consume UP", tracker.onUp())
+        }
+
+        // Swiping DOWN continuously from zoom 6 -> 0 enters 3D Globe cleanly
+        tracker.onDown(vw - 15f, 300f, vw, edgeW, 5.0)
+        val step1 = tracker.onMove(vw - 15f, 550f, vh, slop)
+        assertTrue(step1.consumed && step1.justLocked)
+        val step2 = tracker.onMove(vw - 15f, 1250f, vh, slop)
+        assertTrue("Continuous swipe down must zoom all the way into 3D Globe", (step2.nextZoom ?: 99.0) < MapGlobeMath.GLOBE_FULL_ZOOM)
+        tracker.onUp()
+
+        // Horizontal pan from the right edge must NOT be hijacked!
+        assertTrue(tracker.onDown(vw - 15f, 900f, vw, edgeW, 8.0))
+        val horiz = tracker.onMove(vw - 85f, 905f, vh, slop)
+        assertFalse("Horizontal drag from right edge must pass through to map pan", horiz.consumed)
+        assertFalse("Horizontal drag must disarm edge zoom", tracker.armed)
+        assertFalse("Release after horizontal drag must not consume UP", tracker.onUp())
+
+        // Single tap on the right edge (e.g. tapping a photo pin) must NOT be consumed!
+        assertTrue(tracker.onDown(vw - 25f, 900f, vw, edgeW, 8.0))
+        assertFalse("Tap release on right edge must pass through to pin hit-test", tracker.onUp())
+
+        // Center-screen drag must never arm right-edge zoom
+        assertFalse(tracker.onDown(540f, 900f, vw, edgeW, 8.0))
     }
 }
