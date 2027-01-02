@@ -24,6 +24,7 @@ import com.luminagallery.drive.ui.components.HyperOsDepthStackMath
 import com.luminagallery.drive.ui.components.LuminaControlMath
 import com.luminagallery.drive.ui.components.LuminaStaggerMath
 import com.luminagallery.drive.ui.components.LuminaStaggerState
+import com.luminagallery.drive.ui.components.MapGlobeMath
 import com.luminagallery.drive.ui.components.MapPhotoCluster
 import com.luminagallery.drive.ui.components.MapPinHitTest
 import com.luminagallery.drive.ui.components.OneUiMotion
@@ -1446,5 +1447,74 @@ class MotionPolishTest {
         assertEquals(false, savedEmpty)
         val restoredEmpty = saver.restore(savedEmpty!!)!!
         assertTrue(restoredEmpty.claimEntrance(key = "p1", index = 0, maxAnimatedIndex = 11, nowUptimeMs = 4_000L))
+    }
+
+    @Test
+    fun mapGlobeMath_projectsFrontAndBackHemispheresRotatesBearingAndHandlesEdgeSwipeZoom() {
+        // 1. Flat <-> 3D Globe blend curve and interactive threshold
+        assertEquals(0f, MapGlobeMath.globeBlend(5.0), 1e-4f)
+        assertEquals(0f, MapGlobeMath.globeBlend(MapGlobeMath.GLOBE_ENTER_ZOOM), 1e-4f)
+        assertTrue(MapGlobeMath.globeBlend(3.0) in 0.45f..0.55f)
+        assertEquals(1f, MapGlobeMath.globeBlend(MapGlobeMath.GLOBE_FULL_ZOOM), 1e-4f)
+        assertEquals(1f, MapGlobeMath.globeBlend(0.0), 1e-4f)
+        assertFalse(MapGlobeMath.isGlobeInteractive(3.5))
+        assertTrue(MapGlobeMath.isGlobeInteractive(3.0))
+        assertTrue(MapGlobeMath.crossedGlobeBoundary(3.4, 3.0))
+        assertFalse(MapGlobeMath.crossedGlobeBoundary(5.0, 4.0))
+
+        // 2. Sphere radius fits both fullscreen (1080x2000) and compact Photo Details mini-map (1000x588) at zoom 0
+        val fullR0 = MapGlobeMath.computeGlobeRadiusPx(0.0, 1080f, 2000f, density = 3f)
+        val miniR0 = MapGlobeMath.computeGlobeRadiusPx(0.0, 1000f, 588f, density = 3f)
+        assertTrue("Fullscreen zoom-0 planet must fit with outer space margin", fullR0 in 400f..480f)
+        assertTrue("Mini-map zoom-0 planet must fit inside 196dp height with outer halo", miniR0 in 210f..260f)
+        val fullR3 = MapGlobeMath.computeGlobeRadiusPx(3.15, 1080f, 2000f, density = 3f)
+        assertTrue("Zooming in must smoothly grow globe radius toward Mercator handoff", fullR3 > fullR0 * 2.0f)
+
+        // 3. Exact orthographic 3D projection: center -> screen center, north -> up, east -> right, antipode -> culled
+        val cx = 500f
+        val cy = 500f
+        val r = 300f
+        val centerPt = MapGlobeMath.projectLatLonToGlobe(52.37, 4.89, 52.37, 4.89, 0.0, cx, cy, r)
+        assertEquals(cx, centerPt.screenX, 0.05f)
+        assertEquals(cy, centerPt.screenY, 0.05f)
+        assertEquals(1f, centerPt.zDepth, 1e-4f)
+        assertTrue(centerPt.isVisible)
+
+        val northPt = MapGlobeMath.projectLatLonToGlobe(62.37, 4.89, 52.37, 4.89, 0.0, cx, cy, r)
+        assertTrue("Point north of center must project above centerY", northPt.screenY < cy - 20f && northPt.isVisible)
+        val eastPt = MapGlobeMath.projectLatLonToGlobe(52.37, 24.89, 52.37, 4.89, 0.0, cx, cy, r)
+        assertTrue("Point east of center must project right of centerX", eastPt.screenX > cx + 20f && eastPt.isVisible)
+
+        // Antipode on back hemisphere must be hidden
+        val backPt = MapGlobeMath.projectLatLonToGlobe(-52.37, -175.11, 52.37, 4.89, 0.0, cx, cy, r)
+        assertFalse("Antipode on far side of planet must be hidden", backPt.isVisible)
+        assertTrue(backPt.zDepth < -0.9f)
+
+        // Clockwise 90-deg bearing (camera facing East): North rotates left (-X), East rotates up (-Y)
+        val northAt90 = MapGlobeMath.projectLatLonToGlobe(10.0, 0.0, 0.0, 0.0, 90.0, cx, cy, r)
+        assertTrue("At +90 deg bearing, North must rotate left", northAt90.screenX < cx - 30f)
+        assertEquals(cy, northAt90.screenY, 0.5f)
+        val eastAt90 = MapGlobeMath.projectLatLonToGlobe(0.0, 10.0, 0.0, 0.0, 90.0, cx, cy, r)
+        assertTrue("At +90 deg bearing, East must rotate up", eastAt90.screenY < cy - 30f)
+        assertEquals(cx, eastAt90.screenX, 0.5f)
+
+        // 4. 1-finger globe drag: dragging right moves center west, dragging down moves center north, wraps +-180
+        val (latAfterRight, lonAfterRight) = MapGlobeMath.applyGlobeDrag(0.0, 0.0, 0.0, dragDxPx = 100f, dragDyPx = 0f, radiusPx = 300f)
+        assertEquals(0.0, latAfterRight, 1e-3)
+        assertTrue("Dragging finger right must spin globe right (center moves west)", lonAfterRight < -10.0)
+
+        val (latAfterDown, _) = MapGlobeMath.applyGlobeDrag(0.0, 0.0, 0.0, dragDxPx = 0f, dragDyPx = 100f, radiusPx = 300f)
+        assertTrue("Dragging finger down must pull northern hemisphere down (center moves north)", latAfterDown > 10.0)
+
+        val (_, wrappedLon) = MapGlobeMath.applyGlobeDrag(0.0, 175.0, 0.0, dragDxPx = -120f, dragDyPx = 0f, radiusPx = 300f)
+        assertTrue("Longitude must wrap seamlessly across antimeridian into [-180, 180]", wrappedLon in -180.0..180.0 && wrappedLon < -150.0)
+
+        // 5. Snapchat-style vertical side-edge swipe-to-zoom: UP zooms IN, DOWN zooms OUT into 3D Globe, clamped cleanly
+        val zoomedIn = MapGlobeMath.applyEdgeSwipeZoom(currentZoom = 6.0, dragDyPx = -100f, trackSpanPx = 300f)
+        assertTrue("Swiping UP must zoom IN", zoomedIn > 9.0)
+        val zoomedOut = MapGlobeMath.applyEdgeSwipeZoom(currentZoom = 6.0, dragDyPx = 150f, trackSpanPx = 300f)
+        assertTrue("Swiping DOWN must zoom OUT into 3D Globe mode", zoomedOut < MapGlobeMath.GLOBE_INTERACTIVE_ZOOM)
+        assertEquals(MapGlobeMath.MAX_ZOOM, MapGlobeMath.applyEdgeSwipeZoom(17.0, -500f, 300f), 1e-6)
+        assertEquals(MapGlobeMath.MIN_ZOOM, MapGlobeMath.applyEdgeSwipeZoom(1.0, 500f, 300f), 1e-6)
     }
 }
