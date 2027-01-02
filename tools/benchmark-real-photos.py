@@ -945,6 +945,205 @@ def main() -> int:
             record(f"Multi/Mirror recall ({fn})", ok,
                    f"yoloP={len(persons)} combinedFaces={len(faces)} minExpected={min_f}", st)
 
+    # ── 10. v2.10.32 E2E: Sideways couple selfie (EXACT tile + YuNet + shared YOLO + upright SigLIP-2 + AdaFace)
+    #         + Tap-anywhere-to-scan-missed 11 non-face negative controls ─────────
+    p_couple_e2e = find_photo("media_1798805609740_d2e7cd00.jpg", search_dirs)
+    sig_txt_p = flagship / "siglip2_base_256_text_int8.onnx"
+    sig_vis_p = flagship / "siglip2_base_256_vision_int8.onnx"
+    sig_tok_p = flagship / "siglip2_tokenizer.model"
+    ada_p = flagship / "adaface_ir_101_fp16.onnx"
+    if p_couple_e2e and sig_txt_p.is_file() and sig_vis_p.is_file() and sig_tok_p.is_file() and ada_p.is_file():
+        import re, struct, unicodedata
+
+        def _load_sp_10(path: Path):
+            data = path.read_bytes(); n = len(data); pos = 0
+            def rv(end):
+                nonlocal pos; res = 0; sh = 0
+                while pos < end:
+                    b = data[pos]; pos += 1; res |= (b & 0x7F) << sh
+                    if not (b & 0x80): return res
+                    sh += 7
+                return res
+            p2id, p2sc, byte_ids, idx = {}, {}, [3] * 256, 0
+            while pos < n:
+                tag = rv(n); f = tag >> 3; wt = tag & 7
+                if wt == 2:
+                    ln = rv(n); end = pos + ln
+                    if f == 1:
+                        piece, score, ptype = "", 0.0, 1
+                        while pos < end:
+                            pt = rv(end); pf = pt >> 3; pw = pt & 7
+                            if pf == 1 and pw == 2:
+                                pl = rv(end); piece = data[pos:pos + pl].decode("utf-8", "replace"); pos += pl
+                            elif pf == 2 and pw == 5:
+                                score = struct.unpack_from("<f", data, pos)[0]; pos += 4
+                            elif pf == 3 and pw == 0: ptype = rv(end)
+                            elif pw == 0: rv(end)
+                            elif pw == 1: pos += 8
+                            elif pw == 2: pos += rv(end)
+                            elif pw == 5: pos += 4
+                            else: pos = end
+                        p2id[piece] = idx; p2sc[piece] = score
+                        if ptype == 6 and len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
+                            byte_ids[int(piece[3:5], 16)] = idx
+                        idx += 1
+                    pos = end
+                elif wt == 0: rv(n)
+                elif wt == 1: pos += 8
+                elif wt == 5: pos += 4
+                else: break
+            return p2id, p2sc, byte_ids
+
+        _p2id, _p2sc, _byte_ids = _load_sp_10(sig_tok_p)
+        _txt_s = make_ort_session(sig_txt_p)
+        _vis_s = make_ort_session(sig_vis_p)
+        _tin = _txt_s.get_inputs()[0].name; _vin = _vis_s.get_inputs()[0].name
+
+        def _u10(v): return v / max(1e-8, float(np.linalg.norm(v)))
+        def _tok10(text: str):
+            t = text.strip()
+            if not t.endswith("."): t += "."
+            cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFC", t).strip().lower())
+            ids = [0] * 64; syms = list(cleaned.replace(" ", "\u2581"))
+            while len(syms) > 1:
+                bs, bi = -1e30, -1
+                for i in range(len(syms) - 1):
+                    sc = _p2sc.get(syms[i] + syms[i + 1])
+                    if sc is not None and sc > bs: bs, bi = sc, i
+                if bi < 0: break
+                syms[bi] += syms[bi + 1]; syms.pop(bi + 1)
+            pos = 0
+            for s in syms:
+                if pos >= 63: break
+                tid = _p2id.get(s)
+                if tid is not None: ids[pos] = tid; pos += 1
+                else:
+                    for b in s.encode("utf-8"):
+                        if pos >= 63: break
+                        ids[pos] = _byte_ids[b]; pos += 1
+            ids[min(pos, 63)] = 1
+            return ids
+
+        def _et10(prompts):
+            ids = np.array([_tok10(x) for x in prompts], dtype=np.int64)
+            return [_u10(v) for v in _txt_s.run(["pooler_output"], {_tin: ids})[0].astype(np.float32)]
+
+        def _lse10(vec, subs, g=28.0):
+            cs = [float(vec @ s) for s in subs]; m = max(cs)
+            return m + math.log(sum(math.exp((c - m) * g) for c in cs) / len(cs)) / g
+
+        def _enc10(im_src: Image.Image, box, pad_m=1.15, roll_pil=0.0):
+            w, h = im_src.size
+            cx = (box[0] + box[2]) * 0.5 * w; cy = (box[1] + box[3]) * 0.5 * h
+            half = max((box[2] - box[0]) * w, (box[3] - box[1]) * h) * 0.5 * pad_m
+            if abs(roll_pil) >= 25.0:
+                hr = half * 1.45
+                patch = im_src.crop((max(0, int(cx - hr)), max(0, int(cy - hr)), min(w, int(cx + hr)), min(h, int(cy + hr))))
+                patch = patch.rotate(roll_pil, resample=Image.Resampling.BILINEAR, expand=False)
+                pw, ph = patch.size; ch = max(8, int(min(pw, ph) / 1.45))
+                crop = patch.crop(((pw - ch) // 2, (ph - ch) // 2, (pw + ch) // 2, (ph + ch) // 2))
+            else:
+                crop = im_src.crop((max(0, int(cx - half)), max(0, int(cy - half)), min(w, int(cx + half)), min(h, int(cy + half))))
+            sq = crop.resize((256, 256), Image.Resampling.BILINEAR)
+            blob = np.ascontiguousarray(((np.asarray(sq, dtype=np.float32) / 127.5) - 1.0).transpose(2, 0, 1)[None], dtype=np.float32)
+            return _u10(_vis_s.run(["pooler_output"], {_vin: blob})[0][0].astype(np.float32))
+
+        _fj_specs = [
+            ["this is a photo of a real living human person", "this is a photo of a candid portrait of a real person", "this is a photo of a real living man, woman, or child"],
+            ["this is a photo of a painted illustration or fantasy book cover artwork", "this is a photo of a comic book drawing or oil painting portrait"],
+            ["this is a photo of a retail storefront window display poster of a model", "this is a photo of a printed advertisement poster or billboard inside a shop window", "this is a photo of a framed poster, magazine cover, or advertisement display on a wall"],
+            ["this is a photo of a television screen displaying a broadcast", "this is a photo of a smartphone screenshot of instagram, twitter, youtube, or a social media meme post", "this is a photo of a computer monitor, laptop screen, or tablet screen displaying a photo"],
+            ["this is a photo of a bronze bust, stone statue, or marble sculpture", "this is a photo of a carved museum monument sculpture"],
+            ["this is a photo of a plastic doll or porcelain toy figurine", "this is a photo of a retail store mannequin or wax museum figure"],
+            ["this is a photo of a monkey, ape, chimpanzee, or langur primate", "this is a photo of a wild monkey in a zoo"],
+            ["this is a photo of a pig, cow, dog, cat, bear, or animal snout", "this is a photo of a farm animal or wild animal head"],
+            ["this is a photo of a cartoon character or anime drawing", "this is a photo of a 3d animated fictional caricature"],
+        ]
+        _fj_subs = [_et10(ps) for ps in _fj_specs]
+        _nfo_subs = _et10([
+            "this is a photo of clothing fabric, a jacket hood, folds of cloth, or inanimate background with no human face",
+            "this is a photo of a finger, hand, ear, object, or blurry texture with no eyes or face",
+        ])
+        _rf_vec = _u10(np.mean(_et10([
+            "a photo of a real human face looking toward the camera with visible eyes, nose, and mouth",
+            "a photo of a person's real face",
+        ]), axis=0))
+        _boh_vec = _u10(np.mean(_et10([
+            "a photo of the back of a person's head covered in hair with no face visible",
+            "a photo of human hair from behind with no eyes, nose, or mouth",
+        ]), axis=0))
+
+        def _eval_face_jury10(im_src, box, roll_pil=0.0):
+            tv = _enc10(im_src, box, 1.15, roll_pil); wv = _enc10(im_src, box, 1.85, roll_pil)
+            ts = [_lse10(tv, subs) for subs in _fj_subs]; ws = [_lse10(wv, subs) for subs in _fj_subs]
+            fused = [0.5 * a + 0.5 * b for a, b in zip(ts, ws)]
+            mx = max([0.042] + fused); exps = [math.exp((s - mx) * 100.0) for s in fused]
+            probs = [e / (math.exp((0.042 - mx) * 100.0) + sum(exps)) for e in exps]
+            nfo = _lse10(tv, _nfo_subs, 28.0)
+            rf = float(tv @ _rf_vec); boh = float(tv @ _boh_vec)
+            return probs[0], ts[0], nfo, (boh >= 0.078 and (boh - rf) >= 0.004)
+
+        # 10A. Full Android E2E on cropped bar couple photo (no black bars)
+        st = time.perf_counter()
+        raw_c = ImageOps.exif_transpose(Image.open(p_couple_e2e)).convert("RGB")
+        arr_c = np.asarray(raw_c); nz_c = np.flatnonzero(arr_c.mean(axis=(1, 2)) > 6.0)
+        im_c = raw_c.crop((0, int(nz_c[0]), raw_c.width, int(nz_c[-1]) + 1)) if nz_c.size else raw_c
+        cw, ch = im_c.size
+        c_persons, _ = yolo.detect(im_c)
+        c_faces = scrfd.detect(im_c, score_thr=0.50)
+        pb = c_persons[0][:4]; pw = pb[2] - pb[0]; ph = pb[3] - pb[1]
+        ht = max(0.0, pb[1] - ph * 0.08); hb = min(1.0, min(pb[3] + ph * 0.06, pb[1] + max(ph * 0.46, min(pw * 0.92, ph * 0.54))))
+        hl = max(0.0, min(1.0, pb[0] + pw * 0.38)); hr = min(1.0, pb[2] + pw * 0.14)
+        tile_exact = im_c.crop((int(hl * cw), int(ht * ch), int(hr * cw), int(hb * ch)))
+        yn_hits = yunet.detect(tile_exact.rotate(-75, expand=True), min_score=0.66)
+        yn_best = max((b[4] for b in yn_hits), default=0.0)
+        guy2_norm = (0.373, 0.386, 0.797, 0.613)
+        # Shared merged couple body check (mirrors SemanticSegmentationEngine.findSharedMergedCouplePersonForFace)
+        shared_yolo_ok = (len(c_persons) == 1 and c_persons[0][4] >= 0.45 and pw >= 0.50 and ph >= 0.35
+                          and (guy2_norm[2] - guy2_norm[0]) >= 0.11 and (ph / (guy2_norm[3] - guy2_norm[1])) <= 6.5
+                          and box_iou(c_faces[0][:4], guy2_norm) < 0.25)
+        g2_real, g2_treal, g2_nfo, g2_boh = _eval_face_jury10(im_c, guy2_norm, roll_pil=-69.5)
+        ok_c = yn_best >= 0.75 and shared_yolo_ok and g2_real >= 0.75 and (g2_nfo < g2_treal) and (not g2_boh)
+        record("Couple selfie E2E (tile+YuNet+sharedYOLO+Jury)", ok_c,
+               f"yn+75={yn_best:.3f} sharedYolo={shared_yolo_ok} realP={g2_real:.3f} nfo-r={g2_nfo-g2_treal:+.4f} boh={g2_boh}", st)
+
+        # 10B. Tap-anywhere-to-scan-missed: 11 non-face negative controls MUST ALL be rejected!
+        st = time.perf_counter()
+        neg_taps = [
+            ("speaker", im_c, (0.78, 0.25), 0.14),
+            ("ceiling", im_c, (0.35, 0.10), 0.14),
+            ("hair_crown", im_c, (0.20, 0.19), 0.14),
+            ("shirt_chest", im_c, (0.58, 0.74), 0.16),
+            ("beer_glass", im_c, (0.22, 0.68), 0.16),
+            ("dark_jacket", im_c, (0.88, 0.56), 0.14),
+            ("shoulder_gap", im_c, (0.48, 0.62), 0.14),
+        ]
+        p_boh_t = find_photo("20250428_155241.jpg", search_dirs)
+        if p_boh_t:
+            im_bt = load_rgb(p_boh_t)
+            neg_taps.append(("back_of_head", im_bt, (0.47, 0.36), 0.14))
+            neg_taps.append(("jacket_torso", im_bt, (0.47, 0.60), 0.14))
+        p_st_t = find_photo("20251219_214850.jpg", search_dirs)
+        if p_st_t:
+            im_st = load_rgb(p_st_t)
+            neg_taps.append(("purple_wall", im_st, (0.20, 0.25), 0.14))
+            neg_taps.append(("dark_audience", im_st, (0.30, 0.75), 0.14))
+        false_accepts = []
+        for nm, im_n, (tx, ty), side in neg_taps:
+            nw_i, nh_i = im_n.size
+            hw_n = side * 0.5; hh_n = side * 0.5 * (nw_i / nh_i)
+            bx = (max(0.0, tx - hw_n), max(0.0, ty - hh_n), min(1.0, tx + hw_n), min(1.0, ty + hh_n))
+            rp, tr, nfo, boh = _eval_face_jury10(im_n, bx, roll_pil=0.0)
+            # Stage 7 gate: must have !boh, rp >= 0.60, tr >= 0.088, nfo <= tr - 0.004
+            stage7_jury_ok = (not boh) and (rp >= 0.60) and (tr >= 0.088) and (nfo <= tr - 0.004)
+            roi_n = im_n.crop((max(0, int((tx - 0.12) * nw_i)), max(0, int((ty - 0.12) * nh_i)),
+                               min(nw_i, int((tx + 0.12) * nw_i)), min(nh_i, int((ty + 0.12) * nh_i))))
+            s16_hits = scrfd.detect(roi_n, score_thr=0.16)
+            if stage7_jury_ok or len(s16_hits) > 0:
+                false_accepts.append(f"{nm}(rp={rp:.2f},boh={boh},n-r={nfo-tr:+.3f},s16={len(s16_hits)})")
+        record("Tap-to-scan non-face negative controls", len(false_accepts) == 0,
+               f"rejected={len(neg_taps)-len(false_accepts)}/{len(neg_taps)} falseAccepts={false_accepts}", st)
+
     passed = sum(1 for r in results if r.passed)
     failed = len(results) - passed
     print("\n" + "=" * 96)

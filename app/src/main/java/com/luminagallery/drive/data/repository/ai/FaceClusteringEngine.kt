@@ -6554,6 +6554,177 @@ object FaceClusteringEngine {
     }
 
     /**
+     * Strict SigLIP-2 Face Jury gate for newly tapped candidates discovered by Stages 1–6 of
+     * "Tap anywhere to scan missed": rejects walls, speakers, shirts, shoulders, backs of heads,
+     * posters, screens, statues, dolls, cartoons, and animals while keeping genuine missed faces
+     * (including rotated sideways faces like leaning couple selfies and heavily bearded/costumed
+     * faces like Sinterklaas) reliably linkable on tap.
+     */
+    internal fun isTapDetectedHumanFaceJuryAllowed(
+        verdictReject: Boolean,
+        realHumanProb: Float,
+        topNonHuman: SubjectVerificationJury.FaceConcept?,
+        isBackOfHeadHair: Boolean,
+        isStrongBackOfHeadHair: Boolean,
+        nonFaceObjectScore: Float,
+        tightRealHumanScore: Float,
+        clearFaceOccProb: Float,
+        isMaskedOrHeavilyOccluded: Boolean,
+        isSigLip2: Boolean,
+        faceMeshConfirmed: Boolean,
+        strongNeuralScore: Float,
+        landmarkCompletenessCount: Int,
+        absEulerY: Float,
+        yoloPersonScore: Float,
+        allowBeardedOrOccludedBypass: Boolean,
+        distinctFacialAnatomyCount: Int
+    ): Boolean {
+        val hardNonPersonConcept = topNonHuman in setOf(
+            SubjectVerificationJury.FaceConcept.POSTER_PRINT,
+            SubjectVerificationJury.FaceConcept.SCREEN,
+            SubjectVerificationJury.FaceConcept.ILLUSTRATION,
+            SubjectVerificationJury.FaceConcept.MONKEY,
+            SubjectVerificationJury.FaceConcept.OTHER_ANIMAL,
+            SubjectVerificationJury.FaceConcept.CARTOON
+        )
+        if (verdictReject && hardNonPersonConcept) return false
+        if (isStrongBackOfHeadHair) return false
+        val clearFrontalOverride = strongNeuralScore >= 0.72f &&
+            landmarkCompletenessCount >= 4 &&
+            absEulerY <= 35f &&
+            (clearFaceOccProb < 0f || clearFaceOccProb >= 0.55f) &&
+            !verdictReject &&
+            realHumanProb >= 0.72f
+        if (isBackOfHeadHair && !clearFrontalOverride) return false
+
+        val strongClearFace = !isMaskedOrHeavilyOccluded &&
+            !verdictReject &&
+            strongNeuralScore >= 0.70f &&
+            landmarkCompletenessCount >= 4 &&
+            realHumanProb >= 0.74f &&
+            (clearFaceOccProb < 0f || clearFaceOccProb >= 0.55f) &&
+            (yoloPersonScore >= 0.40f || faceMeshConfirmed)
+        val nfoPareidolia = SubjectVerificationJury.isNonFaceObjectPareidolia(
+            realHumanCos = tightRealHumanScore,
+            nonFaceObjectCos = nonFaceObjectScore,
+            isSigLip2 = isSigLip2,
+            faceMeshConfirmed = faceMeshConfirmed,
+            isMaskedOrOccluded = isMaskedOrHeavilyOccluded,
+            strongClearFaceCorroborated = strongClearFace
+        )
+        if (nfoPareidolia) {
+            val beardedAnatomyOk = allowBeardedOrOccludedBypass &&
+                !isBackOfHeadHair &&
+                distinctFacialAnatomyCount >= 3 &&
+                realHumanProb >= 0.45f &&
+                (!tightRealHumanScore.isFinite() || !nonFaceObjectScore.isFinite() ||
+                    (nonFaceObjectScore - tightRealHumanScore) <= 0.008f)
+            if (!beardedAnatomyOk) return false
+        }
+        if (verdictReject) {
+            // Only allow non-hard-depiction rejections (e.g. heavily bearded Sinterklaas tagged as
+            // DOLL_MANNEQUIN/CARDBOARD_CUTOUT) when explicit facial anatomy confirms a real face!
+            return allowBeardedOrOccludedBypass &&
+                !hardNonPersonConcept &&
+                !isBackOfHeadHair &&
+                distinctFacialAnatomyCount >= 3 &&
+                realHumanProb >= 0.30f
+        }
+        if (realHumanProb < 0.42f && !faceMeshConfirmed && distinctFacialAnatomyCount < 3) return false
+        return true
+    }
+
+    /**
+     * Strict face-presence gate for Stage 7 Explicit-Tap Person-Head Anchor Fallback:
+     * NEVER fabricates a synthetic `"Person head detected"` box on empty walls, speakers, shirts,
+     * shoulders, chests, beer glasses, jackets, hair crowns, or backs of heads! Only allows Stage 7
+     * when the tapped crop is corroborated as an actual visible human FACE (e.g. a heavily bearded
+     * or costumed face where landmark detectors missed) by BOTH SigLIP-2 Face Jury (clean real-human
+     * win, NOT back-of-head hair, NOT non-face clothing/object) AND independent facial anatomy
+     * (FaceMesh 3D contour OR explicit ML Kit facial features such as Eye/Mouth/Nose/Beard/Face).
+     */
+    internal fun isTapStage7PersonHeadFallbackAllowed(
+        juryAvailable: Boolean,
+        verdictReject: Boolean,
+        realHumanProb: Float,
+        isBackOfHeadHair: Boolean,
+        nonFaceObjectScore: Float,
+        tightRealHumanScore: Float,
+        clearFaceOccProb: Float,
+        isSigLip2: Boolean,
+        faceMeshConfirmed: Boolean,
+        hasExplicitFacialFeatureLabel: Boolean,
+        distinctFacialAnatomyCount: Int
+    ): Boolean {
+        val hasIndependentFaceAnatomy = faceMeshConfirmed ||
+            (hasExplicitFacialFeatureLabel && distinctFacialAnatomyCount >= 2)
+        if (!hasIndependentFaceAnatomy) return false
+        if (!juryAvailable) {
+            // Without SigLIP-2 available, require FaceMesh or strong 3-cue facial anatomy.
+            return faceMeshConfirmed || (hasExplicitFacialFeatureLabel && distinctFacialAnatomyCount >= 3)
+        }
+        if (verdictReject || isBackOfHeadHair) return false
+        if (realHumanProb < 0.60f) return false
+        if (tightRealHumanScore.isFinite() && nonFaceObjectScore.isFinite()) {
+            val minTightReal = if (isSigLip2) 0.088f else 0.215f
+            val minMargin = if (isSigLip2) 0.004f else 0.010f
+            if (tightRealHumanScore < minTightReal) return false
+            if (nonFaceObjectScore > tightRealHumanScore - minMargin) return false
+        }
+        if (clearFaceOccProb in 0f..0.349f && !faceMeshConfirmed && distinctFacialAnatomyCount < 3) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Suppresses random concert/stage audience bystanders without risking any portrait, selfie, or
+     * posed group photo:
+     *  1. In a confirmed stage-performer concert scene (`isStagePerformerSceneCue == true`), blocks
+     *     SRS2 rescue and vetoes small (`relWidth < 0.080`), unposed, unknown, steep side-profile
+     *     spectators (`absEulerY >= 45°`) looking sideways across the audience/stage.
+     *  2. In a crowded live concert shot (`hasStrongConcertMlCue && scenePersonCount >= 5` with a
+     *     performer/face in the upper stage region `centerY <= 0.45`), vetoes bottom-edge-sliced
+     *     spectator heads peeking into the bottom margin (`bottom >= 0.985 && centerY >= 0.86`,
+     *     `roleProb < 0.70`, unknown & non-selfie).
+     */
+    internal fun shouldSuppressConcertStageAudienceBystander(
+        isStagePerformerSceneCue: Boolean,
+        hasStrongConcertMlCue: Boolean,
+        stageSceneMargin: Float?,
+        scenePersonCount: Int,
+        hasUpperStageFace: Boolean,
+        isFrontCameraSelfie: Boolean,
+        isPosedGroupMember: Boolean,
+        isUserAssigned: Boolean,
+        knownCompanionPrior: Float,
+        box: PersonMemoryEngine.FaceBox,
+        absEulerY: Float,
+        roleProb: Float
+    ): Boolean {
+        if (isUserAssigned || isFrontCameraSelfie || knownCompanionPrior >= 0.75f) return false
+        if (isStagePerformerSceneCue &&
+            !isPosedGroupMember &&
+            box.width < 0.080f &&
+            absEulerY >= 45f
+        ) {
+            return true
+        }
+        if (hasStrongConcertMlCue &&
+            (stageSceneMargin == null || stageSceneMargin >= -0.015f) &&
+            scenePersonCount >= 5 &&
+            hasUpperStageFace &&
+            !isPosedGroupMember &&
+            box.bottom >= 0.985f &&
+            box.centerY >= 0.86f &&
+            roleProb in 0f..0.699f
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
      * Validates that a normalized `[0..1]` ML Kit `FaceContour.FACE` silhouette polygon genuinely
      * belongs to [targetBox] (preventing a padded ROI in a cheek-to-cheek couple photo from latching
      * onto the neighboring person's face contour!).

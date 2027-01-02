@@ -3034,6 +3034,97 @@ class SemanticSegmentationEngine(private val context: Context) {
         }
 
         /**
+         * Shared-body fallback for wide merged couple/hug silhouettes (e.g. a wide-angle selfie
+         * where YOLO11-seg merges two leaning/hugging people into ONE giant `person` box):
+         * after strict 1-to-1 [matchFacesToScenePersons] assigns the merged body to partner #1,
+         * partner #2 must NOT drop to `yoloPersonScore = 0f` (which falsely triggers isolated-face
+         * rejection!). Strictly requires a foreground partner-scale face (`width >= 0.11`,
+         * `ph / fh <= 6.5`, strong pixel mask coverage `>= 0.35`, depth-consistent, and spatially
+         * distinct from partner #1) so tiny distant background bystanders peeking over shoulders
+         * NEVER inherit the foreground subject's body!
+         */
+        internal fun findSharedMergedCouplePersonForFace(
+            faceIdx: Int,
+            faceBox: PersonMemoryEngine.FaceBox,
+            persons: List<ScenePerson>,
+            primaryMatches: Map<Int, FacePersonMatch>,
+            allFaceBoxes: Map<Int, PersonMemoryEngine.FaceBox>,
+            depthMap: DepthSubjectEngine.DepthMap? = null,
+            isUpsideDown: Boolean = false
+        ): FacePersonMatch? {
+            if (faceIdx in primaryMatches || !faceBox.isValidBox || persons.isEmpty()) return null
+            val faceW = faceBox.width.coerceAtLeast(1e-4f)
+            val faceH = faceBox.height.coerceAtLeast(1e-4f)
+            if (faceW < 0.11f || faceH < 0.10f) return null
+            val fDepth = depthMap?.scoreFace(faceBox) ?: -1f
+            var best: FacePersonMatch? = null
+            for (p in persons) {
+                val pb = p.box
+                val pw = pb.width.coerceAtLeast(1e-4f)
+                val ph = pb.height.coerceAtLeast(1e-4f)
+                if (p.score < 0.45f || pw < 0.50f || ph < 0.35f) continue
+                if (!faceMatchesPersonHeadZone(faceBox, pb, isUpsideDown)) continue
+                val heightRatio = ph / faceH
+                if (heightRatio > 6.5f) continue
+                val maskCov = p.maskCoverageInBox(faceBox)
+                if (maskCov in 0f..0.349f) continue
+                if (depthMap != null && fDepth in 0f..1f) {
+                    val pDepth = depthMap.estimatePersonDepth(p)
+                    if (pDepth in 0f..1f && abs(fDepth - pDepth) > 0.25f) continue
+                }
+                val ownerEntry = primaryMatches.entries.firstOrNull { it.value.person === p } ?: continue
+                val ownerBox = allFaceBoxes[ownerEntry.key] ?: continue
+                if (PersonMemoryEngine.computeIoU(ownerBox, faceBox) >= 0.25f) continue
+                val centerDist = kotlin.math.hypot(
+                    (ownerBox.centerX - faceBox.centerX).toDouble(),
+                    (ownerBox.centerY - faceBox.centerY).toDouble()
+                ).toFloat()
+                if (centerDist < min(ownerBox.width, faceW) * 0.55f) continue
+                val fit = p.score * (if (maskCov >= 0f) (0.55f + 0.45f * maskCov) else 0.85f)
+                if (best == null || fit > best.fitScore) {
+                    best = FacePersonMatch(person = p, maskCoverage = maskCov, fitScore = fit)
+                }
+            }
+            return best
+        }
+
+        /**
+         * Runs strict 1-to-1 [matchFacesToScenePersons] and then shares wide merged couple/hug
+         * silhouettes with any foreground partner face left unmatched by 1-to-1 exclusivity.
+         */
+        internal fun matchFacesToScenePersonsWithMergedCouples(
+            faceBoxes: Map<Int, PersonMemoryEngine.FaceBox>,
+            persons: List<ScenePerson>,
+            depthMap: DepthSubjectEngine.DepthMap? = null,
+            upsideDownFaceIds: Set<Int> = emptySet()
+        ): Map<Int, FacePersonMatch> {
+            val primary = matchFacesToScenePersons(
+                faceBoxes = faceBoxes,
+                persons = persons,
+                depthMap = depthMap,
+                upsideDownFaceIds = upsideDownFaceIds
+            )
+            if (primary.size >= faceBoxes.size || persons.isEmpty()) return primary
+            val combined = LinkedHashMap<Int, FacePersonMatch>(faceBoxes.size).apply { putAll(primary) }
+            for ((faceIdx, faceBox) in faceBoxes) {
+                if (faceIdx in combined) continue
+                val shared = findSharedMergedCouplePersonForFace(
+                    faceIdx = faceIdx,
+                    faceBox = faceBox,
+                    persons = persons,
+                    primaryMatches = primary,
+                    allFaceBoxes = faceBoxes,
+                    depthMap = depthMap,
+                    isUpsideDown = faceIdx in upsideDownFaceIds
+                )
+                if (shared != null) {
+                    combined[faceIdx] = shared
+                }
+            }
+            return combined
+        }
+
+        /**
          * Returns the normalized body height of the best YOLO11-seg `person` wrapping [faceBox],
          * checking pixel-mask coverage when available and enforcing anatomical face-to-body proportions
          * so tiny distant crowd bystanders peeking behind shoulders never steal foreground heights!
