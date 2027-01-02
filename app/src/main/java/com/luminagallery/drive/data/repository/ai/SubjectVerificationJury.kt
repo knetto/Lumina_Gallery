@@ -761,10 +761,10 @@ internal object SubjectVerificationJury {
      * confirm an indoor cat/dog with zero zoo/wildlife cues, require decisive dual-view agreement
      * (matching breed-mimic rigor) instead of vetoing on a tiny single-view cosine blip!
      */
-    private val INDOOR_CURLED_FUR_MIMIC_LABELS = setOf(
+    internal val INDOOR_CURLED_FUR_MIMIC_LABELS = setOf(
         "Sloth", "Hedgehog", "Beaver", "Wombat", "Skunk", "Otter",
-        "Badger", "Squirrel", "Raccoon", "Coati", "Owl", "Capybara",
-        "Prairie Dog", "Ferret", "Marten", "Weasel", "Mongoose"
+        "Badger", "Squirrel", "Raccoon", "Coati", "Owl", "Koala",
+        "Capybara", "Prairie Dog", "Ferret", "Marten", "Weasel", "Mongoose"
     )
     private val PRIMATE_TAGGER_LABELS = setOf("Monkey", "Lemur", "Gorilla")
 

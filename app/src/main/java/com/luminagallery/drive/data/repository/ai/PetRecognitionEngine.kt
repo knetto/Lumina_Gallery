@@ -594,10 +594,32 @@ object PetRecognitionEngine {
                     analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.03f &&
                     analysis.massOf(AnimalTaxonomy.Group.BIRD) < 0.03f &&
                     analysis.wildCanineOrFoxMass < 0.03f
+                // Container / background-diluted top-down indoor cat (e.g. cat sitting inside a
+                // white perforated laundry basket, sink, or cardboard box where household object
+                // classes like hamper/washer/strainer soak up 60–85% of ImageNet softmax while
+                // domestic CAT still holds >= 75% of all animal mass with zero wildlife cues).
+                val catAnimalShare = if (analysis.animalMass > 1e-4f) catMass / analysis.animalMass else 0f
+                val containerDilutedDominantCleanCat = semanticScore >= 0.75f &&
+                    catMass >= 0.09f &&
+                    catMass >= analysis.runnerUpMass * 4.0f &&
+                    catAnimalShare >= 0.75f &&
+                    bigCatMass < 0.03f &&
+                    analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) < 0.025f &&
+                    analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.025f &&
+                    analysis.massOf(AnimalTaxonomy.Group.BIRD) < 0.025f &&
+                    analysis.wildCanineOrFoxMass < 0.025f &&
+                    analysis.massOf(AnimalTaxonomy.Group.PANDA) < 0.02f &&
+                    analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) < 0.02f &&
+                    analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < 0.02f &&
+                    analysis.massOf(AnimalTaxonomy.Group.REPTILE) < 0.04f &&
+                    analysis.fakeFaceMass < 0.10f &&
+                    (probs.size <= 850 || probs[850] < 0.08f)
                 cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
                     analysis.dominant == AnimalTaxonomy.Group.CAT &&
                     tabbyBleedSafe &&
-                    ((semanticScore >= 0.55f && catMass >= 0.42f) || highYoloDominantCleanCat)
+                    ((semanticScore >= 0.55f && catMass >= 0.42f) ||
+                        highYoloDominantCleanCat ||
+                        containerDilutedDominantCleanCat)
             }
             PetSpecies.DOG -> {
                 val dogMass = analysis.massOf(AnimalTaxonomy.Group.DOG)
@@ -607,10 +629,28 @@ object PetRecognitionEngine {
                     analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) < 0.03f &&
                     analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.03f &&
                     analysis.massOf(AnimalTaxonomy.Group.BIRD) < 0.03f
+                val dogAnimalShare = if (analysis.animalMass > 1e-4f) dogMass / analysis.animalMass else 0f
+                val containerDilutedDominantCleanDog = semanticScore >= 0.75f &&
+                    dogMass >= 0.12f &&
+                    dogMass >= analysis.runnerUpMass * 4.0f &&
+                    dogAnimalShare >= 0.75f &&
+                    analysis.massOf(AnimalTaxonomy.Group.BIG_CAT) < 0.03f &&
+                    analysis.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) < 0.025f &&
+                    analysis.massOf(AnimalTaxonomy.Group.RODENT) < 0.025f &&
+                    analysis.massOf(AnimalTaxonomy.Group.BIRD) < 0.025f &&
+                    analysis.wildCanineOrFoxMass < 0.025f &&
+                    analysis.massOf(AnimalTaxonomy.Group.PANDA) < 0.02f &&
+                    analysis.massOf(AnimalTaxonomy.Group.ELEPHANT) < 0.02f &&
+                    analysis.massOf(AnimalTaxonomy.Group.ZEBRA) < 0.02f &&
+                    analysis.massOf(AnimalTaxonomy.Group.REPTILE) < 0.04f &&
+                    analysis.fakeFaceMass < 0.10f &&
+                    (probs.size <= 850 || probs[850] < 0.08f)
                 cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG &&
                     analysis.dominant == AnimalTaxonomy.Group.DOG &&
                     analysis.wildCanineOrFoxMass < 0.05f &&
-                    ((semanticScore >= 0.55f && dogMass >= 0.45f) || highYoloDominantCleanDog)
+                    ((semanticScore >= 0.55f && dogMass >= 0.45f) ||
+                        highYoloDominantCleanDog ||
+                        containerDilutedDominantCleanDog)
             }
             PetSpecies.RABBIT,
             PetSpecies.GUINEA_PIG,
@@ -1412,7 +1452,11 @@ object PetRecognitionEngine {
             (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
                 semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG) &&
             semanticScore >= 0.78f &&
-            (catMass + dogMass) >= 0.24f &&
+            ((catMass + dogMass) >= 0.24f ||
+                (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT &&
+                    hasStrongDualDetectorPetConfirmation(PetSpecies.CAT, semanticCocoClassId, semanticScore, probs, analysis)) ||
+                (semanticCocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG &&
+                    hasStrongDualDetectorPetConfirmation(PetSpecies.DOG, semanticCocoClassId, semanticScore, probs, analysis))) &&
             bigCatMass < 0.04f &&
             wildCanineMass < 0.04f &&
             bearMass < 0.04f &&

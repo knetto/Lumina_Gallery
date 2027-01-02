@@ -3483,7 +3483,10 @@ internal class SemanticSearchEngine(private val context: Context) {
      * Excludes breed-mimic species (wolf/fox for dogs, lynx/leopard/tiger for cats) so real Huskies,
      * Shibas, Bengals, and Tabbies never falsely flip into `hasLivestockOrZooInScene`!
      */
-    fun hasZooEnclosureOrWildlifeSceneFromBlob(semanticBlob: ByteArray?): Boolean {
+    fun hasZooEnclosureOrWildlifeSceneFromBlob(
+        semanticBlob: ByteArray?,
+        excludeCurledFurMimics: Boolean = false
+    ): Boolean {
         if (!isAvailable || !isSigLip2Active || semanticBlob == null ||
             semanticBlob.size < SemanticEmbeddingCodec.SIGLIP2_EMBEDDING_DIM ||
             semanticBlob.size != embeddingDim
@@ -3496,6 +3499,11 @@ internal class SemanticSearchEngine(private val context: Context) {
         val invNorm = SemanticEmbeddingCodec.computeInt8InvNorm(semanticBlob)
         if (invNorm <= 0f) return false
 
+        val skipWildLabels = if (excludeCurledFurMimics) {
+            WHOLE_SCENE_MIMIC_WILD_LABELS + SubjectVerificationJury.INDOOR_CURLED_FUR_MIMIC_LABELS
+        } else {
+            WHOLE_SCENE_MIMIC_WILD_LABELS
+        }
         var bestDomesticCos = Float.NEGATIVE_INFINITY
         var bestNonMimicWildCos = Float.NEGATIVE_INFINITY
         for ((label, aVec) in animals) {
@@ -3503,7 +3511,7 @@ internal class SemanticSearchEngine(private val context: Context) {
             val cos = (SemanticEmbeddingCodec.dotQueryAgainstInt8(aVec, semanticBlob) * invNorm).coerceIn(-1f, 1f)
             when {
                 label in HOUSEHOLD_PET_TAGGER_LABELS -> if (cos > bestDomesticCos) bestDomesticCos = cos
-                label !in WHOLE_SCENE_MIMIC_WILD_LABELS -> if (cos > bestNonMimicWildCos) bestNonMimicWildCos = cos
+                label !in skipWildLabels -> if (cos > bestNonMimicWildCos) bestNonMimicWildCos = cos
             }
         }
         val wildlifeSceneSpec = cachedSmartSceneVecs?.firstOrNull { it.spec.id == "wildlife" }

@@ -20933,7 +20933,11 @@ class SmartRecognitionManager(
             wholeLynxProb < wholeCatMass * 0.25f &&
             wholeNonLynxBigCat < wholeCatMass * 0.22f
         val effectiveBigCatSceneMass = if (hasStrongYoloDomesticCatOnly) 0f else wholeBigCatMass
-        val hasVisualWildOrLivestockScene = livestockZooAnimals.isNotEmpty() ||
+        val hasZooSceneFromBlobFull = semanticSearchEngine.hasZooEnclosureOrWildlifeSceneFromBlob(sceneSemanticInt8)
+        val hasZooSceneFromBlobHard = if (hasZooSceneFromBlobFull) {
+            semanticSearchEngine.hasZooEnclosureOrWildlifeSceneFromBlob(sceneSemanticInt8, excludeCurledFurMimics = true)
+        } else false
+        val hasBaseVisualWildOrLivestockScene = livestockZooAnimals.isNotEmpty() ||
             (wholeAnimal?.hoofedOrPigMass ?: 0f) >= 0.08f ||
             (wholeAnimal?.pigMass ?: 0f) >= 0.05f ||
             (wholeAnimal?.massOf(AnimalTaxonomy.Group.SMALL_MAMMAL) ?: 0f) >= 0.12f ||
@@ -20941,8 +20945,9 @@ class SmartRecognitionManager(
             ((wholeAnimal?.massOf(AnimalTaxonomy.Group.BEAR) ?: 0f) +
                 effectiveBigCatSceneMass +
                 effectiveWildCanineSceneMass +
-                (wholeAnimal?.massOf(AnimalTaxonomy.Group.PANDA) ?: 0f)) >= 0.10f ||
-            semanticSearchEngine.hasZooEnclosureOrWildlifeSceneFromBlob(sceneSemanticInt8)
+                (wholeAnimal?.massOf(AnimalTaxonomy.Group.PANDA) ?: 0f)) >= 0.10f
+        val hasHardVisualWildOrLivestockScene = hasBaseVisualWildOrLivestockScene || hasZooSceneFromBlobHard
+        val hasVisualWildOrLivestockScene = hasBaseVisualWildOrLivestockScene || hasZooSceneFromBlobFull
         val hasMlWildOrLivestockSceneLabel = rawMlLabels.any { (lbl, conf) ->
             val lower = lbl.trim().lowercase(Locale.US)
             conf >= 0.45f &&
@@ -21487,7 +21492,37 @@ class SmartRecognitionManager(
                             anyOverlapsTeddyOrStatue ||
                             (effectiveSemCoco != SemanticSegmentationEngine.COCO_CLASS_CAT &&
                                 activeAnalysis.massOf(AnimalTaxonomy.Group.BIG_CAT) >= 0.14f)
-                        val cropHasVisualWildOrLivestockCue = hasVisualWildOrLivestockScene || cropOwnWildOrLivestockCue
+                        val rawDualDetectorConfirm = portraitConfirmed ||
+                            hasStrongDualDetectorPetConfirmation(
+                                species = effectiveDet.species,
+                                semReg = semReg,
+                                probs = activeProbs,
+                                analysis = activeAnalysis,
+                                hasConfirmedSameSpeciesPeer = false
+                            ) ||
+                            (maskedProbs != null && maskedAnalysis != null && hasStrongDualDetectorPetConfirmation(
+                                species = effectiveDet.species,
+                                semReg = semReg,
+                                probs = maskedProbs,
+                                analysis = maskedAnalysis,
+                                hasConfirmedSameSpeciesPeer = false
+                            ))
+                        // A squashed 256x256 whole-photo curled-fur mimic blip (e.g. Hedgehog/Raccoon/
+                        // Coati/Sloth/Beaver/Owl/Koala on a top-down indoor tabby cat eating from a
+                        // bowl or sitting in a laundry basket) must NOT poison a crop independently
+                        // confirmed by BOTH YOLO + EfficientNet with zero wildlife/zoo/livestock cues!
+                        val curledMimicOnlyWholeSceneExempt = hasZooSceneFromBlobFull &&
+                            !hasHardVisualWildOrLivestockScene &&
+                            !cropOwnWildOrLivestockCue &&
+                            !overlapsConfusableLivestock &&
+                            rawDualDetectorConfirm &&
+                            (effectiveDet.species == PetRecognitionEngine.PetSpecies.CAT ||
+                                effectiveDet.species == PetRecognitionEngine.PetSpecies.DOG)
+                        val cropHasVisualWildOrLivestockCue = if (curledMimicOnlyWholeSceneExempt) {
+                            false
+                        } else {
+                            hasVisualWildOrLivestockScene || cropOwnWildOrLivestockCue
+                        }
                         // A solitary noisy whole-photo ML Kit livestock guess (e.g. Horn/Goat on a
                         // tuxedo cat while YOLO sees CAT >= 0.78 with zero YOLO livestock, zero
                         // EfficientNet wildlife, and clean SigLIP-2 scene) still keeps the stricter
@@ -21499,10 +21534,10 @@ class SmartRecognitionManager(
                             semReg.meanAnimalProb >= 0.78f &&
                             (semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_CAT ||
                                 semReg.cocoClassId == SemanticSegmentationEngine.COCO_CLASS_DOG)
-                        val cropHasWildOrLivestockCue = if (mlOnlyScenePoisonExempt) {
-                            false
-                        } else {
-                            hasLivestockOrZooInScene || cropOwnWildOrLivestockCue
+                        val cropHasWildOrLivestockCue = when {
+                            mlOnlyScenePoisonExempt -> false
+                            curledMimicOnlyWholeSceneExempt && !hasMlWildOrLivestockSceneLabel -> false
+                            else -> hasLivestockOrZooInScene || cropOwnWildOrLivestockCue
                         }
                         // Reject wild foxes/wolves/coyotes in enclosures when EfficientNet spots a clear
                         // wild canine mass (>= 0.12) while domestic dog confidence stays below 0.55!
@@ -21514,21 +21549,7 @@ class SmartRecognitionManager(
                         }
                         val strongDualConfirm = !overlapsConfusableLivestock &&
                             !cropHasWildOrLivestockCue &&
-                            (portraitConfirmed ||
-                                hasStrongDualDetectorPetConfirmation(
-                                    species = effectiveDet.species,
-                                    semReg = semReg,
-                                    probs = activeProbs,
-                                    analysis = activeAnalysis,
-                                    hasConfirmedSameSpeciesPeer = false
-                                ) ||
-                                (maskedProbs != null && maskedAnalysis != null && hasStrongDualDetectorPetConfirmation(
-                                    species = effectiveDet.species,
-                                    semReg = semReg,
-                                    probs = maskedProbs,
-                                    analysis = maskedAnalysis,
-                                    hasConfirmedSameSpeciesPeer = false
-                                )))
+                            rawDualDetectorConfirm
                         var resolvedSpecies = effectiveDet.species
                         var resolvedJuryVerdict: SubjectVerificationJury.PetVerdict? = null
                         val isYoloPrintSurface = region.box in printedPetBoxes
@@ -21606,7 +21627,7 @@ class SmartRecognitionManager(
                                         "dom=${"%.2f".format(Locale.US, juryVerdict.domesticPetProb)} topNon=${juryVerdict.topNonPet}:${"%.2f".format(Locale.US, juryVerdict.topNonPetProb)} " +
                                         "win=${juryVerdict.resolvedDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.resolvedDomesticProb)} " +
                                         "run=${juryVerdict.runnerUpDomesticConcept}:${"%.2f".format(Locale.US, juryVerdict.runnerUpDomesticProb)} " +
-                                        "t=${juryVerdict.tightTopDomesticConcept} w=${juryVerdict.wideTopDomesticConcept} dual=$strongDualConfirm"
+                                        "t=${juryVerdict.tightTopDomesticConcept} w=${juryVerdict.wideTopDomesticConcept} dual=$strongDualConfirm zooSc=$cropHasWildOrLivestockCue"
                                 }
                                 juryVerdict.reject || failedConfusableDoubleLock
                             } else {

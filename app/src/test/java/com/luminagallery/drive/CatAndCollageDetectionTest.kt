@@ -938,7 +938,7 @@ class CatAndCollageDetectionTest {
             )
         )
 
-        //    Basket tabby cat (20260508_182221.jpg, seq=868): YOLO=0.902, EffNet CAT=0.316, zero wildlife
+        //    Basket tabby cat #1 (20260508_182221.jpg, seq=868): YOLO=0.902, EffNet CAT=0.316, zero wildlife
         val basketCatProbs = probs(281 to 0.216f, 282 to 0.100f, 285 to 0.000f)
         assertTrue(
             "High-YOLO zero-wildlife dominant basket cat (EffNet=0.316) must earn dual-detector confirmation",
@@ -948,6 +948,72 @@ class CatAndCollageDetectionTest {
                 semanticScore = 0.902f,
                 probs = basketCatProbs,
                 analysis = AnimalTaxonomy.analyze(basketCatProbs)
+            )
+        )
+
+        //    Basket tabby cat #2 (20260508_182217.jpg, seq=869): white perforated laundry basket soaks
+        //    up ~28% ImageNet softmax (washer=897, hamper=588, strainer=828), leaving catMass=0.102–0.129
+        //    which is still >8x runner-up (dog=0.012–0.016) & ~87% of all animal mass with zero wildlife!
+        val basketCat2Probs = probs(
+            281 to 0.065f, 282 to 0.037f, /* cat = 0.102 */
+            232 to 0.012f, /* dog runner-up */
+            360 to 0.004f, /* tiny sm noise */
+            897 to 0.109f, 588 to 0.094f, 828 to 0.070f /* laundry basket classes */
+        )
+        assertTrue(
+            "Container-diluted zero-wildlife dominant basket cat #2 (@1920 YOLO=0.770, cat=0.102) must earn dual confirmation",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.770f,
+                probs = basketCat2Probs,
+                analysis = AnimalTaxonomy.analyze(basketCat2Probs)
+            )
+        )
+        assertTrue(
+            "Container-diluted basket cat #2 (@2560 Rescan YOLO=0.902) must earn dual confirmation",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.902f,
+                probs = basketCat2Probs,
+                analysis = AnimalTaxonomy.analyze(basketCat2Probs)
+            )
+        )
+
+        //    Negative Control 1E: Real Koala (ImageNet 105 in SMALL_MAMMAL) must NEVER earn dual confirmation!
+        val realKoalaBleedProbs = probs(281 to 0.12f, 105 to 0.03f /* koala */)
+        assertFalse(
+            "Crop with Koala (SMALL_MAMMAL >= 0.025) must NOT earn container-diluted dual confirmation",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.90f,
+                probs = realKoalaBleedProbs,
+                analysis = AnimalTaxonomy.analyze(realKoalaBleedProbs)
+            )
+        )
+
+        //    Negative Control 1F: Diluted crop with < 75% animal share or weak YOLO (< 0.75) stays dual=false!
+        val mixedDilutedProbs = probs(281 to 0.11f, 232 to 0.045f, 897 to 0.15f)
+        assertFalse(
+            "Container-diluted crop below 75% animal share / 4x lead must stay dual=false",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.90f,
+                probs = mixedDilutedProbs,
+                analysis = AnimalTaxonomy.analyze(mixedDilutedProbs)
+            )
+        )
+        assertFalse(
+            "Container-diluted crop with YOLO < 0.75 must stay dual=false",
+            PetRecognitionEngine.hasStrongDualDetectorPetConfirmation(
+                species = PetSpecies.CAT,
+                cocoClassId = SemanticSegmentationEngine.COCO_CLASS_CAT,
+                semanticScore = 0.70f,
+                probs = basketCat2Probs,
+                analysis = AnimalTaxonomy.analyze(basketCat2Probs)
             )
         )
 
@@ -1084,8 +1150,48 @@ class CatAndCollageDetectionTest {
             )
         )
 
+        //    2E: Basket cat #2 (20260508_182217.jpg) @1920 & @2560 (Hedgehog tight, Owl/Coati wide)
+        val basketCat2Veto = SubjectVerificationJury.WildRivalEvidence(
+            tightRivalLabel = "Hedgehog",
+            tightRivalCos = 0.089f,
+            tightClaimedCos = 0.069f,
+            wideRivalLabel = "Owl",
+            wideRivalCos = 0.092f,
+            wideClaimedCos = 0.079f,
+            isSigLip2 = true
+        )
+        assertNull(
+            "Dual-confirmed basket cat #2 (Hedgehog/Owl mild blip) must NOT be vetoed",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = basketCat2Veto,
+                strongDualDetectorConfirmation = true,
+                hasLivestockOrZooInScene = false
+            )
+        )
+
+        //    2F: Top-down tabby cat in grey plush bed (20250926_101835.jpg) -> mild Koala/Coati blip
+        val greyBedCat = SubjectVerificationJury.WildRivalEvidence(
+            tightRivalLabel = "Koala",
+            tightRivalCos = 0.090f,
+            tightClaimedCos = 0.071f,
+            wideRivalLabel = "Coati",
+            wideRivalCos = 0.087f,
+            wideClaimedCos = 0.069f,
+            isSigLip2 = true
+        )
+        assertNull(
+            "Dual-confirmed top-down tabby in grey plush bed (Koala/Coati mild blip) must NOT be vetoed",
+            SubjectVerificationJury.evaluateWildAnimalRivalVeto(
+                claimed = PetConcept.CAT,
+                evidence = greyBedCat,
+                strongDualDetectorConfirmation = true,
+                hasLivestockOrZooInScene = false
+            )
+        )
+
         // 3. Strict wildlife negative controls — real wild animals MUST stay rejected!
-        //    3A: Real Owl / Coati / Raccoon / Hedgehog without dual confirmation (or in a zoo/outdoor scene)
+        //    3A: Real Owl / Coati / Raccoon / Hedgehog / Koala without dual confirmation (or in a zoo/outdoor scene)
         assertNotNull(
             "Eating-cat-level Owl/Coati scores WITHOUT dual confirmation must STILL be rejected",
             SubjectVerificationJury.evaluateWildAnimalRivalVeto(
@@ -1105,9 +1211,9 @@ class CatAndCollageDetectionTest {
             )
         )
 
-        //    3B: Real Raccoon / Coati / Owl / Hedgehog / Sloth with decisive dual-view SigLIP-2 margin
+        //    3B: Real Raccoon / Coati / Owl / Hedgehog / Sloth / Koala with decisive dual-view SigLIP-2 margin
         //        MUST STILL be rejected EVEN if dual=true!
-        for (wildSpecies in listOf("Raccoon", "Coati", "Owl", "Hedgehog", "Sloth")) {
+        for (wildSpecies in listOf("Raccoon", "Coati", "Owl", "Hedgehog", "Sloth", "Koala")) {
             val realWild = SubjectVerificationJury.WildRivalEvidence(
                 tightRivalLabel = wildSpecies,
                 tightRivalCos = 0.118f,

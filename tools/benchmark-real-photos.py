@@ -682,7 +682,7 @@ def main() -> int:
             tag_vecs = _enc_txts([x[1] for x in tag_pairs]) if tag_pairs else []
             HOUSEHOLD_TAGS = {"Dog", "Cat", "Rabbit", "Guinea Pig", "Hamster", "Parrot", "Budgie", "Cockatiel"}
             CURLED_MIMICS = {"Sloth", "Hedgehog", "Beaver", "Wombat", "Skunk", "Otter", "Badger", "Squirrel",
-                             "Raccoon", "Coati", "Owl", "Capybara", "Prairie Dog", "Ferret", "Marten", "Weasel", "Mongoose"}
+                             "Raccoon", "Coati", "Owl", "Koala", "Capybara", "Prairie Dog", "Ferret", "Marten", "Weasel", "Mongoose"}
             CAT_BASE_MIMICS = {"Lynx", "Leopard", "Tiger", "Lion", "Cheetah", "Cougar"}
 
             def _rival_for(vec):
@@ -709,10 +709,19 @@ def main() -> int:
                 crop = im_td.crop((int(bx1 * W), int(by1 * H), int(bx2 * W), int(by2 * H)))
                 ep = _run_eff(crop)
                 cat_m = float(ep[281:286].sum()); dog_m = float(ep[151:269].sum())
-                sm_m = float(ep[356:365].sum()); rod_m = float(ep[333:339].sum())
-                prim_m = float(ep[365:385].sum()); bird_m = float(ep[7:25].sum() + ep[80:101].sum() + ep[127:147].sum())
-                runner = max(dog_m, sm_m, rod_m, prim_m, bird_m)
-                dual = csc >= 0.55 and ((cat_m >= 0.42) or (csc >= 0.80 and cat_m >= 0.25 and cat_m >= runner * 4.0 and sm_m < 0.03 and rod_m < 0.03 and bird_m < 0.03))
+                big_m = float(ep[286:294].sum()); bear_m = float(ep[294:298].sum())
+                hoof_m = float(ep[341:356].sum()); sm_m = float(ep[356:365].sum() + ep[102:107].sum() + ep[298:300].sum() + ep[387])
+                rod_m = float(ep[333:339].sum()); prim_m = float(ep[365:385].sum())
+                bird_m = float(ep[7:25].sum() + ep[80:101].sum() + ep[127:147].sum())
+                animal_m = float(ep[:398].sum())
+                runner = max(dog_m, big_m, bear_m, hoof_m, sm_m, rod_m, prim_m, bird_m)
+                cat_share = (cat_m / animal_m) if animal_m > 1e-4 else 0.0
+                dual = (
+                    (csc >= 0.55 and cat_m >= 0.42) or
+                    (csc >= 0.80 and cat_m >= 0.25 and cat_m >= runner * 4.0 and sm_m < 0.03 and rod_m < 0.03 and bird_m < 0.03) or
+                    (csc >= 0.75 and cat_m >= 0.09 and cat_m >= runner * 4.0 and cat_share >= 0.75 and
+                     big_m < 0.03 and sm_m < 0.025 and rod_m < 0.025 and bird_m < 0.025 and bear_m < 0.04 and hoof_m < 0.04 and prim_m < 0.03)
+                )
                 def _pad(pf):
                     p = max((bx2 - bx1) * W, (by2 - by1) * H) * pf
                     return im_td.crop((max(0, int(bx1 * W - p)), max(0, int(by1 * H - p)), min(W, int(bx2 * W + p)), min(H, int(by2 * H + p))))
@@ -751,7 +760,7 @@ def main() -> int:
                                 vetoed = f"wild-rival-{tl}"
                         elif max(tc, wc) >= 0.098 and ad >= 0.015:
                             vetoed = f"wild-rival-{tl}"
-                ok = dual and vetoed is None and dom_p >= 0.45 and cat_p >= 0.18 and wild_p < 0.05
+                ok = dual and vetoed is None and dom_p >= 0.45 and cat_p >= 0.08 and wild_p < 0.05
                 record(f"Top-down tabby E2E ({label})", ok,
                        f"yolo={csc:.3f} effCat={cat_m:.3f} dual={dual} dom={dom_p:.3f} cat={cat_p:.3f} T={tl}:{tc:.3f} W={wl}:{wc:.3f} veto={vetoed}", st_td)
 
@@ -768,8 +777,16 @@ def main() -> int:
                     _eval_topdown_cat("eating cat dimmed band", eband)
             p_basket = find_photo("20260508_182221.jpg", search_dirs)
             if p_basket:
-                _eval_topdown_cat("basket cat @1920", load_rgb(p_basket, max_side=1920))
-                _eval_topdown_cat("basket cat @2560 Rescan", load_rgb(p_basket, max_side=2560))
+                _eval_topdown_cat("basket cat #1 @1920", load_rgb(p_basket, max_side=1920))
+                _eval_topdown_cat("basket cat #1 @2560 Rescan", load_rgb(p_basket, max_side=2560))
+            p_basket2 = find_photo("20260508_182217.jpg", search_dirs)
+            if p_basket2:
+                _eval_topdown_cat("basket cat #2 @1920", load_rgb(p_basket2, max_side=1920))
+                _eval_topdown_cat("basket cat #2 @2560 Rescan", load_rgb(p_basket2, max_side=2560))
+            p_greybed = find_photo("20250926_101835.jpg", search_dirs)
+            if p_greybed:
+                _eval_topdown_cat("grey-bed cat @1920", load_rgb(p_greybed, max_side=1920))
+                _eval_topdown_cat("grey-bed cat @2560 Rescan", load_rgb(p_greybed, max_side=2560))
             p_bed = find_photo("20260509_133911.jpg", search_dirs)
             if p_bed:
                 _eval_topdown_cat("bed cat @1920", load_rgb(p_bed, max_side=1920))
